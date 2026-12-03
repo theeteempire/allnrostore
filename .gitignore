@@ -1,0 +1,9 @@
+build/
+*.elf
+*.nro
+*.nacp
+*.map
+*.lst
+BUGS.md
+
+tests/test_catalog
