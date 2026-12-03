@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+﻿// SPDX-License-Identifier: MIT
 // brewstore: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub archives, verifies optional SHA-256, and extracts them
 // under sdmc:/switch or sdmc:/brewstore/apps. It never handles NSP/NAND content.
@@ -23,7 +23,7 @@
 #include "archive.h"
 #include "catalog.h"
 #include "github.h"
-#include "http.h"
+#include "http.h"`n#include "json_util.h"
 #include "manifest.h"
 #include "release.h"
 #include "readme.h"
@@ -2393,6 +2393,8 @@ static void draw_confirm(Ui* ui) {
     ui_text(ui, 24, 696, "Left/Right select   A confirm   B cancel", 13, COLOR_MUTED);
     ui_end(ui);
 }
+
+static void redraw_after_prompt(void);
 
 static void add_suggested_repos(void) {
     const char* url = "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/discovery/suggestions.json";
@@ -5939,3 +5941,5 @@ int main(void) {
     ui_exit(&ui);
     return 0;
 }
+
+
