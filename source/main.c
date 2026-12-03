@@ -255,6 +255,7 @@ typedef enum {
     TCH_REPO_ADD,
     TCH_REPO_TEST,
     TCH_REPO_DELETE_LOG,
+    TCH_REPO_SUGGEST,
     TCH_FOOTER_INSTALL,
     TCH_FOOTER_DELETE,
     TCH_FOOTER_SYNC,
@@ -2340,9 +2341,9 @@ static void draw_repo_manager(Ui* ui) {
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
     if (g_status[0])
         ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
-    const char* labels[] = {"A toggle", "R catalog", "L git repo", "X delete log", "B close"};
+    const char* labels[] = {"A toggle", "R catalog", "L git repo", "Y suggest", "X delete log", "B close"};
     const TouchKind kinds[] = {TCH_REPO, TCH_FOOTER_SYNC, TCH_REPO_ADD,
-                               TCH_REPO_DELETE_LOG, TCH_REPO_BACK};
+                               TCH_REPO_SUGGEST, TCH_REPO_DELETE_LOG, TCH_REPO_BACK};
     int x = 24;
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
         const int width = ui_text_width(ui, labels[i], 12) + 16;
@@ -2391,6 +2392,99 @@ static void draw_confirm(Ui* ui) {
     touch_add(220, 260, 180, 46, TCH_CONFIRM_NO, 0);
     ui_text(ui, 24, 696, "Left/Right select   A confirm   B cancel", 13, COLOR_MUTED);
     ui_end(ui);
+}
+
+static void add_suggested_repos(void) {
+    const char* url = "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/discovery/suggestions.json";
+    char path[512];
+    char err[256] = {0};
+    char hash[65] = {0};
+    snprintf(path, sizeof(path), "%s/suggestions.json", CACHE_DIR);
+    set_status("Fetching suggested catalogs...");
+    redraw_after_prompt();
+    if (http_download(url, path, hash, err, sizeof(err)) != 0) {
+        set_status("Suggestions failed: %s", err[0] ? err : "download error");
+        draw_repo_manager(g_ui);
+        return;
+    }
+
+    FILE* fp = fopen(path, "r");
+    if (!fp) {
+        set_status("Suggestions failed: cannot read file");
+        draw_repo_manager(g_ui);
+        return;
+    }
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (size <= 0 || size > 256 * 1024) {
+        fclose(fp);
+        set_status("Suggestions failed: invalid file");
+        draw_repo_manager(g_ui);
+        return;
+    }
+    char* json = malloc((size_t)size + 1);
+    if (!json) {
+        fclose(fp);
+        set_status("Suggestions failed: out of memory");
+        draw_repo_manager(g_ui);
+        return;
+    }
+    size_t read = fread(json, 1, (size_t)size, fp);
+    fclose(fp);
+    json[read] = '\0';
+
+    jsmn_parser parser;
+    jsmntok_t tokens[512];
+    jsmn_init(&parser);
+    int count = jsmn_parse(&parser, json, read, tokens, 512);
+    if (count < 0) {
+        free(json);
+        set_status("Suggestions failed: invalid JSON");
+        draw_repo_manager(g_ui);
+        return;
+    }
+
+    int arr = json_array_get(json, tokens, count, 0, "suggestions");
+    if (arr < 0) {
+        free(json);
+        set_status("Suggestions failed: no suggestions list");
+        draw_repo_manager(g_ui);
+        return;
+    }
+
+    int added = 0;
+    int seen = 0;
+    int idx = arr + 1;
+    for (int i = 0; i < tokens[arr].size && idx < count; i++) {
+        if (tokens[idx].type != JSMN_OBJECT) {
+            idx = json_token_skip(tokens, idx, count);
+            continue;
+        }
+        char sug_url[512] = {0};
+        if (json_object_get(json, tokens, count, idx, "url", sug_url, sizeof(sug_url)) == 0 && sug_url[0]) {
+            seen++;
+            bool exists = false;
+            for (int r = 0; r < g_repos.count; r++) {
+                if (strcmp(g_repos.urls[r], sug_url) == 0) { exists = true; break; }
+            }
+            if (!exists && repos_add(&g_repos, sug_url) == 0)
+                added++;
+        }
+        idx = json_token_skip(tokens, idx, count);
+    }
+    free(json);
+
+    if (added > 0) {
+        repos_save(REPOS_PATH, &g_repos, err, sizeof(err));
+        catalog_sync_request();
+        set_status("Added %d suggested repo%s; syncing...", added, added == 1 ? "" : "s");
+    } else if (seen > 0) {
+        set_status("No new suggested repos to add.");
+    } else {
+        set_status("No suggestions found.");
+    }
+    draw_repo_manager(g_ui);
 }
 
 static void request_repo_action(void) {
@@ -5264,6 +5358,10 @@ static bool handle_repo_touch(const TouchRegion* region) {
         g_return_to_repos = true;
         add_test_repo();
         g_return_to_repos = false;
+    } else if (region->kind == TCH_REPO_SUGGEST) {
+        g_return_to_repos = true;
+        add_suggested_repos();
+        g_return_to_repos = false;
     } else if (region->kind == TCH_REPO_DELETE_LOG) {
         request_log_delete();
     } else if (region->kind == TCH_FOOTER_SYNC) {
@@ -5680,6 +5778,10 @@ int main(void) {
             } else if ((down & HidNpadButton_R) || key_add) {
                 g_return_to_repos = true;
                 add_repository();
+                g_return_to_repos = false;
+            } else if (down & HidNpadButton_Y) {
+                g_return_to_repos = true;
+                add_suggested_repos();
                 g_return_to_repos = false;
             }
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
