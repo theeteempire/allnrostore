@@ -7,7 +7,7 @@ It reads the catalog from [theeteempire/sw2store-catalog](https://github.com/the
 ## Features
 
 - Catalog sync from `sw2store-catalog` (manual sync + automatic background sync every hour).
-- Install / update / delete homebrew packages from trusted catalog entries.
+- Install / update / delete homebrew packages from trusted catalog entries.`n- Suggest and add catalog repositories from sw2store-catalog discovery.
 - SHA-256 verification before install.
 - Local catalog fallback when network is unavailable.
 
@@ -33,3 +33,4 @@ make -j4
 ## License
 
 See [LICENSE](LICENSE).
+

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	SW2 Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	2.5
+APP_VERSION	:=	2.6
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -118,3 +118,4 @@ $(OFILES_BIN): %.o: %
 -include $(DEPENDS)
 
 endif
+
