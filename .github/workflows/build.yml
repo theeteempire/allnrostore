@@ -1,0 +1,29 @@
+﻿name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          dkp-pacman -Syu --noconfirm
+          dkp-pacman -S --noconfirm switch-zlib switch-minizip switch-liblzma || true
+      - name: Build
+        run: |
+          export DEVKITPRO=/opt/devkitpro
+          make -j4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sw2store-nro
+          path: |
+            sw2store.nro
+            sw2store.nacp
+            sw2store.elf
