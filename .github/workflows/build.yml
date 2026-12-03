@@ -11,9 +11,13 @@ jobs:
     container: devkitpro/devkita64:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install dependencies
+      - name: Install ounce-devkit and dependencies
         run: |
           dkp-pacman -Syu --noconfirm
+          dkp-pacman -S --noconfirm git || true
+          git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit
+          cd /tmp/ounce-devkit
+          sh install.sh
           dkp-pacman -S --noconfirm switch-zlib switch-minizip switch-liblzma || true
       - name: Build
         run: |
