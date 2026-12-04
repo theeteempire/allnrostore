@@ -3710,6 +3710,10 @@ static void install_package(const HbPackage* package, PadState* pad,
         new_file[0] = '\0';
         set_status("Warning: Could not create hbMenu shortcut.");
     }
+    /* Archive installs have no single output path: record the hash of the file the
+       launcher will actually run, not the downloaded archive. */
+    if (!installed_hash[0] && new_file[0])
+        file_sha256(new_file, installed_hash);
     preserve_hbmenu_star(old_file, new_file);
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
@@ -4041,6 +4045,10 @@ static bool batch_install(const PreparedPackage* prepared) {
     char new_file[512];
     if (!shortcut_target(package, installed_file, new_file, sizeof(new_file)))
         new_file[0] = '\0';
+    /* Same rule as the single-package path: the state hash must describe the file
+       on the SD card, not the archive that carried it. */
+    if (!installed_hash[0] && new_file[0])
+        file_sha256(new_file, installed_hash);
     preserve_hbmenu_star(old_file, new_file);
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
