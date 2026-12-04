@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 // brewstore: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub archives, verifies optional SHA-256, and extracts them
 // under sdmc:/switch or sdmc:/brewstore/apps. It never handles NSP/NAND content.
@@ -3463,13 +3463,12 @@ static void preserve_hbmenu_star(const char* old_nro, const char* new_nro) {
     rename(old_star, new_star);
 }
 
-static void update_shortcut(const HbPackage* package, const char* installed_file) {
+static bool update_shortcut(const HbPackage* package, const char* installed_file) {
     char nro[512];
     if (package->shortcut &&
         shortcut_target(package, installed_file, nro, sizeof(nro)))
-        shortcuts_set(SHORTCUTS_PATH, package->name, package->title, nro);
-    else
-        shortcuts_remove(SHORTCUTS_PATH, package->name);
+        return shortcuts_set(SHORTCUTS_PATH, package->name, package->title, nro) == 0;
+    return shortcuts_remove(SHORTCUTS_PATH, package->name) == 0;
 }
 
 static void install_redraw(void) {
@@ -3606,16 +3605,28 @@ static void install_package(const HbPackage* package, PadState* pad,
         install_redraw();
         return;
     }
-    if (strcmp(target, "sdmc:/switch") == 0 &&
-        (!asset_name[0] || archive_is_archive(asset_name))) {
-        set_status("sdmc:/switch only accepts a single non-archive asset.");
+    // Allow sdmc:/switch to accept archives (for KaiHEN compatibility)
+    // Only show error if no asset name provided
+    if (strcmp(target, "sdmc:/switch") == 0 && !asset_name[0]) {
+        set_status("The SD card switch target needs a release asset.");
         install_redraw();
         return;
     }
 
     draw_install_progress(g_ui, package->title, "Preparing install", 10);
     if (strcmp(target, "sdmc:/") != 0 && path_mkdirs(target) != 0) {
-        set_status("Could not prepare the install target.");
+        // Distinguish between different error types
+        if (errno == EACCES) {
+            set_status("Permission denied: cannot create target directory on SD card.");
+        } else if (errno == EROFS) {
+            set_status("Read-only file system: SD card is locked or protected.");
+        } else if (errno == ENOENT) {
+            set_status("Target path not found: check the installation path.");
+        } else if (errno == ENAMETOOLONG) {
+            set_status("Path too long: the target path exceeds limits.");
+        } else {
+            set_status("Could not prepare the install target (error %d).", errno);
+        }
         install_redraw();
         return;
     }
@@ -3671,7 +3682,12 @@ static void install_package(const HbPackage* package, PadState* pad,
             return;
         }
     }
-    if (!install_complete(package)) {
+    /* The destination hash must describe what is now on the SD card, not the
+       downloaded archive; otherwise updates look applied while the old file stays. */
+    if (installed_file[0] && !file_sha256(installed_file, installed_hash))
+        installed_hash[0] = '\0';
+    if (!install_complete(package) ||
+        (installed_file[0] && access(installed_file, F_OK) != 0)) {
         capture_cancel(&capture);
         set_status("Install incomplete: expected file was not written.");
         install_redraw();
@@ -3688,8 +3704,12 @@ static void install_package(const HbPackage* package, PadState* pad,
     read_state(package, old_version, sizeof(old_version), old_hash, sizeof(old_hash),
                old_file, sizeof(old_file), &installed_at, &updated_at);
     char new_file[512];
-    if (!shortcut_target(package, installed_file, new_file, sizeof(new_file)))
+    /* Attempt to create shortcut for hbMenu/KaiHEN visibility */
+    bool shortcut_created = shortcut_target(package, installed_file, new_file, sizeof(new_file));
+    if (!shortcut_created) {
         new_file[0] = '\0';
+        set_status("Warning: Could not create hbMenu shortcut.");
+    }
     preserve_hbmenu_star(old_file, new_file);
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
@@ -3698,7 +3718,11 @@ static void install_package(const HbPackage* package, PadState* pad,
     write_state(package, installed_hash[0] ? installed_hash : hash,
                 installed_file, installed_at, updated_at);
     invalidate_visible();
-    update_shortcut(package, installed_file);
+    /* Update shortcut and verify success */
+    if (!update_shortcut(package, installed_file)) {
+        set_status("Warning: Update shortcut failed - app may not appear in menu.");
+    }
+    /* Show final status; the install itself succeeded even if the menu shortcut did not. */
     if (strcmp(package->version, "latest") == 0 ||
         strcmp(package->version, "test") == 0 ||
         strcmp(package->version, "unknown") == 0)
@@ -3936,9 +3960,8 @@ static bool batch_install(const PreparedPackage* prepared) {
         set_status("The SD card root target needs a release asset.");
         return false;
     }
-    if (strcmp(prepared->target, "sdmc:/switch") == 0 &&
-        (!prepared->asset_name[0] || archive_is_archive(prepared->asset_name))) {
-        set_status("sdmc:/switch needs a single non-archive asset.");
+    if (strcmp(prepared->target, "sdmc:/switch") == 0 && !prepared->asset_name[0]) {
+        set_status("The SD card switch target needs a release asset.");
         return false;
     }
     draw_install_progress(g_ui, package->title, "Preparing install", 10);
@@ -3997,7 +4020,11 @@ static bool batch_install(const PreparedPackage* prepared) {
             return false;
         }
     }
-    if (!install_complete(package)) {
+    /* Same post-write verification as the single-package path. */
+    if (installed_file[0] && !file_sha256(installed_file, installed_hash))
+        installed_hash[0] = '\0';
+    if (!install_complete(package) ||
+        (installed_file[0] && access(installed_file, F_OK) != 0)) {
         capture_cancel(&capture);
         set_status("Install incomplete: expected file was not written.");
         return false;

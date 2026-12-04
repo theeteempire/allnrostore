@@ -26,9 +26,12 @@ static int make_one_directory(const char* path) {
     if (mkdir(path, 0777) == 0)
         return 0;
     if (errno != EEXIST)
-        return -1;
+        return -1; /* keep the errno reported by mkdir (EACCES/EROFS/ENOENT/...) */
     struct stat status;
-    return stat(path, &status) == 0 && S_ISDIR(status.st_mode) ? 0 : -1;
+    if (stat(path, &status) == 0 && S_ISDIR(status.st_mode))
+        return 0;
+    errno = ENOTDIR; /* the path exists but is not a directory */
+    return -1;
 }
 
 int path_mkdirs(const char* path) {
