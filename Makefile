@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	SW2 Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	2.6
+APP_VERSION	:=	2.7
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -26,7 +26,7 @@ LD	:=	$(PREFIX)g++
 
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
 			$(ARCH) $(DEFINES) -D_GNU_SOURCE
-CFLAGS	+=	$(INCLUDE) -D__SWITCH__
+CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DAPP_VERSION=\"$(APP_VERSION)\"
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

@@ -175,7 +175,8 @@ enum {
     CONFIRM_ENABLE_REPO,
     CONFIRM_REMOVE_TEST,
     CONFIRM_DELETE_LOG,
-    CONFIRM_DELETE_APP
+    CONFIRM_DELETE_APP,
+    CONFIRM_SELF_UPDATE
 };
 static int g_confirm_action;
 static int g_confirm_index;
@@ -184,6 +185,15 @@ static HbPackage* g_delete_package;
 static char g_delete_path[MAX_NRO_PATH];
 static AppSettings g_settings;
 static FILE* g_catalog_log;
+
+#ifndef APP_VERSION
+#define APP_VERSION "2.7"
+#endif
+#define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
+static char g_self_update_url[1024];
+static char g_self_update_version[64];
+static char g_self_update_asset[128];
+static bool g_self_update_available;
 static bool g_quit;
 static bool g_ignore_b;
 static int g_repo_selected;
@@ -505,31 +515,83 @@ static bool same_variant(const HbPackage* left, const HbPackage* right) {
     return strcasecmp(left->variant, right->variant) == 0;
 }
 
+static void sanitize_name_component(const char* in, char* out, size_t out_size) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < out_size; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out[j++] = (char)c;
+        } else if (j && out[j - 1] != '-') {
+            out[j++] = '-';
+        }
+    }
+    while (j > 0 && (out[j - 1] == '-' || out[j - 1] == '.'))
+        j--;
+    out[j] = '\0';
+    if (!out[0])
+        snprintf(out, out_size, "app");
+}
+
+/* Canonical installed NRO path. One package => one predictable location.
+ * This prevents archive extracts / fuzzy scans from scattering files where
+ * hbmenu cannot find them, and lets update/delete target the same file. */
+static void package_canonical_nro(const HbPackage* package, char* out, size_t out_size) {
+    out[0] = '\0';
+    if (package->install_as[0] && strncmp(package->install_as, "sdmc:/", 6) == 0) {
+        snprintf(out, out_size, "%s", package->install_as);
+        return;
+    }
+
+    const char* source = package->install_as[0] ? package->install_as
+                         : package->member[0]    ? package->member
+                                                  : package->asset;
+    const char* base = strrchr(source, '/');
+    base = base ? base + 1 : source;
+    char filename[256];
+    snprintf(filename, sizeof(filename), "%.255s", base && base[0] ? base : package->name);
+    if (!ends_with_ci(filename, ".nro")) {
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        snprintf(filename, sizeof(filename), "%s.nro", safe);
+    }
+
+    char dir[512];
+    dir[0] = '\0';
+    const bool generic_target = (!package->target[0] ||
+                                 strcmp(package->target, "sdmc:/") == 0 ||
+                                 strcmp(package->target, "sdmc:/switch") == 0 ||
+                                 strcmp(package->target, "sdmc:/switch/") == 0);
+    const bool archive = archive_is_archive(package->asset);
+    if (!generic_target) {
+        /* Explicit app-specific folder (e.g. sdmc:/switch/foo) - keep it. */
+        snprintf(dir, sizeof(dir), "%s", package->target);
+    } else if (archive && !package->member[0]) {
+        /* Full-archive extract must be contained so it can't litter /switch. */
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        snprintf(dir, sizeof(dir), "sdmc:/switch/%s", safe);
+    } else {
+        /* Plain NRO (or archive with explicit member): respect generic/root target
+         * for backward compat; hbmenu finds NROs in /switch root fine. */
+        snprintf(dir, sizeof(dir), "%s",
+                 (package->target[0] && strcmp(package->target, "sdmc:/") != 0) ? package->target : "sdmc:/switch");
+    }
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') {
+        dir[--dlen] = '\0';
+    }
+    snprintf(out, out_size, "%s/%s", dir, filename);
+}
+
 static void package_install_path(const HbPackage* package, char* out, size_t out_size) {
     out[0] = '\0';
-    char location[MAX_NRO_PATH];
-    char filename[256];
     if (package->alias[0]) {
         snprintf(out, out_size, "%s", package->alias);
         return;
     }
-    if (package->install_as[0] == 's') {
-        snprintf(out, out_size, "%s", package->install_as);
-        return;
-    }
-    const char* target = package->target[0] ? package->target : "sdmc:/switch";
-    snprintf(location, sizeof(location), "%s", target);
-    const char* source = package->install_as[0] ? package->install_as
-                         : package->member[0] ? package->member
-                                              : package->asset;
-    const char* base = strrchr(source, '/');
-    base = base ? base + 1 : source;
-    snprintf(filename, sizeof(filename), "%.255s", base);
-    if (!ends_with_ci(filename, ".nro"))
-        return;
-    const size_t length = strlen(location);
-    const bool slash = length && location[length - 1] == '/';
-    snprintf(out, out_size, slash ? "%s%s" : "%s/%s", location, filename);
+    /* Use one canonical path everywhere (install/update/delete/state/shortcut). */
+    package_canonical_nro(package, out, out_size);
 }
 
 static void package_install_location(const HbPackage* package, char* target,
@@ -538,8 +600,11 @@ static void package_install_location(const HbPackage* package, char* target,
     target[0] = '\0';
     filename[0] = '\0';
     char path[MAX_NRO_PATH];
-    package_install_path(package, path, sizeof(path));
-    if (path[0] && strcmp(path, "sdmc:/hbmenu.nro") != 0) {
+    /* Prefer the canonical path so install/update/delete all agree on one place. */
+    package_canonical_nro(package, path, sizeof(path));
+    if (!path[0])
+        package_install_path(package, path, sizeof(path));
+    if (path[0]) {
         const char* slash = strrchr(path, '/');
         if (slash && slash[1]) {
             snprintf(target, target_size, "%.*s", (int)(slash - path), path);
@@ -880,20 +945,28 @@ static bool is_installed(const HbPackage* package) {
                        file, sizeof(file), NULL, NULL)) {
             if (file[0] && access(file, F_OK) == 0)
                 return true;
-            if (package->marker[0] && access(package->marker, F_OK) == 0)
-                return true;
-            if (strcmp(package->target, "sdmc:/switch") != 0 &&
-                strcmp(package->target, "sdmc:/") != 0 &&
-                directory_nonempty(package->target))
-                return true;
         }
     }
+    /* Canonical path is the source of truth for managed installs. */
+    char canonical[MAX_NRO_PATH] = "";
+    package_canonical_nro(package, canonical, sizeof(canonical));
+    if (canonical[0] && access(canonical, F_OK) == 0)
+        return true;
     if (package->marker[0] && access(package->marker, F_OK) == 0)
         return true;
     if (file_list_has_existing(package))
         return true;
     char found[MAX_NRO_PATH];
-    return find_installed_nro(package, found, sizeof(found));
+    if (find_installed_nro(package, found, sizeof(found)))
+        return true;
+    /* Last resort for legacy non-NRO targets: only a package-specific dir. */
+    if (has_state && package->target[0] &&
+        strcmp(package->target, "sdmc:/switch") != 0 &&
+        strcmp(package->target, "sdmc:/") != 0 &&
+        strcmp(package->target, "sdmc:/switch/") != 0 &&
+        directory_nonempty(package->target))
+        return true;
+    return false;
 }
 
 static bool package_delete_target(const HbPackage* package, char* out, size_t out_size) {
@@ -2373,17 +2446,25 @@ static void draw_confirm(Ui* ui) {
         case CONFIRM_REMOVE_TEST: message = "Remove the test repository?"; break;
         case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; break;
         case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; break;
+        case CONFIRM_SELF_UPDATE: message = "A new SW2 Store version is available. Update now?"; break;
         default: break;
     }
     ui_text(ui, 24, 120, message, 22, COLOR_TEXT);
     if (g_confirm_action == CONFIRM_DELETE_APP) {
         ui_text_truncated(ui, 24, 158, g_delete_path, 14, COLOR_MUTED, UI_WIDTH - 48);
         ui_text(ui, 24, 188, "This cannot be undone.", 14, COLOR_RED);
-    } else if (g_confirm_action == CONFIRM_DELETE_LOG)
+    } else if (g_confirm_action == CONFIRM_DELETE_LOG) {
         ui_text(ui, 24, 158, CACHE_DIR "/catalog.log", 14, COLOR_MUTED);
-    else if (g_confirm_index >= 0 && g_confirm_index < g_repos.count)
+    } else if (g_confirm_action == CONFIRM_SELF_UPDATE) {
+        char line[256];
+        snprintf(line, sizeof(line), "Installed: %s    Latest: %s", APP_VERSION, g_self_update_version);
+        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
+        ui_text_truncated(ui, 24, 186, g_self_update_asset, 14, COLOR_MUTED, UI_WIDTH - 48);
+        ui_text(ui, 24, 214, "The app will be written to SD and you should restart it.", 14, COLOR_MUTED);
+    } else if (g_confirm_index >= 0 && g_confirm_index < g_repos.count) {
         ui_text_truncated(ui, 24, 158, g_repos.urls[g_confirm_index], 14,
                           COLOR_MUTED, UI_WIDTH - 48);
+    }
 
     ui_rect(ui, 24, 260, 180, 46, g_confirm_yes ? COLOR_ACCENT : COLOR_CARD);
     ui_text(ui, 90, 273, "Yes", 17, g_confirm_yes ? COLOR_TEXT : COLOR_MUTED);
@@ -2396,6 +2477,78 @@ static void draw_confirm(Ui* ui) {
 }
 
 static void redraw_after_prompt(void);
+
+static void check_self_update(void) {
+    if (!g_network_ready || g_self_update_available)
+        return;
+    ReleaseChoice choices[RELEASE_CHOICES_MAX];
+    char err[128] = "";
+    const int count = release_list_assets(SELF_UPDATE_REPO, ".nro",
+                                          CACHE_DIR "/self-update.json",
+                                          choices, RELEASE_CHOICES_MAX,
+                                          err, sizeof(err));
+    if (count <= 0)
+        return;
+    /* Find newest non-prerelease; fall back to newest entry. */
+    const ReleaseChoice* best = NULL;
+    for (int i = 0; i < count; i++) {
+        if (!choices[i].prerelease) { best = &choices[i]; break; }
+    }
+    if (!best)
+        best = &choices[0];
+    if (!best->tag[0] || !best->url[0])
+        return;
+    if (!version_is_newer(best->tag, APP_VERSION))
+        return;
+    snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", best->url);
+    snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "sw2store.nro");
+    snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", best->tag);
+    g_self_update_available = true;
+}
+
+static void perform_self_update(void) {
+    if (!g_self_update_available || !g_self_update_url[0]) {
+        set_status("No app update available.");
+        draw_shop(g_ui);
+        return;
+    }
+    char cache[512];
+    snprintf(cache, sizeof(cache), CACHE_DIR "/sw2store-update.nro");
+    char err[256] = {0};
+    char hash[65] = {0};
+    set_status("Downloading SW2 Store %s...", g_self_update_version);
+    draw_shop(g_ui);
+    if (http_download(g_self_update_url, cache, hash, err, sizeof(err)) != 0) {
+        set_status("Update download failed: %s", err[0] ? err : "network error");
+        draw_shop(g_ui);
+        return;
+    }
+    const char* target = "sdmc:/switch/sw2store/sw2store.nro";
+    path_mkdirs("sdmc:/switch/sw2store");
+    /* Write to temp then rename for safety. */
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", target);
+    if (path_copy_file(cache, tmp) != 0) {
+        remove(tmp);
+        set_status("Could not write update to SD.");
+        draw_shop(g_ui);
+        return;
+    }
+    remove(target);
+    if (rename(tmp, target) != 0) {
+        /* Fallback: direct copy */
+        if (path_copy_file(cache, target) != 0) {
+            remove(tmp);
+            set_status("Could not finalize update on SD.");
+            draw_shop(g_ui);
+            return;
+        }
+        remove(tmp);
+    }
+    g_self_update_available = false;
+    set_status("SW2 Store updated to %s. Restart the app.", g_self_update_version);
+    draw_shop(g_ui);
+}
 
 static void add_suggested_repos(void) {
     const char* url = "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/discovery/suggestions.json";
@@ -2544,6 +2697,11 @@ static void perform_confirm(void) {
         g_confirm_action = CONFIRM_NONE;
         if (package)
             remove_package(package);
+        return;
+    }
+    if (g_confirm_action == CONFIRM_SELF_UPDATE) {
+        g_confirm_action = CONFIRM_NONE;
+        perform_self_update();
         return;
     }
     if (g_confirm_action == CONFIRM_DELETE_LOG) {
@@ -3345,8 +3503,16 @@ static void extraction_progress(int current, int total, const char* name, void* 
     draw_install_progress(g_ui, title, step, percent);
 }
 
-static bool install_complete(const HbPackage* package) {
-    return !package->marker[0] || access(package->marker, F_OK) == 0;
+static bool install_complete(const HbPackage* package, const char* installed_file) {
+    if (installed_file && installed_file[0])
+        return access(installed_file, F_OK) == 0;
+    char expected[MAX_NRO_PATH];
+    package_install_path(package, expected, sizeof(expected));
+    if (expected[0] && ends_with_ci(expected, ".nro"))
+        return access(expected, F_OK) == 0;
+    if (package->marker[0])
+        return access(package->marker, F_OK) == 0;
+    return false;
 }
 
 static bool name_contains_ci(const char* text, const char* needle) {
@@ -3535,14 +3701,29 @@ static void install_package(const HbPackage* package, PadState* pad,
     char write_asset[128];
     snprintf(write_asset, sizeof(write_asset), "%s",
              filename[0] ? filename : asset_name);
-    char existing[1024];
-    if (ends_with_ci(asset_name, ".nro") &&
-        find_installed_nro(package, existing, sizeof(existing))) {
-        const char* slash = strrchr(existing, '/');
-        if (slash && slash != existing) {
-            snprintf(target, sizeof(target), "%.*s", (int)(slash - existing), existing);
-            snprintf(write_asset, sizeof(write_asset), "%s", slash + 1);
+    /* Prefer the canonical location. Only fall back to a known previous install
+     * (state/marker) so we never "update" a random NRO found by fuzzy name match. */
+    char existing[1024] = "";
+    {
+        char prev_ver[64], prev_hash[65], prev_file[512];
+        if (read_state(package, prev_ver, sizeof(prev_ver), prev_hash, sizeof(prev_hash),
+                       prev_file, sizeof(prev_file), NULL, NULL) &&
+            prev_file[0] && access(prev_file, F_OK) == 0 && !is_protected_path(prev_file)) {
+            snprintf(existing, sizeof(existing), "%s", prev_file);
+        } else if (package->marker[0] && access(package->marker, F_OK) == 0 &&
+                   !is_protected_path(package->marker)) {
+            snprintf(existing, sizeof(existing), "%s", package->marker);
+        }
+    }
+    if (existing[0]) {
+        char canonical[MAX_NRO_PATH];
+        package_canonical_nro(package, canonical, sizeof(canonical));
+        /* Migrate old/wrong location to canonical; keep canonical if already used. */
+        if (canonical[0] && strcasecmp(existing, canonical) == 0) {
             set_status("Updating %s in place", existing);
+        } else if (canonical[0]) {
+            /* install to canonical; old file will be cleaned up after success */
+            set_status("Updating %s", package->title);
         }
     }
     char planned_file[MAX_NRO_PATH];
@@ -3652,10 +3833,25 @@ static void install_package(const HbPackage* package, PadState* pad,
             snprintf(installed_file, sizeof(installed_file),
                      target[strlen(target) - 1] == '/' ? "%s%s" : "%s/%s",
                      target, write_asset);
-            if (path_copy_file(cache, installed_file) != 0) {
-                set_status("Could not write the release asset.");
-                install_redraw();
-                return;
+            {
+                char tmp_file[600];
+                snprintf(tmp_file, sizeof(tmp_file), "%s.tmp", installed_file);
+                if (path_copy_file(cache, tmp_file) != 0) {
+                    remove(tmp_file);
+                    set_status("Could not write the release asset.");
+                    install_redraw();
+                    return;
+                }
+                remove(installed_file);
+                if (rename(tmp_file, installed_file) != 0) {
+                    if (path_copy_file(cache, installed_file) != 0) {
+                        remove(tmp_file);
+                        set_status("Could not finalize install to %s.", target);
+                        install_redraw();
+                        return;
+                    }
+                    remove(tmp_file);
+                }
             }
             capture_single(package, installed_file);
         }
@@ -3682,12 +3878,24 @@ static void install_package(const HbPackage* package, PadState* pad,
             return;
         }
     }
+    /* Full archive extract (no explicit member): locate the main NRO inside the
+       canonical app folder so state/shortcut point to a real hbmenu-visible file. */
+    if (!installed_file[0] && archive_is_archive(asset_name[0] ? asset_name : "package.zip")) {
+        char preferred[512] = "";
+        char fallback[512] = "";
+        int count = 0;
+        find_nro_in(target, package->name, preferred, sizeof(preferred),
+                    fallback, sizeof(fallback), &count, 0);
+        if (preferred[0])
+            snprintf(installed_file, sizeof(installed_file), "%s", preferred);
+        else if (count == 1 && fallback[0])
+            snprintf(installed_file, sizeof(installed_file), "%s", fallback);
+    }
     /* The destination hash must describe what is now on the SD card, not the
        downloaded archive; otherwise updates look applied while the old file stays. */
     if (installed_file[0] && !file_sha256(installed_file, installed_hash))
         installed_hash[0] = '\0';
-    if (!install_complete(package) ||
-        (installed_file[0] && access(installed_file, F_OK) != 0)) {
+    if (!install_complete(package, installed_file)) {
         capture_cancel(&capture);
         set_status("Install incomplete: expected file was not written.");
         install_redraw();
@@ -3714,16 +3922,25 @@ static void install_package(const HbPackage* package, PadState* pad,
        launcher will actually run, not the downloaded archive. */
     if (!installed_hash[0] && new_file[0])
         file_sha256(new_file, installed_hash);
-    preserve_hbmenu_star(old_file, new_file);
+    /* If state pointed at a different old location, remove that stale file so
+       hbmenu/store don't show/update two copies. */
+    if (old_file[0] && installed_file[0] && strcasecmp(old_file, installed_file) != 0 &&
+        !is_protected_path(old_file)) {
+        remove(old_file);
+        prune_empty_parents(old_file);
+    }
+    preserve_hbmenu_star(old_file, new_file[0] ? new_file : installed_file);
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
         installed_at = now;
     updated_at = now;
+    /* Always persist the actual installed file path; this is what update/delete use. */
+    const char* state_file = installed_file[0] ? installed_file : (new_file[0] ? new_file : "");
     write_state(package, installed_hash[0] ? installed_hash : hash,
-                installed_file, installed_at, updated_at);
+                state_file, installed_at, updated_at);
     invalidate_visible();
     /* Update shortcut and verify success */
-    if (!update_shortcut(package, installed_file)) {
+    if (!update_shortcut(package, state_file)) {
         set_status("Warning: Update shortcut failed - app may not appear in menu.");
     }
     /* Show final status; the install itself succeeded even if the menu shortcut did not. */
@@ -3747,6 +3964,47 @@ static void prune_empty_parents(char* path) {
             break;
         slash = strrchr(path, '/');
     }
+}
+
+static bool is_safe_app_dir(const char* path) {
+    if (!path || strncmp(path, "sdmc:/switch/", 13) != 0)
+        return false;
+    if (strstr(path, ".."))
+        return false;
+    /* must be a direct child folder: sdmc:/switch/<name> */
+    const char* rest = path + 13;
+    if (!*rest)
+        return false;
+    if (strchr(rest, '/'))
+        return false;
+    if (strcasecmp(path, "sdmc:/switch") == 0)
+        return false;
+    return true;
+}
+
+static int remove_tree_recursive(const char* path) {
+    DIR* dir = opendir(path);
+    if (!dir) {
+        return remove(path);
+    }
+    struct dirent* entry;
+    while ((entry = readdir(dir))) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        char child[1024];
+        const int written = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+        if (written <= 0 || (size_t)written >= sizeof(child))
+            continue;
+        struct stat st;
+        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+            remove_tree_recursive(child);
+        } else {
+            if (!is_protected_path(child))
+                remove(child);
+        }
+    }
+    closedir(dir);
+    return rmdir(path);
 }
 
 static int remove_file_list(const HbPackage* package) {
@@ -3810,35 +4068,55 @@ static void remove_package(const HbPackage* package) {
         draw_shop(g_ui);
         return;
     }
+    bool removed_any = (list_result > 0);
     if (list_result == 0) {
         char target[MAX_NRO_PATH] = "";
         if (has_state && installed_file[0] && access(installed_file, F_OK) == 0) {
             snprintf(target, sizeof(target), "%s", installed_file);
         } else {
-            char found[MAX_NRO_PATH];
-            if (find_installed_nro(package, found, sizeof(found))) {
-                snprintf(target, sizeof(target), "%s", found);
-            } else if (strcmp(package->target, "sdmc:/") == 0 &&
-                       package->marker[0] && access(package->marker, F_OK) == 0) {
-                snprintf(target, sizeof(target), "%s", package->marker);
+            char canonical[MAX_NRO_PATH] = "";
+            package_canonical_nro(package, canonical, sizeof(canonical));
+            if (canonical[0] && access(canonical, F_OK) == 0) {
+                snprintf(target, sizeof(target), "%s", canonical);
+            } else {
+                char found[MAX_NRO_PATH];
+                if (find_installed_nro(package, found, sizeof(found))) {
+                    snprintf(target, sizeof(target), "%s", found);
+                } else if (package->marker[0] && access(package->marker, F_OK) == 0) {
+                    snprintf(target, sizeof(target), "%s", package->marker);
+                }
             }
         }
-        if (!target[0]) {
-            set_status("No file to remove for %s.", package->title);
-            draw_shop(g_ui);
-            return;
+        if (target[0]) {
+            if (is_protected_path(target)) {
+                set_status("%s is protected and was kept.", package->title);
+                draw_shop(g_ui);
+                return;
+            }
+            if (remove(target) != 0 && errno != ENOENT) {
+                set_status("Could not remove %s.", package->title);
+                draw_shop(g_ui);
+                return;
+            }
+            removed_any = true;
+            prune_empty_parents(target);
         }
-        if (is_protected_path(target)) {
-            set_status("%s is protected and was kept.", package->title);
-            draw_shop(g_ui);
-            return;
+    }
+    /* Also remove the canonical per-app dir (safe, bounded) so leftovers don't
+       keep showing as broken folders in hbmenu. */
+    char canonical[MAX_NRO_PATH] = "";
+    package_canonical_nro(package, canonical, sizeof(canonical));
+    if (canonical[0]) {
+        char app_dir[512];
+        snprintf(app_dir, sizeof(app_dir), "%s", canonical);
+        char* slash = strrchr(app_dir, '/');
+        if (slash) {
+            *slash = '\0';
+            if (is_safe_app_dir(app_dir)) {
+                remove_tree_recursive(app_dir);
+                removed_any = true;
+            }
         }
-        if (remove(target) != 0 && errno != ENOENT) {
-            set_status("Could not remove %s.", package->title);
-            draw_shop(g_ui);
-            return;
-        }
-        prune_empty_parents(target);
     }
     char path[512];
     if (state_path(package, path, sizeof(path)) == 0)
@@ -3846,7 +4124,10 @@ static void remove_package(const HbPackage* package) {
     invalidate_visible();
     shortcuts_remove(SHORTCUTS_PATH, package->name);
     clamp_selection();
-    set_status("Removed %s.", package->title);
+    if (removed_any)
+        set_status("Removed %s.", package->title);
+    else
+        set_status("No file to remove for %s.", package->title);
     draw_shop(g_ui);
 }
 
@@ -3907,16 +4188,7 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
              package->member[0] ? filename : "");
     snprintf(prepared->write_asset, sizeof(prepared->write_asset), "%s",
              filename[0] ? filename : prepared->asset_name);
-    char existing[MAX_NRO_PATH];
-    if (ends_with_ci(prepared->asset_name, ".nro") &&
-        find_installed_nro(package, existing, sizeof(existing))) {
-        const char* slash = strrchr(existing, '/');
-        if (slash && slash != existing) {
-            snprintf(prepared->target, sizeof(prepared->target), "%.*s",
-                     (int)(slash - existing), existing);
-            snprintf(prepared->write_asset, sizeof(prepared->write_asset), "%s", slash + 1);
-        }
-    }
+    /* Keep canonical destination; do not redirect to a fuzzy-matched NRO. */
     char planned_file[MAX_NRO_PATH];
     snprintf(planned_file, sizeof(planned_file), "%s/%s", prepared->target,
              prepared->write_asset);
@@ -3996,9 +4268,23 @@ static bool batch_install(const PreparedPackage* prepared) {
                      prepared->target[strlen(prepared->target) - 1] == '/' ? "%.255s%.127s"
                                                                         : "%.255s/%.127s",
                      prepared->target, prepared->write_asset);
-            if (path_copy_file(prepared->cache, installed_file) != 0) {
-                set_status("Could not write %s.", package->title);
-                return false;
+            {
+                char tmp_file[600];
+                snprintf(tmp_file, sizeof(tmp_file), "%s.tmp", installed_file);
+                if (path_copy_file(prepared->cache, tmp_file) != 0) {
+                    remove(tmp_file);
+                    set_status("Could not write %s.", package->title);
+                    return false;
+                }
+                remove(installed_file);
+                if (rename(tmp_file, installed_file) != 0) {
+                    if (path_copy_file(prepared->cache, installed_file) != 0) {
+                        remove(tmp_file);
+                        set_status("Could not finalize install of %s.", package->title);
+                        return false;
+                    }
+                    remove(tmp_file);
+                }
             }
             capture_single(package, installed_file);
         }
@@ -4024,11 +4310,21 @@ static bool batch_install(const PreparedPackage* prepared) {
             return false;
         }
     }
+    if (!installed_file[0] && archive_is_archive(prepared->asset_name[0] ? prepared->asset_name : "package.zip")) {
+        char preferred[512] = "";
+        char fallback[512] = "";
+        int count = 0;
+        find_nro_in(prepared->target, package->name, preferred, sizeof(preferred),
+                    fallback, sizeof(fallback), &count, 0);
+        if (preferred[0])
+            snprintf(installed_file, sizeof(installed_file), "%s", preferred);
+        else if (count == 1 && fallback[0])
+            snprintf(installed_file, sizeof(installed_file), "%s", fallback);
+    }
     /* Same post-write verification as the single-package path. */
     if (installed_file[0] && !file_sha256(installed_file, installed_hash))
         installed_hash[0] = '\0';
-    if (!install_complete(package) ||
-        (installed_file[0] && access(installed_file, F_OK) != 0)) {
+    if (!install_complete(package, installed_file)) {
         capture_cancel(&capture);
         set_status("Install incomplete: expected file was not written.");
         return false;
@@ -4049,14 +4345,20 @@ static bool batch_install(const PreparedPackage* prepared) {
        on the SD card, not the archive that carried it. */
     if (!installed_hash[0] && new_file[0])
         file_sha256(new_file, installed_hash);
-    preserve_hbmenu_star(old_file, new_file);
+    if (old_file[0] && installed_file[0] && strcasecmp(old_file, installed_file) != 0 &&
+        !is_protected_path(old_file)) {
+        remove(old_file);
+        prune_empty_parents(old_file);
+    }
+    preserve_hbmenu_star(old_file, new_file[0] ? new_file : installed_file);
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
         installed_at = now;
+    const char* state_file = installed_file[0] ? installed_file : (new_file[0] ? new_file : "");
     write_state(package, installed_hash[0] ? installed_hash : prepared->hash,
-                installed_file, installed_at, now);
+                state_file, installed_at, now);
     invalidate_visible();
-    update_shortcut(package, installed_file);
+    update_shortcut(package, state_file);
     return true;
 }
 
@@ -5301,8 +5603,12 @@ static bool handle_confirm_touch(const TouchRegion* region) {
         perform_confirm();
     } else if (region->kind == TCH_CONFIRM_NO) {
         g_confirm_yes = false;
+        const int action = g_confirm_action;
         g_confirm_action = CONFIRM_NONE;
-        draw_repo_manager(g_ui);
+        if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+            draw_shop(g_ui);
+        else
+            draw_repo_manager(g_ui);
     } else {
         g_confirm_yes = false;
         draw_confirm(g_ui);
@@ -5462,6 +5768,11 @@ int main(void) {
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
     http_set_proxy_prefix(g_settings.download_proxy);
 
+    if (g_network_ready) {
+        draw_loading(&ui, "Checking for SW2 Store update...");
+        check_self_update();
+    }
+
     hidInitializeKeyboard();
     draw_loading(&ui, "Loading local catalog...");
     refresh_catalogs(false);
@@ -5487,6 +5798,11 @@ int main(void) {
     else
         set_status("Local catalog ready. No network sync started.");
     draw_shop(&ui);
+    if (g_self_update_available) {
+        g_confirm_action = CONFIRM_SELF_UPDATE;
+        g_confirm_yes = true;
+        draw_confirm(&ui);
+    }
 
     while (!g_quit && appletMainLoop()) {
         padUpdate(&pad);
@@ -5621,18 +5937,33 @@ int main(void) {
                 g_confirm_yes = false;
                 changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
-                if (g_confirm_yes)
+                if (g_confirm_yes) {
                     perform_confirm();
-                else
+                } else {
+                    const int action = g_confirm_action;
                     g_confirm_action = CONFIRM_NONE;
+                    if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+                        draw_shop(&ui);
+                    else
+                        draw_repo_manager(&ui);
+                    memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                    continue;
+                }
             } else if ((down & HidNpadButton_B) || key_exit) {
                 g_ignore_b = true;
+                const int action = g_confirm_action;
                 g_confirm_action = CONFIRM_NONE;
+                if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+                    draw_shop(&ui);
+                else
+                    draw_repo_manager(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
             }
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
-            if (g_confirm_action == CONFIRM_NONE)
-                draw_repo_manager(&ui);
-            else if (changed)
+            if (g_confirm_action == CONFIRM_NONE) {
+                /* action handled (e.g. self-update/delete) */
+            } else if (changed)
                 draw_confirm(&ui);
             continue;
         }
