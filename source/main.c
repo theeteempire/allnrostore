@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // brewstore: a homebrew package browser for SD-card NROs and assets.
-// It downloads GitHub archives, verifies optional SHA-256, and extracts them
-// under sdmc:/switch or sdmc:/brewstore/apps. It never handles NSP/NAND content.
+// It downloads GitHub releases/archives, verifies optional SHA-256, and installs
+// them under sdmc:/switch (or an explicit /iz2s module path). No NSP/NAND content.
 #include <switch.h>
 #include <switch/arm/counter.h>
 
@@ -46,6 +46,7 @@
 #define REPOS_PATH BREWSTORE_ROOT "/repos.json"
 #define TEST_REPO_PATH BREWSTORE_ROOT "/test-repo.json"
 #define INSTALLED_DIR BREWSTORE_ROOT "/installed"
+#define ERROR_LOG_PATH BREWSTORE_ROOT "/sw2store.log"
 #define README_DIR CACHE_DIR "/readme"
 #define SETTINGS_PATH BREWSTORE_ROOT "/settings.json"
 #define SHORTCUTS_PATH "sdmc:/switch/shortcuts.txt"
@@ -177,23 +178,30 @@ enum {
     CONFIRM_REMOVE_TEST,
     CONFIRM_DELETE_LOG,
     CONFIRM_DELETE_APP,
-    CONFIRM_SELF_UPDATE
+    CONFIRM_SELF_UPDATE,
+    CONFIRM_UPDATE_ALL
 };
 static int g_confirm_action;
 static int g_confirm_index;
 static bool g_confirm_yes;
+static int g_pending_update_count;
+static bool g_update_prompt_shown;
 static HbPackage* g_delete_package;
 static char g_delete_path[MAX_NRO_PATH];
 static AppSettings g_settings;
 static FILE* g_catalog_log;
+static FILE* g_error_log;
+static bool g_log_screen;
+static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.13"
+#define APP_VERSION "2.14"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
 static char g_self_update_version[64];
 static char g_self_update_asset[128];
+static char g_self_update_sha[65];
 static bool g_self_update_available;
 static bool g_quit;
 static bool g_ignore_b;
@@ -702,6 +710,48 @@ static void set_status(const char* format, ...) {
     va_start(args, format);
     vsnprintf(g_status, sizeof(g_status), format, args);
     va_end(args);
+}
+
+/* Persistent diagnostic log at /sw2store/sw2store.log. Install, update,
+ * self-update and delete failures are written here so they can be reviewed
+ * after the console status line has come and gone. */
+static void log_event(const char* format, ...) {
+    if (!g_error_log) {
+        path_mkdirs(BREWSTORE_ROOT);
+        g_error_log = fopen(ERROR_LOG_PATH, "a");
+        if (!g_error_log)
+            return;
+    }
+    const time_t now = time(NULL);
+    struct tm parts;
+    char stamp[32] = "";
+    if (localtime_r(&now, &parts))
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &parts);
+    fprintf(g_error_log, "[%s] ", stamp);
+    va_list args;
+    va_start(args, format);
+    vfprintf(g_error_log, format, args);
+    va_end(args);
+    fputc('\n', g_error_log);
+    fflush(g_error_log);
+}
+
+static void log_close(void) {
+    if (g_error_log) {
+        fclose(g_error_log);
+        g_error_log = NULL;
+    }
+}
+
+static void log_status_failure(const char* action, const char* detail) {
+    log_event("FAIL %s: %s", action, detail && detail[0] ? detail : "unknown error");
+}
+
+static void clear_logs(void) {
+    log_close();
+    remove(ERROR_LOG_PATH);
+    remove(CACHE_DIR "/catalog.log");
+    set_status("Logs cleared.");
 }
 
 static int state_path(const HbPackage* package, char* out, size_t out_size) {
@@ -2458,7 +2508,7 @@ static void draw_repo_manager(Ui* ui) {
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
     if (g_status[0])
         ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
-    const char* labels[] = {"A toggle", "R catalog", "L git repo", "Y suggest", "X delete log", "B close"};
+    const char* labels[] = {"A toggle", "R catalog", "L git repo", "Y suggest", "X logs", "B close"};
     const TouchKind kinds[] = {TCH_REPO, TCH_FOOTER_SYNC, TCH_REPO_ADD,
                                TCH_REPO_SUGGEST, TCH_REPO_DELETE_LOG, TCH_REPO_BACK};
     int x = 24;
@@ -2467,6 +2517,79 @@ static void draw_repo_manager(Ui* ui) {
         ui_rect(ui, x, 688, width, 24, COLOR_CARD);
         ui_text(ui, x + 8, 694, labels[i], 12, COLOR_MUTED);
         touch_add(x, 688, width, 24, kinds[i], g_repo_selected);
+        x += width + 8;
+    }
+    ui_end(ui);
+}
+
+static void draw_log_screen(Ui* ui) {
+    if (!ui)
+        return;
+    touch_targets_clear();
+    touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_REPO_BACK, 0);
+    ui_begin(ui);
+    ui_clear(ui, COLOR_BACKGROUND);
+    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
+    ui_text(ui, 24, 14, "Log", 24, COLOR_TEXT);
+    ui_text_truncated(ui, 120, 22, ERROR_LOG_PATH, 12, COLOR_MUTED, UI_WIDTH - 160);
+
+    static char data[48 * 1024];
+    size_t length = 0;
+    FILE* file = fopen(ERROR_LOG_PATH, "rb");
+    if (file) {
+        length = fread(data, 1, sizeof(data) - 1, file);
+        fclose(file);
+    }
+    data[length] = '\0';
+    char* lines[512];
+    int count = 0;
+    char* cursor = data;
+    while (*cursor && count < 512) {
+        lines[count++] = cursor;
+        char* newline = strchr(cursor, '\n');
+        if (!newline)
+            break;
+        *newline = '\0';
+        size_t line_length = strlen(cursor);
+        if (line_length && cursor[line_length - 1] == '\r')
+            cursor[line_length - 1] = '\0';
+        cursor = newline + 1;
+    }
+
+    const int rows = 26;
+    int max_scroll = count > rows ? count - rows : 0;
+    if (g_log_scroll < 0)
+        g_log_scroll = 0;
+    if (g_log_scroll > max_scroll)
+        g_log_scroll = max_scroll;
+    if (!count) {
+        ui_text(ui, 24, 96, "No log entries yet.", 17, COLOR_MUTED);
+    } else {
+        for (int row = 0; row < rows; row++) {
+            const int index = g_log_scroll + row;
+            if (index >= count)
+                break;
+            const char* line = lines[index];
+            const uint32_t color = strstr(line, "FAIL") ? COLOR_RED :
+                                   (strstr(line, "OK") ? COLOR_MUTED : COLOR_TEXT);
+            ui_text_truncated(ui, 24, 74 + row * 21, line, 12, color, UI_WIDTH - 48);
+        }
+    }
+    char position[64];
+    snprintf(position, sizeof(position), "%d / %d", count ? g_log_scroll + 1 : 0, count);
+    const int position_width = ui_text_width(ui, position, 12);
+    ui_text(ui, UI_WIDTH - 24 - position_width, 72, position, 12, COLOR_ACCENT);
+
+    ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
+    ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
+    const char* labels[] = {"X clear logs", "Up/Down scroll", "B close"};
+    const TouchKind kinds[] = {TCH_REPO_DELETE_LOG, TCH_REPO_BACK, TCH_REPO_BACK};
+    int x = 24;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const int width = ui_text_width(ui, labels[i], 12) + 16;
+        ui_rect(ui, x, 688, width, 24, COLOR_CARD);
+        ui_text(ui, x + 8, 694, labels[i], 12, COLOR_MUTED);
+        touch_add(x, 688, width, 24, kinds[i], 0);
         x += width + 8;
     }
     ui_end(ui);
@@ -2490,6 +2613,11 @@ static void draw_confirm(Ui* ui) {
         case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; break;
         case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; break;
         case CONFIRM_SELF_UPDATE: message = "A new SW2 Store version is available. Update now?"; break;
+        case CONFIRM_UPDATE_ALL:
+            message = g_pending_update_count == 1
+                          ? "One app update is available. Update it now?"
+                          : "App updates are available. Update all now?";
+            break;
         default: break;
     }
     ui_text(ui, 24, 120, message, 22, COLOR_TEXT);
@@ -2504,6 +2632,13 @@ static void draw_confirm(Ui* ui) {
         ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
         ui_text_truncated(ui, 24, 186, g_self_update_asset, 14, COLOR_MUTED, UI_WIDTH - 48);
         ui_text(ui, 24, 214, "The app will be written to SD and you should restart it.", 14, COLOR_MUTED);
+    } else if (g_confirm_action == CONFIRM_UPDATE_ALL) {
+        char line[128];
+        snprintf(line, sizeof(line), "%d app%s can be updated from the GitHub catalog.",
+                 g_pending_update_count, g_pending_update_count == 1 ? "" : "s");
+        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
+        ui_text(ui, 24, 186, "Install to /switch and overwrite the running file.", 14, COLOR_MUTED);
+        ui_text(ui, 24, 214, "Progress and errors are written to the log.", 14, COLOR_MUTED);
     } else if (g_confirm_index >= 0 && g_confirm_index < g_repos.count) {
         ui_text_truncated(ui, 24, 158, g_repos.urls[g_confirm_index], 14,
                           COLOR_MUTED, UI_WIDTH - 48);
@@ -2520,18 +2655,38 @@ static void draw_confirm(Ui* ui) {
 }
 
 static void redraw_after_prompt(void);
+static void update_all_apps(PadState* pad);
 
 static void check_self_update(void) {
     if (!g_network_ready || g_self_update_available)
         return;
+    /* The catalog carries a "sw2store" entry that GitHub Actions refreshes
+     * daily. It is the primary source and avoids unauthenticated API limits. */
+    for (int i = 0; i < g_manifest.count; i++) {
+        const HbPackage* package = &g_manifest.items[i];
+        if (strcasecmp(package->name, "sw2store") != 0)
+            continue;
+        if (!package->version[0] || !package->download_url[0] ||
+            !version_is_newer(package->version, APP_VERSION))
+            continue;
+        snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", package->download_url);
+        snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s",
+                 package->asset[0] ? package->asset : "sw2store.nro");
+        snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", package->version);
+        snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", package->sha256);
+        g_self_update_available = true;
+        return;
+    }
     ReleaseChoice choices[RELEASE_CHOICES_MAX];
     char err[128] = "";
     const int count = release_list_assets(SELF_UPDATE_REPO, ".nro",
                                           CACHE_DIR "/self-update.json",
                                           choices, RELEASE_CHOICES_MAX,
                                           err, sizeof(err));
-    if (count <= 0)
+    if (count <= 0) {
+        log_event("SELF-UPDATE check: %s", err[0] ? err : "no release list");
         return;
+    }
     /* Find newest non-prerelease; fall back to newest entry. */
     const ReleaseChoice* best = NULL;
     for (int i = 0; i < count; i++) {
@@ -2546,6 +2701,7 @@ static void check_self_update(void) {
     snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", best->url);
     snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "sw2store.nro");
     snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", best->tag);
+    snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", best->sha256);
     g_self_update_available = true;
 }
 
@@ -2555,6 +2711,7 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
+    log_event("SELF-UPDATE start %s -> %s", g_self_update_version, g_self_update_url);
     char cache[512];
     snprintf(cache, sizeof(cache), CACHE_DIR "/sw2store-update.nro");
     char err[256] = {0};
@@ -2562,7 +2719,15 @@ static void perform_self_update(void) {
     set_status("Downloading SW2 Store %s...", g_self_update_version);
     draw_shop(g_ui);
     if (http_download(g_self_update_url, cache, hash, err, sizeof(err)) != 0) {
+        log_status_failure("self-update download", err);
         set_status("Update download failed: %s", err[0] ? err : "network error");
+        draw_shop(g_ui);
+        return;
+    }
+    if (g_self_update_sha[0] && strcasecmp(hash, g_self_update_sha) != 0) {
+        remove(cache);
+        log_event("FAIL self-update SHA-256: got %s expected %s", hash, g_self_update_sha);
+        set_status("Update SHA-256 mismatch. Nothing was written.");
         draw_shop(g_ui);
         return;
     }
@@ -2573,6 +2738,7 @@ static void perform_self_update(void) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", target);
     if (path_copy_file(cache, tmp) != 0) {
         remove(tmp);
+        log_event("FAIL self-update write: %s", tmp);
         set_status("Could not write update to SD.");
         draw_shop(g_ui);
         return;
@@ -2582,12 +2748,22 @@ static void perform_self_update(void) {
         /* Fallback: direct copy */
         if (path_copy_file(cache, target) != 0) {
             remove(tmp);
+            log_event("FAIL self-update finalize: %s", target);
             set_status("Could not finalize update on SD.");
             draw_shop(g_ui);
             return;
         }
         remove(tmp);
     }
+    char written_hash[65] = "";
+    if (!file_sha256(target, written_hash) || strcasecmp(written_hash, hash) != 0) {
+        log_event("FAIL self-update verify: target %s got %s expected %s",
+                  target, written_hash[0] ? written_hash : "unreadable", hash);
+        set_status("Update written but verification failed. Check the log.");
+        draw_shop(g_ui);
+        return;
+    }
+    log_event("OK self-update installed %s sha=%s", g_self_update_version, written_hash);
     g_self_update_available = false;
     set_status("SW2 Store updated to %s. Restart the app.", g_self_update_version);
     draw_shop(g_ui);
@@ -2699,12 +2875,6 @@ static void request_repo_action(void) {
     draw_confirm(g_ui);
 }
 
-static void request_log_delete(void) {
-    g_confirm_action = CONFIRM_DELETE_LOG;
-    g_confirm_yes = false;
-    draw_confirm(g_ui);
-}
-
 static void request_delete_package(const HbPackage* package) {
     if (package && (package->local_only || package->protected_entry)) {
         set_status("%s is protected and cannot be deleted.", package->title);
@@ -2745,6 +2915,11 @@ static void perform_confirm(void) {
     if (g_confirm_action == CONFIRM_SELF_UPDATE) {
         g_confirm_action = CONFIRM_NONE;
         perform_self_update();
+        return;
+    }
+    if (g_confirm_action == CONFIRM_UPDATE_ALL) {
+        g_confirm_action = CONFIRM_NONE;
+        update_all_apps(g_pad);
         return;
     }
     if (g_confirm_action == CONFIRM_DELETE_LOG) {
@@ -3359,14 +3534,18 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
 
 typedef struct {
     const HbPackage* package;
+    char target[512];
     FILE* list;
     char temporary[768];
     char final[768];
 } ExtractCapture;
 
-static void capture_begin(ExtractCapture* capture, const HbPackage* package) {
+static void capture_begin(ExtractCapture* capture, const HbPackage* package,
+                          const char* target) {
     memset(capture, 0, sizeof(*capture));
     capture->package = package;
+    snprintf(capture->target, sizeof(capture->target), "%s",
+             target && target[0] ? target : package->target);
     snprintf(capture->final, sizeof(capture->final), INSTALLED_DIR "/%s.files",
              package->name);
     snprintf(capture->temporary, sizeof(capture->temporary), "%.762s.tmp", capture->final);
@@ -3381,10 +3560,11 @@ static void capture_add(ExtractCapture* capture, const char* relative) {
     if (!capture->list || !relative[0])
         return;
     char full[1024];
-    const size_t length = strlen(capture->package->target);
-    const bool slash = length && capture->package->target[length - 1] == '/';
+    const char* target = capture->target[0] ? capture->target : capture->package->target;
+    const size_t length = strlen(target);
+    const bool slash = length && target[length - 1] == '/';
     const int written = snprintf(full, sizeof(full), slash ? "%s%s" : "%s/%s",
-                                 capture->package->target, relative);
+                                 target, relative);
     if (written > 0 && (size_t)written < sizeof(full))
         fprintf(capture->list, "%s\n", full);
 }
@@ -3518,7 +3698,7 @@ static void capture_cancel(ExtractCapture* capture) {
 
 static void capture_single(const HbPackage* package, const char* path) {
     ExtractCapture capture;
-    capture_begin(&capture, package);
+    capture_begin(&capture, package, "");
     if (capture.list) {
         fprintf(capture.list, "%s\n", path);
         capture_finish(&capture);
@@ -3759,25 +3939,32 @@ static void install_package(const HbPackage* package, PadState* pad,
         }
     }
     if (existing[0]) {
-        char canonical[MAX_NRO_PATH];
-        package_canonical_nro(package, canonical, sizeof(canonical));
-        /* Migrate old/wrong location to canonical; keep canonical if already used. */
-        if (canonical[0] && strcasecmp(existing, canonical) == 0) {
+        /* Update the file the launcher actually runs. Versioned asset names
+         * (e.g. app-v1.2.nro) must not create a second file next to the old one,
+         * otherwise hbMenu keeps launching the stale copy. */
+        const bool visible = strncmp(existing, "sdmc:/switch/", 13) == 0 ||
+                             strncmp(existing, "sdmc:/iz2s/", 11) == 0 ||
+                             strncmp(existing, "sdmc:/kaihen/", 13) == 0;
+        const char* slash = strrchr(existing, '/');
+        if (visible && slash && slash[1] && ends_with_ci(existing, ".nro")) {
+            snprintf(target, sizeof(target), "%.*s", (int)(slash - existing), existing);
+            snprintf(write_asset, sizeof(write_asset), "%s", slash + 1);
             set_status("Updating %s in place", existing);
-        } else if (canonical[0]) {
-            /* install to canonical; old file will be cleaned up after success */
+        } else {
             set_status("Updating %s", package->title);
         }
     }
     char planned_file[MAX_NRO_PATH];
     snprintf(planned_file, sizeof(planned_file), "%s/%s", target, write_asset);
     if (is_protected_path(planned_file)) {
+        log_event("FAIL install %s: protected path %s", package->name, planned_file);
         set_status("%s is protected and was not changed.", package->title);
         install_redraw();
         return;
     }
 
     if (asset_size && !has_free_space(asset_size)) {
+        log_event("FAIL install %s: not enough free space (%llu bytes)", package->name, asset_size);
         set_status("Not enough free SD space for %s.", package->title);
         install_redraw();
         return;
@@ -3807,6 +3994,7 @@ static void install_package(const HbPackage* package, PadState* pad,
         return;
     }
     if (download_result != 0) {
+        log_status_failure("download", job.error[0] ? job.error : "network error");
         set_status("Download failed: %s", job.error[0] ? job.error : "network error");
         install_redraw();
         return;
@@ -3819,6 +4007,7 @@ static void install_package(const HbPackage* package, PadState* pad,
     if (!g_settings.ignore_sha && expected_sha[0] &&
         strcasecmp(hash, expected_sha) != 0) {
         remove(cache);
+        log_event("FAIL install %s: SHA-256 got %s expected %s", package->name, hash, expected_sha);
         set_status("SHA-256 mismatch.");
         install_redraw();
         return;
@@ -3851,6 +4040,7 @@ static void install_package(const HbPackage* package, PadState* pad,
         } else {
             set_status("Could not prepare the install target (error %d).", errno);
         }
+        log_event("FAIL install %s: mkdir %s errno=%d", package->name, target, errno);
         install_redraw();
         return;
     }
@@ -3863,11 +4053,12 @@ static void install_package(const HbPackage* package, PadState* pad,
     memset(&capture, 0, sizeof(capture));
     if (asset_name[0]) {
         if (archive_is_archive(asset_name)) {
-            capture_begin(&capture, package);
+            capture_begin(&capture, package, target);
             if (archive_extract(cache, asset_name, target, package->strip_prefix,
                         package->member, filename, error, sizeof(error),
                         extraction_progress, &capture) != 0) {
                 capture_cancel(&capture);
+                log_status_failure("extract", error);
                 set_status("Extract failed: %s", error);
                 install_redraw();
                 return;
@@ -3881,6 +4072,7 @@ static void install_package(const HbPackage* package, PadState* pad,
                 snprintf(tmp_file, sizeof(tmp_file), "%s.tmp", installed_file);
                 if (path_copy_file(cache, tmp_file) != 0) {
                     remove(tmp_file);
+                    log_event("FAIL install %s: write %s", package->name, tmp_file);
                     set_status("Could not write the release asset.");
                     install_redraw();
                     return;
@@ -3899,7 +4091,7 @@ static void install_package(const HbPackage* package, PadState* pad,
             capture_single(package, installed_file);
         }
     } else {
-        capture_begin(&capture, package);
+        capture_begin(&capture, package, target);
         if (archive_extract(cache, asset_name, target, package->strip_prefix,
                         package->member, filename, error,
                         sizeof(error), extraction_progress, &capture) != 0) {
@@ -4009,6 +4201,9 @@ static void install_package(const HbPackage* package, PadState* pad,
         set_status("Installed %s", package->title);
     else
         set_status("Installed %s %s", package->title, package->version);
+    log_event("OK install %s v%s -> %s sha=%s", package->name, package->version,
+              state_file[0] ? state_file : "(no file)",
+              installed_hash[0] ? installed_hash : hash);
     install_redraw();
 }
 
@@ -4205,6 +4400,7 @@ static void remove_package(const HbPackage* package) {
         set_status("Removed %s.", package->title);
     else
         set_status("No file to remove for %s.", package->title);
+    log_event("%s delete %s", removed_any ? "OK" : "FAIL", package->name);
     draw_shop(g_ui);
 }
 
@@ -4265,6 +4461,24 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
              package->member[0] ? filename : "");
     snprintf(prepared->write_asset, sizeof(prepared->write_asset), "%s",
              filename[0] ? filename : prepared->asset_name);
+    /* Update the exact file the launcher runs, even when the release asset is
+     * versioned (app-v1.2.nro). Otherwise a second file appears and the old one
+     * keeps being launched. */
+    char prev_ver[64], prev_hash[65], prev_file[512];
+    if (read_state(package, prev_ver, sizeof(prev_ver), prev_hash, sizeof(prev_hash),
+                   prev_file, sizeof(prev_file), NULL, NULL) &&
+        prev_file[0] && access(prev_file, F_OK) == 0 && !is_protected_path(prev_file) &&
+        (strncmp(prev_file, "sdmc:/switch/", 13) == 0 ||
+         strncmp(prev_file, "sdmc:/iz2s/", 11) == 0 ||
+         strncmp(prev_file, "sdmc:/kaihen/", 13) == 0) &&
+        ends_with_ci(prev_file, ".nro")) {
+        const char* slash = strrchr(prev_file, '/');
+        if (slash && slash[1]) {
+            snprintf(prepared->target, sizeof(prepared->target), "%.*s",
+                     (int)(slash - prev_file), prev_file);
+            snprintf(prepared->write_asset, sizeof(prepared->write_asset), "%s", slash + 1);
+        }
+    }
     /* Keep canonical destination; do not redirect to a fuzzy-matched NRO. */
     char planned_file[MAX_NRO_PATH];
     snprintf(planned_file, sizeof(planned_file), "%s/%s", prepared->target,
@@ -4332,7 +4546,7 @@ static bool batch_install(const PreparedPackage* prepared) {
     memset(&capture, 0, sizeof(capture));
     if (prepared->asset_name[0]) {
         if (archive_is_archive(prepared->asset_name)) {
-            capture_begin(&capture, package);
+            capture_begin(&capture, package, prepared->target);
             if (archive_extract(prepared->cache, prepared->asset_name, prepared->target,
                         package->strip_prefix, package->member, prepared->output_name,
                         error, sizeof(error), extraction_progress, &capture) != 0) {
@@ -4366,7 +4580,7 @@ static bool batch_install(const PreparedPackage* prepared) {
             capture_single(package, installed_file);
         }
     } else {
-        capture_begin(&capture, package);
+        capture_begin(&capture, package, prepared->target);
         if (archive_extract(prepared->cache, prepared->asset_name, prepared->target,
                         package->strip_prefix, package->member, prepared->output_name,
                         error, sizeof(error), extraction_progress, &capture) != 0) {
@@ -4451,6 +4665,8 @@ static bool batch_install(const PreparedPackage* prepared) {
                 state_file, installed_at, now);
     invalidate_visible();
     update_shortcut(package, state_file);
+    log_event("OK batch-install %s v%s -> %s", package->name, package->version,
+              state_file[0] ? state_file : "(no file)");
     return true;
 }
 
@@ -4465,6 +4681,18 @@ static int mark_all_updates(void) {
             toggle_mark(package);
     }
     return g_marked_count;
+}
+
+static int available_update_count(void) {
+    int count = 0;
+    for (int i = 0; i < g_manifest.count; i++) {
+        const HbPackage* package = &g_manifest.items[i];
+        if (package->local_only || package->protected_entry)
+            continue;
+        if (package_has_update(package))
+            count++;
+    }
+    return count;
 }
 static void install_selected_or_current(HbPackage* current, PadState* pad) {
     (void)pad;
@@ -4496,6 +4724,8 @@ static void install_selected_or_current(HbPackage* current, PadState* pad) {
         g_batch_index = ++number;
         if (!batch_prepare(&prepared[number - 1], &g_manifest.items[i], number)) {
             prepared[number - 1].ok = false;
+            log_event("FAIL batch-prepare %s: %s", g_manifest.items[i].name,
+                      prepared[number - 1].error[0] ? prepared[number - 1].error : "unknown");
         }
     }
 
@@ -4503,8 +4733,8 @@ static void install_selected_or_current(HbPackage* current, PadState* pad) {
     for (int i = 0; i < total && !g_batch_stop; i++) {
         g_batch_index = ++number;
         g_batch_completed = number - 1;
-        if (prepared[i].ok)
-            batch_install(&prepared[i]);
+        if (prepared[i].ok && !batch_install(&prepared[i]))
+            log_event("FAIL batch-install %s", prepared[i].package->name);
         g_batch_completed = number;
     }
     if (!g_batch_stop && total) {
@@ -4530,6 +4760,7 @@ static void update_all_apps(PadState* pad) {
         draw_shop(g_ui);
         return;
     }
+    log_event("UPDATE-ALL start packages=%d", count);
     set_status("Updating %d app%s...", count, count == 1 ? "" : "s");
     draw_shop(g_ui);
     HbPackage* current = visible_package(g_selected);
@@ -5416,6 +5647,82 @@ static void replace_file_prefix(const char* path, const char* old_prefix,
         remove(temporary);
 }
 
+/* Older builds installed into /brewstore/apps, which hbMenu never scans. Any
+ * state file or .files list still pointing there would keep updating a file the
+ * user cannot launch. Move the real file into /switch and repoint the record. */
+static bool legacy_install_relocation(const char* path, char* out, size_t out_size) {
+    static const char* const prefixes[] = {
+        "sdmc:/switch/brewstore/apps/",
+        "sdmc:/brewstore/apps/",
+    };
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        const size_t length = strlen(prefixes[i]);
+        if (strncmp(path, prefixes[i], length) == 0 && path[length]) {
+            snprintf(out, out_size, "sdmc:/switch/%s", path + length);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void migrate_legacy_install_file(const char* old_path) {
+    char new_path[512];
+    if (!legacy_install_relocation(old_path, new_path, sizeof(new_path)) || !new_path[0])
+        return;
+    if (access(old_path, F_OK) != 0 || access(new_path, F_OK) == 0)
+        return; /* Nothing to move, or the visible copy already exists. */
+    char parent[512];
+    snprintf(parent, sizeof(parent), "%s", new_path);
+    char* slash = strrchr(parent, '/');
+    if (slash) {
+        *slash = '\0';
+        path_mkdirs(parent);
+    }
+    /* Prefer a rename; copy without deleting if the FS refuses the move. */
+    if (rename(old_path, new_path) != 0) {
+        if (path_copy_file(old_path, new_path) != 0)
+            remove(new_path);
+    }
+}
+
+static void rewrite_legacy_prefixes(const char* record_path) {
+    replace_file_prefix(record_path, "sdmc:/switch/brewstore/apps/", "sdmc:/switch/");
+    replace_file_prefix(record_path, "sdmc:/brewstore/apps/", "sdmc:/switch/");
+}
+
+static void rewrite_state_install_paths(const char* state_file) {
+    FILE* file = fopen(state_file, "rb");
+    if (!file)
+        return;
+    char recorded[512] = "";
+    char line[1024];
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "file=", 5) == 0)
+            snprintf(recorded, sizeof(recorded), "%s", line + 5);
+    }
+    fclose(file);
+    if (!recorded[0])
+        return;
+    migrate_legacy_install_file(recorded);
+    rewrite_legacy_prefixes(state_file);
+}
+
+static void rewrite_file_list_install_paths(const char* list_file) {
+    FILE* file = fopen(list_file, "rb");
+    if (!file)
+        return;
+    char line[1024];
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "sdmc:/", 6) == 0)
+            migrate_legacy_install_file(line);
+    }
+    fclose(file);
+    rewrite_legacy_prefixes(list_file);
+}
+
 static void rewrite_installed_paths(void) {
     DIR* dir = opendir(INSTALLED_DIR);
     if (!dir)
@@ -5426,7 +5733,11 @@ static void rewrite_installed_paths(void) {
             continue;
         char path[1024];
         snprintf(path, sizeof(path), INSTALLED_DIR "/%s", entry->d_name);
-        replace_file_prefix(path, "sdmc:/switch/brewstore/apps/", "sdmc:/brewstore/apps/");
+        const size_t length = strlen(entry->d_name);
+        if (length > 6 && strcmp(entry->d_name + length - 6, ".files") == 0)
+            rewrite_file_list_install_paths(path);
+        else
+            rewrite_state_install_paths(path);
     }
     closedir(dir);
 }
@@ -5716,7 +6027,7 @@ static bool handle_confirm_touch(const TouchRegion* region) {
         g_confirm_yes = false;
         const int action = g_confirm_action;
         g_confirm_action = CONFIRM_NONE;
-        if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+        if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
             draw_shop(g_ui);
         else
             draw_repo_manager(g_ui);
@@ -5797,6 +6108,22 @@ static bool handle_settings_touch(const TouchRegion* region) {
     return true;
 }
 
+static bool handle_log_touch(const TouchRegion* region) {
+    if (!region)
+        return false;
+    if (region->kind == TCH_REPO_DELETE_LOG) {
+        clear_logs();
+        g_log_scroll = 100000;
+        draw_log_screen(g_ui);
+    } else {
+        g_ignore_b = true;
+        g_log_screen = false;
+        g_repo_manager = true;
+        draw_repo_manager(g_ui);
+    }
+    return true;
+}
+
 static bool handle_repo_touch(const TouchRegion* region) {
     if (!region)
         return false;
@@ -5818,7 +6145,9 @@ static bool handle_repo_touch(const TouchRegion* region) {
         add_suggested_repos();
         g_return_to_repos = false;
     } else if (region->kind == TCH_REPO_DELETE_LOG) {
-        request_log_delete();
+        g_log_screen = true;
+        g_log_scroll = 100000; /* draw_log_screen clamps to the last page. */
+        draw_log_screen(g_ui);
     } else if (region->kind == TCH_FOOTER_SYNC) {
         catalog_sync_request();
         set_status("Background catalog sync started.");
@@ -5855,8 +6184,10 @@ int main(void) {
     path_mkdirs(CACHE_DIR);
     path_mkdirs(ICON_DIR);
     path_mkdirs(INSTALLED_DIR);
+    rewrite_installed_paths();
     path_mkdirs(REPO_CACHE_DIR);
     path_mkdirs(README_DIR);
+    log_event("START SW2 Store %s", APP_VERSION);
 
     if (settings_load(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0)
         snprintf(g_status, sizeof(g_status), "settings.json: %s", error);
@@ -5997,10 +6328,29 @@ int main(void) {
             char sync_error[256] = "";
             if (catalog_sync_finish(&sync_result, sync_error, sizeof(sync_error))) {
                 refresh_catalogs_preserving_nav();
-                if (sync_result == 0)
+                if (sync_result == 0) {
                     set_status("Catalog refresh finished.");
-                else
+                    /* After the catalog is fresh, offer the app update and any
+                     * package updates that appeared since the last launch. */
+                    check_self_update();
+                    if (g_self_update_available) {
+                        g_confirm_action = CONFIRM_SELF_UPDATE;
+                        g_confirm_yes = true;
+                        g_update_prompt_shown = true;
+                        draw_confirm(&ui);
+                    } else if (!g_update_prompt_shown) {
+                        g_update_prompt_shown = true;
+                        g_pending_update_count = available_update_count();
+                        if (g_pending_update_count > 0) {
+                            g_confirm_action = CONFIRM_UPDATE_ALL;
+                            g_confirm_yes = false;
+                            draw_confirm(&ui);
+                        }
+                    }
+                } else {
+                    log_status_failure("catalog sync", sync_error);
                     set_status("Background sync failed: %s", sync_error);
+                }
                 draw_shop(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
@@ -6052,7 +6402,7 @@ int main(void) {
                 } else {
                     const int action = g_confirm_action;
                     g_confirm_action = CONFIRM_NONE;
-                    if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+                    if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
                         draw_shop(&ui);
                     else
                         draw_repo_manager(&ui);
@@ -6063,7 +6413,7 @@ int main(void) {
                 g_ignore_b = true;
                 const int action = g_confirm_action;
                 g_confirm_action = CONFIRM_NONE;
-                if (action == CONFIRM_SELF_UPDATE || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG)
+                if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
                     draw_shop(&ui);
                 else
                     draw_repo_manager(&ui);
@@ -6207,6 +6557,34 @@ int main(void) {
             continue;
         }
 
+        if (g_log_screen) {
+            if (touch_region && handle_log_touch(touch_region)) {
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            bool changed = false;
+            if ((down & HidNpadButton_B) || key_exit) {
+                g_ignore_b = true;
+                g_log_screen = false;
+                g_repo_manager = true;
+                draw_repo_manager(&ui);
+            } else if ((down & HidNpadButton_X) || key_context) {
+                clear_logs();
+                g_log_scroll = 100000;
+                draw_log_screen(&ui);
+            } else if (((down & HidNpadButton_Up) || key_up) && g_log_scroll > 0) {
+                g_log_scroll--;
+                changed = true;
+            } else if ((down & HidNpadButton_Down) || key_down) {
+                g_log_scroll++;
+                changed = true;
+            }
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            if (changed)
+                draw_log_screen(&ui);
+            continue;
+        }
+
         if (g_repo_manager) {
             if (touch_region && handle_repo_touch(touch_region)) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
@@ -6249,7 +6627,11 @@ int main(void) {
             } else if ((down & HidNpadButton_A) || key_accept) {
                 request_repo_action();
             } else if ((down & HidNpadButton_X) || key_refresh) {
-                request_log_delete();
+                g_log_screen = true;
+                g_log_scroll = 100000;
+                draw_log_screen(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
             } else if ((down & HidNpadButton_L) || key_test) {
                 g_return_to_repos = true;
                 add_test_repo();
@@ -6419,6 +6801,8 @@ int main(void) {
     icon_prefetch_shutdown();
     free_icons();
     http_global_exit();
+    log_event("STOP SW2 Store %s", APP_VERSION);
+    log_close();
     ui_exit(&ui);
     return 0;
 }

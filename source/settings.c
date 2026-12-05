@@ -11,8 +11,11 @@
 #include <string.h>
 
 #define SETTINGS_MAX 8192
-#define DEFAULT_INSTALL_PATH "sdmc:/brewstore/apps"
-#define LEGACY_INSTALL_PATH "sdmc:/switch"
+/* Every managed install lives under /switch so hbMenu and the store always see
+ * the same file. Old builds saved to /brewstore/apps, which hbMenu cannot see. */
+#define DEFAULT_INSTALL_PATH "sdmc:/switch"
+#define LEGACY_INSTALL_PATH "sdmc:/brewstore/apps"
+#define LEGACY_INSTALL_PATH_2 "sdmc:/brewstore"
 #define LEGACY_BREWSTORE_PATH "sdmc:/switch/brewstore/apps"
 
 static int fail(char* err, size_t err_size, const char* message) {
@@ -24,11 +27,10 @@ static int fail(char* err, size_t err_size, const char* message) {
 int settings_valid_path(const char* path) {
     if (!path)
         return 0;
+    /* Managed installs must stay under /switch so hbMenu can always see them. */
     const int switch_root = strncmp(path, "sdmc:/switch", 12) == 0 &&
                             (!path[12] || path[12] == '/');
-    const int brewstore_root = strncmp(path, "sdmc:/brewstore", 15) == 0 &&
-                               (!path[15] || path[15] == '/');
-    if (!switch_root && !brewstore_root)
+    if (!switch_root)
         return 0;
     if (strstr(path, "..") || strchr(path, '\\'))
         return 0;
@@ -221,8 +223,11 @@ int settings_load(const char* path, AppSettings* settings, char* err, size_t err
             size_t path_length = strlen(settings->default_install_path);
             while (path_length > 12 && settings->default_install_path[path_length - 1] == '/')
                 settings->default_install_path[--path_length] = '\0';
-            if (!settings_valid_path(settings->default_install_path))
-                return fail(err, err_size, "defaultInstallPath must be under sdmc:/switch or sdmc:/brewstore");
+            if (!settings_valid_path(settings->default_install_path) &&
+                strcmp(settings->default_install_path, LEGACY_INSTALL_PATH) != 0 &&
+                strcmp(settings->default_install_path, LEGACY_INSTALL_PATH_2) != 0 &&
+                strcmp(settings->default_install_path, LEGACY_BREWSTORE_PATH) != 0)
+                return fail(err, err_size, "defaultInstallPath must be under sdmc:/switch");
             position = value + 1;
             continue;
         }
@@ -285,8 +290,12 @@ int settings_load(const char* path, AppSettings* settings, char* err, size_t err
         position = value + 1;
     }
     if (strcmp(settings->default_install_path, LEGACY_INSTALL_PATH) == 0 ||
-        strcmp(settings->default_install_path, LEGACY_BREWSTORE_PATH) == 0)
+        strcmp(settings->default_install_path, LEGACY_INSTALL_PATH_2) == 0 ||
+        strcmp(settings->default_install_path, LEGACY_BREWSTORE_PATH) == 0) {
         snprintf(settings->default_install_path, sizeof(settings->default_install_path),
                  "%s", DEFAULT_INSTALL_PATH);
+        /* Persist the migration so the wrong legacy path never comes back. */
+        settings_save(path, settings, err, err_size);
+    }
     return 0;
 }
