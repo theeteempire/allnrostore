@@ -4182,6 +4182,19 @@ static void remove_package(const HbPackage* package) {
         }
         draw_uninstall_progress(g_ui, package->title, 1, 1, package->title);
     }
+    /* Remove hbMenu mirror for iz2s/kaihen module installs. */
+    {
+        char canonical[MAX_NRO_PATH] = "";
+        package_canonical_nro(package, canonical, sizeof(canonical));
+        const char* module_file = canonical[0] ? canonical : (installed_file[0] ? installed_file : NULL);
+        if (module_file && ends_with_ci(module_file, ".nro") &&
+            (strncmp(module_file, "sdmc:/iz2s/", 11) == 0 || strncmp(module_file, "sdmc:/kaihen/", 13) == 0)) {
+            char safe[96]; sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+            const char* base = strrchr(module_file, '/'); base = base ? base + 1 : module_file;
+            char hb_path[MAX_NRO_PATH]; snprintf(hb_path, sizeof(hb_path), "sdmc:/switch/%s/%s", safe, base);
+            if (!is_protected_path(hb_path)) { remove(hb_path); char tmp[512]; snprintf(tmp,sizeof(tmp),"%s",hb_path); prune_empty_parents(tmp); }
+        }
+    }
     char path[512];
     if (state_path(package, path, sizeof(path)) == 0)
         remove(path);
