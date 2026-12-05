@@ -4072,6 +4072,8 @@ static void remove_package(const HbPackage* package) {
     }
     bool removed_any = (list_result > 0);
     if (list_result == 0) {
+        /* No file list: show progress and remove known file / canonical app dir. */
+        draw_uninstall_progress(g_ui, package->title, 0, 1, NULL);
         char target[MAX_NRO_PATH] = "";
         if (has_state && installed_file[0] && access(installed_file, F_OK) == 0) {
             snprintf(target, sizeof(target), "%s", installed_file);
@@ -4103,22 +4105,25 @@ static void remove_package(const HbPackage* package) {
             removed_any = true;
             prune_empty_parents(target);
         }
-    }
-    /* Also remove the canonical per-app dir (safe, bounded) so leftovers don't
-       keep showing as broken folders in hbmenu. */
-    char canonical[MAX_NRO_PATH] = "";
-    package_canonical_nro(package, canonical, sizeof(canonical));
-    if (canonical[0]) {
-        char app_dir[512];
-        snprintf(app_dir, sizeof(app_dir), "%s", canonical);
-        char* slash = strrchr(app_dir, '/');
-        if (slash) {
-            *slash = '\0';
-            if (is_safe_app_dir(app_dir)) {
-                remove_tree_recursive(app_dir);
-                removed_any = true;
+        /* Bounded fallback: remove the canonical per-app dir only when we have no
+           file list (legacy/broken installs). This avoids a slow full-tree walk
+           after a normal file-list uninstall. */
+        char canonical[MAX_NRO_PATH] = "";
+        package_canonical_nro(package, canonical, sizeof(canonical));
+        if (canonical[0]) {
+            char app_dir[512];
+            snprintf(app_dir, sizeof(app_dir), "%s", canonical);
+            char* slash = strrchr(app_dir, '/');
+            if (slash) {
+                *slash = '\0';
+                if (is_safe_app_dir(app_dir)) {
+                    draw_uninstall_progress(g_ui, package->title, 0, 1, app_dir);
+                    remove_tree_recursive(app_dir);
+                    removed_any = true;
+                }
             }
         }
+        draw_uninstall_progress(g_ui, package->title, 1, 1, package->title);
     }
     char path[512];
     if (state_path(package, path, sizeof(path)) == 0)
