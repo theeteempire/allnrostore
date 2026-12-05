@@ -537,11 +537,29 @@ static void sanitize_name_component(const char* in, char* out, size_t out_size) 
 /* Canonical installed NRO path. One package => one predictable location.
  * This prevents archive extracts / fuzzy scans from scattering files where
  * hbmenu cannot find them, and lets update/delete target the same file. */
+static bool hbmenu_visible_nro_path(const char* path) {
+    if (!path || strncmp(path, "sdmc:/", 6) != 0)
+        return false;
+    if (strcasecmp(path, "sdmc:/hbmenu.nro") == 0)
+        return true;
+    if (strncmp(path, "sdmc:/switch/", 13) == 0)
+        return true;
+    if (strncmp(path, "sdmc:/iz2s/", 11) == 0)
+        return true;
+    return false;
+}
+
 static void package_canonical_nro(const HbPackage* package, char* out, size_t out_size) {
     out[0] = '\0';
     if (package->install_as[0] && strncmp(package->install_as, "sdmc:/", 6) == 0) {
-        snprintf(out, out_size, "%s", package->install_as);
-        return;
+        if (hbmenu_visible_nro_path(package->install_as) || ends_with_ci(package->install_as, ".nro")) {
+            /* Respect explicit absolute install path, but prefer hbMenu-visible locations. */
+            if (hbmenu_visible_nro_path(package->install_as)) {
+                snprintf(out, out_size, "%s", package->install_as);
+                return;
+            }
+        }
+        /* Fall through: absolute path outside hbMenu-visible areas is relocated below. */
     }
 
     const char* source = package->install_as[0] ? package->install_as
@@ -564,9 +582,19 @@ static void package_canonical_nro(const HbPackage* package, char* out, size_t ou
                                  strcmp(package->target, "sdmc:/switch") == 0 ||
                                  strcmp(package->target, "sdmc:/switch/") == 0);
     const bool archive = archive_is_archive(package->asset);
-    if (!generic_target) {
-        /* Explicit app-specific folder (e.g. sdmc:/switch/foo) - keep it. */
+    const bool target_visible = (package->target[0] &&
+        (strncmp(package->target, "sdmc:/switch/", 13) == 0 ||
+         strncmp(package->target, "sdmc:/switch", 12) == 0 ||
+         strncmp(package->target, "sdmc:/iz2s/", 11) == 0 ||
+         strcasecmp(package->target, "sdmc:/") == 0));
+    if (!generic_target && target_visible) {
+        /* Explicit app-specific folder (e.g. sdmc:/switch/foo, /iz2s/modules/...) - keep it. */
         snprintf(dir, sizeof(dir), "%s", package->target);
+    } else if (!generic_target && !target_visible) {
+        /* Explicit but not hbMenu-visible (e.g. /brewstore/apps/...): relocate into /switch. */
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        snprintf(dir, sizeof(dir), "sdmc:/switch/%s", safe);
     } else if (archive && !package->member[0]) {
         /* Full-archive extract must be contained so it can't litter /switch. */
         char safe[96];
@@ -1061,6 +1089,8 @@ static const InstalledState* package_state(const HbPackage* package) {
                     (package->sha256[0] && installed_hash[0] &&
                      strcasecmp(package->sha256, installed_hash) != 0))
                     state->update = true;
+                /* Trust store state. External hash scan can false-positive when the
+                   catalog hash refers to an archive/member different from the file on SD. */
             } else {
                 const unsigned long long published = package_published_timestamp(package);
                 struct stat installed_status;
@@ -1069,8 +1099,9 @@ static const InstalledState* package_state(const HbPackage* package) {
                     installed_status.st_mtime > 0 &&
                     (unsigned long long)installed_status.st_mtime < published)
                     state->update = true;
+                /* No store state: use external file hash as a best-effort hint only. */
+                check_external_update(package, state);
             }
-            check_external_update(package, state);
         } else {
             state->times_known = true;
         }
