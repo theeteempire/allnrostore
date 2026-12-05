@@ -1239,31 +1239,6 @@ static void clear_marks(void) {
     g_marked_count = 0;
 }
 
-static int mark_all_updates(void) {
-    clear_marks();
-    for (int i = 0; i < g_manifest.count; i++) {
-        HbPackage* package = &g_manifest.items[i];
-        if (package->local_only || package->protected_entry)
-            continue;
-        if (package_has_update(package))
-            toggle_mark(package);
-    }
-    return g_marked_count;
-}
-
-static void update_all_apps(PadState* pad) {
-    const int count = mark_all_updates();
-    if (count <= 0) {
-        set_status("No updates available.");
-        draw_shop(g_ui);
-        return;
-    }
-    set_status("Updating %d app%s...", count, count == 1 ? "" : "s");
-    draw_shop(g_ui);
-    HbPackage* current = visible_package(g_selected);
-    install_selected_or_current(current ? current : &g_manifest.items[0], pad);
-}
-
 static int visible_count(void) {
     rebuild_visible();
     return g_visible_count;
@@ -4389,6 +4364,18 @@ static bool batch_install(const PreparedPackage* prepared) {
     return true;
 }
 
+
+static int mark_all_updates(void) {
+    clear_marks();
+    for (int i = 0; i < g_manifest.count; i++) {
+        HbPackage* package = &g_manifest.items[i];
+        if (package->local_only || package->protected_entry)
+            continue;
+        if (package_has_update(package))
+            toggle_mark(package);
+    }
+    return g_marked_count;
+}
 static void install_selected_or_current(HbPackage* current, PadState* pad) {
     (void)pad;
     if (!g_marked_count) {
@@ -4444,6 +4431,19 @@ static void install_selected_or_current(HbPackage* current, PadState* pad) {
     free(prepared);
     clamp_selection();
     draw_shop(g_ui);
+}
+
+static void update_all_apps(PadState* pad) {
+    const int count = mark_all_updates();
+    if (count <= 0) {
+        set_status("No updates available.");
+        draw_shop(g_ui);
+        return;
+    }
+    set_status("Updating %d app%s...", count, count == 1 ? "" : "s");
+    draw_shop(g_ui);
+    HbPackage* current = visible_package(g_selected);
+    install_selected_or_current(current ? current : &g_manifest.items[0], pad);
 }
 
 static void draw_context(Ui* ui) {
