@@ -187,7 +187,7 @@ static AppSettings g_settings;
 static FILE* g_catalog_log;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.8"
+#define APP_VERSION "2.9"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -5803,40 +5803,39 @@ int main(void) {
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
     http_set_proxy_prefix(g_settings.download_proxy);
 
-    if (g_network_ready) {
-        draw_loading(&ui, "Checking for SW2 Store update...");
-        check_self_update();
-    }
-
     hidInitializeKeyboard();
     draw_loading(&ui, "Loading local catalog...");
     refresh_catalogs(false);
     restore_nav_state();
-    if (g_manifest.count > 0 && g_manifest.count <= ICON_LAZY_THRESHOLD &&
-        g_network_ready) {
-        icon_prefetch_start(true);
-        while (appletMainLoop() && g_icon_prefetch.running &&
-               !g_icon_prefetch.complete) {
-            padUpdate(&pad);
-            if (padGetButtonsDown(&pad) & HidNpadButton_B) {
-                icon_prefetch_set_lazy();
-                break;
-            }
-            draw_icon_loading(&ui, g_icon_prefetch.done, g_icon_prefetch.total,
-                              "Loading icons...");
-        }
-        g_status[0] = '\0';
-    }
+    /* Show cached catalog immediately; do slow work in background. */
     draw_shop(&ui);
+    if (g_network_ready && g_manifest.count > 0) {
+        icon_prefetch_start(true);
+    }
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
+    else if (g_network_ready)
+        set_status("Local catalog ready.");
     else
-        set_status("Local catalog ready. No network sync started.");
+        set_status("Local catalog ready. No network.");
     draw_shop(&ui);
-    if (g_self_update_available) {
-        g_confirm_action = CONFIRM_SELF_UPDATE;
-        g_confirm_yes = true;
-        draw_confirm(&ui);
+
+    /* Check for app update after UI is visible (non-blocking perception). */
+    if (g_network_ready) {
+        set_status("Checking for SW2 Store update...");
+        draw_shop(&ui);
+        check_self_update();
+        if (g_self_update_available) {
+            g_confirm_action = CONFIRM_SELF_UPDATE;
+            g_confirm_yes = true;
+            draw_confirm(&ui);
+        } else {
+            if (catalog_sync_start())
+                set_status("Syncing catalog in background...");
+            else
+                set_status("Local catalog ready.");
+            draw_shop(&ui);
+        }
     }
 
     while (!g_quit && appletMainLoop()) {
