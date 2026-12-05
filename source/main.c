@@ -754,6 +754,31 @@ static void clear_logs(void) {
     set_status("Logs cleared.");
 }
 
+/* Downloads are written to the SD card cache. A crash or a cancelled batch can
+ * leave hundreds of megabytes behind, so sweep the fixed temp names at launch. */
+static void clean_stale_cache(void) {
+    static const char* const fixed[] = {
+        CACHE_DIR "/release-asset",
+        CACHE_DIR "/package.zip",
+        CACHE_DIR "/sw2store-update.nro",
+    };
+    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+        remove(fixed[i]);
+    DIR* dir = opendir(CACHE_DIR);
+    if (!dir)
+        return;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strncmp(entry->d_name, "batch-", 6) != 0)
+            continue;
+        char path[512];
+        const int written = snprintf(path, sizeof(path), CACHE_DIR "/%s", entry->d_name);
+        if (written > 0 && (size_t)written < sizeof(path))
+            remove(path);
+    }
+    closedir(dir);
+}
+
 static int state_path(const HbPackage* package, char* out, size_t out_size) {
     const int written = snprintf(out, out_size, INSTALLED_DIR "/%s", package->name);
     return written > 0 && (size_t)written < out_size ? 0 : -1;
@@ -4204,6 +4229,7 @@ static void install_package(const HbPackage* package, PadState* pad,
     log_event("OK install %s v%s -> %s sha=%s", package->name, package->version,
               state_file[0] ? state_file : "(no file)",
               installed_hash[0] ? installed_hash : hash);
+    remove(cache); /* Do not leave the downloaded asset on the SD card. */
     install_redraw();
 }
 
@@ -4735,6 +4761,7 @@ static void install_selected_or_current(HbPackage* current, PadState* pad) {
         g_batch_completed = number - 1;
         if (prepared[i].ok && !batch_install(&prepared[i]))
             log_event("FAIL batch-install %s", prepared[i].package->name);
+        remove(prepared[i].cache); /* Batch downloads are temporary. */
         g_batch_completed = number;
     }
     if (!g_batch_stop && total) {
@@ -6185,6 +6212,7 @@ int main(void) {
     path_mkdirs(ICON_DIR);
     path_mkdirs(INSTALLED_DIR);
     rewrite_installed_paths();
+    clean_stale_cache();
     path_mkdirs(REPO_CACHE_DIR);
     path_mkdirs(README_DIR);
     log_event("START SW2 Store %s", APP_VERSION);
