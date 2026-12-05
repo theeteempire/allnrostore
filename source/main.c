@@ -35,8 +35,9 @@
 #include "version.h"
 #include "zip.h"
 
-#define BREWSTORE_ROOT "sdmc:/brewstore"
-#define LEGACY_BREWSTORE_ROOT "sdmc:/switch/brewstore"
+#define BREWSTORE_ROOT "sdmc:/sw2store"
+#define LEGACY_BREWSTORE_ROOT "sdmc:/brewstore"
+#define LEGACY_BREWSTORE_ROOT_2 "sdmc:/switch/brewstore"
 #define MANIFEST_PATH BREWSTORE_ROOT "/packages.json"
 #define CACHE_DIR BREWSTORE_ROOT "/cache"
 #define ICON_DIR CACHE_DIR "/icons"
@@ -187,7 +188,7 @@ static AppSettings g_settings;
 static FILE* g_catalog_log;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.11"
+#define APP_VERSION "2.12"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -5383,45 +5384,36 @@ static void rewrite_installed_paths(void) {
     closedir(dir);
 }
 
-static bool move_legacy_entry(const char* name) {
+static bool move_legacy_entry_from(const char* legacy_root, const char* name) {
     char old_path[512];
     char new_path[512];
-    snprintf(old_path, sizeof(old_path), "%s/%s", LEGACY_BREWSTORE_ROOT, name);
+    snprintf(old_path, sizeof(old_path), "%s/%s", legacy_root, name);
     snprintf(new_path, sizeof(new_path), "%s/%s", BREWSTORE_ROOT, name);
     if (access(new_path, F_OK) == 0 || access(old_path, F_OK) != 0)
         return false;
     return rename(old_path, new_path) == 0;
 }
 
-static void migrate_brewstore_root(void) {
-    if (access(LEGACY_BREWSTORE_ROOT, F_OK) != 0)
+static void migrate_one_root(const char* legacy_root) {
+    if (access(legacy_root, F_OK) != 0)
         return;
 
-    bool moved = false;
-    bool apps_moved = false;
     if (access(BREWSTORE_ROOT, F_OK) != 0) {
-        if (rename(LEGACY_BREWSTORE_ROOT, BREWSTORE_ROOT) != 0)
-            return;
-        moved = true;
-        apps_moved = true;
-    } else {
-        const char* entries[] = {
-            "packages.json", "test-repo.json", "repos.json", "settings.json",
-            "cache", "installed", "apps"
-        };
-        for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
-            if (move_legacy_entry(entries[i])) {
-                moved = true;
-                if (strcmp(entries[i], "apps") == 0)
-                    apps_moved = true;
-            }
-        }
-    }
-    if (!moved || !apps_moved)
+        rename(legacy_root, BREWSTORE_ROOT);
         return;
-    rewrite_installed_paths();
-    replace_file_prefix(SHORTCUTS_PATH, "sdmc:/switch/brewstore/apps/",
-                        "sdmc:/brewstore/apps/");
+    }
+    const char* entries[] = {
+        "packages.json", "test-repo.json", "repos.json", "settings.json",
+        "cache", "installed", "apps"
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++)
+        move_legacy_entry_from(legacy_root, entries[i]);
+}
+
+static void migrate_brewstore_root(void) {
+    /* Prefer current sw2store data; migrate old brewstore-named data if needed. */
+    migrate_one_root(LEGACY_BREWSTORE_ROOT);
+    migrate_one_root(LEGACY_BREWSTORE_ROOT_2);
 }
 
 static bool is_legacy_default_repository(const char* url) {
