@@ -195,7 +195,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.14"
+#define APP_VERSION "2.15"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -849,6 +849,10 @@ static bool read_state(const HbPackage* package, char* version, size_t version_s
         return false;
     }
     trim_newline(version);
+    /* Some old state files were saved with a UTF-8 BOM. */
+    if ((unsigned char)version[0] == 0xEF && (unsigned char)version[1] == 0xBB &&
+        (unsigned char)version[2] == 0xBF)
+        memmove(version, version + 3, strlen(version + 3) + 1);
     char line[256];
     while (fgets(line, sizeof(line), file)) {
         trim_newline(line);
@@ -2730,6 +2734,45 @@ static void check_self_update(void) {
     g_self_update_available = true;
 }
 
+static void manual_self_update_check(void) {
+    if (!g_network_ready) {
+        set_status("No network. Current version: %s", APP_VERSION);
+        draw_settings(g_ui);
+        return;
+    }
+    set_status("Checking SW2 Store update... (current %s)", APP_VERSION);
+    draw_settings(g_ui);
+    g_self_update_available = false;
+    g_self_update_version[0] = '\0';
+    g_self_update_url[0] = '\0';
+    g_self_update_asset[0] = '\0';
+    g_self_update_sha[0] = '\0';
+    check_self_update();
+    if (g_self_update_available) {
+        set_status("New version available: %s (installed %s). Press A to install.",
+                   g_self_update_version, APP_VERSION);
+        draw_settings(g_ui);
+        g_confirm_action = CONFIRM_SELF_UPDATE;
+        g_confirm_yes = true;
+        draw_confirm(g_ui);
+        return;
+    }
+    /* Show the catalog's known version when available. */
+    const char* catalog_version = NULL;
+    for (int i = 0; i < g_manifest.count; i++) {
+        if (strcasecmp(g_manifest.items[i].name, "sw2store") == 0) {
+            catalog_version = g_manifest.items[i].version;
+            break;
+        }
+    }
+    if (catalog_version && catalog_version[0])
+        set_status("SW2 Store is up to date. Installed %s / catalog %s.", APP_VERSION, catalog_version);
+    else
+        set_status("SW2 Store is up to date. Installed %s.", APP_VERSION);
+    log_event("SELF-UPDATE manual check: up to date (installed %s)", APP_VERSION);
+    draw_settings(g_ui);
+}
+
 static void perform_self_update(void) {
     if (!g_self_update_available || !g_self_update_url[0]) {
         set_status("No app update available.");
@@ -3051,8 +3094,8 @@ static void draw_settings(Ui* ui) {
         return;
     touch_targets_clear();
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_SETTING_BACK, 0);
-    if (g_setting_row > 5)
-        g_setting_row = 5;
+    if (g_setting_row > 6)
+        g_setting_row = 6;
 
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -3101,6 +3144,21 @@ static void draw_settings(Ui* ui) {
     touch_add(24, 428, UI_WIDTH - 48, 62, TCH_SETTING, 5);
     ui_text(ui, 40, 438, "Clear catalog cache", 17, COLOR_TEXT);
     ui_text(ui, 40, 464, "Delete downloaded manifests and refresh", 13, COLOR_MUTED);
+
+    if (g_setting_row == 6)
+        ui_rect(ui, 24, 496, UI_WIDTH - 48, 62, COLOR_CARD_HOVER);
+    touch_add(24, 496, UI_WIDTH - 48, 62, TCH_SETTING, 6);
+    ui_text(ui, 40, 506, "SW2 Store version / check update", 17, COLOR_TEXT);
+    {
+        char version_line[160];
+        if (g_self_update_available)
+            snprintf(version_line, sizeof(version_line), "Installed %s  ->  latest %s (press A to install)",
+                     APP_VERSION, g_self_update_version[0] ? g_self_update_version : "?");
+        else
+            snprintf(version_line, sizeof(version_line), "Installed %s  (press A to check for updates)", APP_VERSION);
+        ui_text_truncated(ui, 40, 532, version_line, 13,
+                          g_self_update_available ? COLOR_ACCENT : COLOR_MUTED, UI_WIDTH - 80);
+    }
 
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
     if (g_status[0])
@@ -6111,15 +6169,17 @@ static bool handle_settings_touch(const TouchRegion* region) {
         g_setting_row = region->index;
         if (g_setting_row < 0)
             g_setting_row = 0;
-        if (g_setting_row > 5)
-            g_setting_row = 5;
+        if (g_setting_row > 6)
+            g_setting_row = 6;
         switch (g_setting_row) {
             case 0: edit_default_path(); break;
             case 1: edit_proxy(); break;
             case 2: cycle_button_theme(1); break;
             case 3: toggle_ignore_sha(); break;
             case 4: toggle_animations(); break;
-            default: clear_catalog_cache(); break;
+            case 5: clear_catalog_cache(); break;
+            case 6: manual_self_update_check(); break;
+            default: break;
         }
     } else if (region->kind == TCH_SETTING_REPOS) {
         g_settings_screen = false;
@@ -6549,7 +6609,7 @@ int main(void) {
                 g_setting_row--;
                 changed = true;
             } else if (((down & HidNpadButton_Down) || key_down) &&
-                       g_setting_row < 5) {
+                       g_setting_row < 6) {
                 g_setting_row++;
                 changed = true;
             } else if (g_setting_row == 2 &&
@@ -6567,6 +6627,9 @@ int main(void) {
             } else if (g_setting_row == 5 &&
                        ((down & HidNpadButton_A) || key_accept)) {
                 clear_catalog_cache();
+            } else if (g_setting_row == 6 &&
+                       ((down & HidNpadButton_A) || key_accept)) {
+                manual_self_update_check();
             } else if ((down & HidNpadButton_A) || key_accept) {
                 if (g_setting_row == 0)
                     edit_default_path();
