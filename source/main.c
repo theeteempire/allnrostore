@@ -187,7 +187,7 @@ static AppSettings g_settings;
 static FILE* g_catalog_log;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.9"
+#define APP_VERSION "2.10"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
