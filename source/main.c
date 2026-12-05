@@ -187,7 +187,7 @@ static AppSettings g_settings;
 static FILE* g_catalog_log;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.7"
+#define APP_VERSION "2.8"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -278,6 +278,7 @@ typedef enum {
     TCH_FOOTER_VERSIONS,
     TCH_FOOTER_CATEGORY,
     TCH_FOOTER_ICONS,
+    TCH_FOOTER_UPDATE_ALL,
     TCH_FOOTER_EXIT,
 } TouchKind;
 
@@ -1238,6 +1239,31 @@ static void clear_marks(void) {
     g_marked_count = 0;
 }
 
+static int mark_all_updates(void) {
+    clear_marks();
+    for (int i = 0; i < g_manifest.count; i++) {
+        HbPackage* package = &g_manifest.items[i];
+        if (package->local_only || package->protected_entry)
+            continue;
+        if (package_has_update(package))
+            toggle_mark(package);
+    }
+    return g_marked_count;
+}
+
+static void update_all_apps(PadState* pad) {
+    const int count = mark_all_updates();
+    if (count <= 0) {
+        set_status("No updates available.");
+        draw_shop(g_ui);
+        return;
+    }
+    set_status("Updating %d app%s...", count, count == 1 ? "" : "s");
+    draw_shop(g_ui);
+    HbPackage* current = visible_package(g_selected);
+    install_selected_or_current(current ? current : &g_manifest.items[0], pad);
+}
+
 static int visible_count(void) {
     rebuild_visible();
     return g_visible_count;
@@ -2091,6 +2117,7 @@ static void draw_footer_chips(Ui* ui) {
         {"RS ver", TCH_FOOTER_VERSIONS},
         {"Cat", TCH_FOOTER_CATEGORY},
         {"Icons wait", TCH_FOOTER_ICONS},
+        {"+ update all", TCH_FOOTER_UPDATE_ALL},
         {"B exit", TCH_FOOTER_EXIT},
     };
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
@@ -5587,6 +5614,9 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
                 draw_shop(g_ui);
             }
             return true;
+        case TCH_FOOTER_UPDATE_ALL:
+            update_all_apps(g_pad);
+            return true;
         case TCH_FOOTER_EXIT:
             g_quit = true;
             return true;
@@ -6287,6 +6317,10 @@ int main(void) {
             g_scroll_page = 0;
             clamp_selection();
             changed = true;
+        } else if (down & HidNpadButton_Plus) {
+            update_all_apps(&pad);
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
         } else if (visible_count() && ((down & HidNpadButton_A) || key_accept)) {
             HbPackage* package = visible_package(g_selected);
             if (package) {
