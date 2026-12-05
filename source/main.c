@@ -547,6 +547,8 @@ static bool hbmenu_visible_nro_path(const char* path) {
         return true;
     if (strncmp(path, "sdmc:/iz2s/", 11) == 0)
         return true;
+    if (strncmp(path, "sdmc:/kaihen/", 13) == 0)
+        return true;
     return false;
 }
 
@@ -587,6 +589,7 @@ static void package_canonical_nro(const HbPackage* package, char* out, size_t ou
         (strncmp(package->target, "sdmc:/switch/", 13) == 0 ||
          strncmp(package->target, "sdmc:/switch", 12) == 0 ||
          strncmp(package->target, "sdmc:/iz2s/", 11) == 0 ||
+         strncmp(package->target, "sdmc:/kaihen/", 13) == 0 ||
          strcasecmp(package->target, "sdmc:/") == 0));
     if (!generic_target && target_visible) {
         /* Explicit app-specific folder (e.g. sdmc:/switch/foo, /iz2s/modules/...) - keep it. */
@@ -3970,6 +3973,22 @@ static void install_package(const HbPackage* package, PadState* pad,
         prune_empty_parents(old_file);
     }
     preserve_hbmenu_star(old_file, new_file[0] ? new_file : installed_file);
+    /* If installed as iz2s/kaihen module, also keep an hbMenu-visible copy in /switch. */
+    if (installed_file[0] && ends_with_ci(installed_file, ".nro") &&
+        (strncmp(installed_file, "sdmc:/iz2s/", 11) == 0 || strncmp(installed_file, "sdmc:/kaihen/", 13) == 0)) {
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        const char* base = strrchr(installed_file, '/'); base = base ? base + 1 : installed_file;
+        char hb_dir[256]; char hb_path[MAX_NRO_PATH];
+        snprintf(hb_dir, sizeof(hb_dir), "sdmc:/switch/%s", safe);
+        path_mkdirs(hb_dir);
+        snprintf(hb_path, sizeof(hb_path), "%s/%s", hb_dir, base);
+        if (strcasecmp(hb_path, installed_file) != 0) {
+            remove(hb_path);
+            if (path_copy_file(installed_file, hb_path) == 0)
+                capture_single(package, hb_path);
+        }
+    }
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
         installed_at = now;
@@ -4396,6 +4415,21 @@ static bool batch_install(const PreparedPackage* prepared) {
         prune_empty_parents(old_file);
     }
     preserve_hbmenu_star(old_file, new_file[0] ? new_file : installed_file);
+    if (installed_file[0] && ends_with_ci(installed_file, ".nro") &&
+        (strncmp(installed_file, "sdmc:/iz2s/", 11) == 0 || strncmp(installed_file, "sdmc:/kaihen/", 13) == 0)) {
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        const char* base = strrchr(installed_file, '/'); base = base ? base + 1 : installed_file;
+        char hb_dir[256]; char hb_path[MAX_NRO_PATH];
+        snprintf(hb_dir, sizeof(hb_dir), "sdmc:/switch/%s", safe);
+        path_mkdirs(hb_dir);
+        snprintf(hb_path, sizeof(hb_path), "%s/%s", hb_dir, base);
+        if (strcasecmp(hb_path, installed_file) != 0) {
+            remove(hb_path);
+            if (path_copy_file(installed_file, hb_path) == 0)
+                capture_single(package, hb_path);
+        }
+    }
     const unsigned long long now = (unsigned long long)time(NULL);
     if (!installed_at)
         installed_at = now;
