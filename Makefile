@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	SW2 Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	2.12
+APP_VERSION	:=	2.13
 
 #---------------------------------------------------------------------------------
 # options for code generation
