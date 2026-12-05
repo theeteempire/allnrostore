@@ -187,7 +187,7 @@ static AppSettings g_settings;
 static FILE* g_catalog_log;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.10"
+#define APP_VERSION "2.11"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -611,6 +611,12 @@ static void package_canonical_nro(const HbPackage* package, char* out, size_t ou
         dir[--dlen] = '\0';
     }
     snprintf(out, out_size, "%s/%s", dir, filename);
+    /* Hard rule: installs/updates must end up hbMenu-visible (or explicit iz2s module). */
+    if (!hbmenu_visible_nro_path(out)) {
+        char safe[96];
+        sanitize_name_component(package->name[0] ? package->name : "app", safe, sizeof(safe));
+        snprintf(out, out_size, "sdmc:/switch/%s/%s.nro", safe, safe);
+    }
 }
 
 static void package_install_path(const HbPackage* package, char* out, size_t out_size) {
