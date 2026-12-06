@@ -2718,7 +2718,7 @@ static void draw_shop_content(Ui* ui) {
         int slot_start = 0;
         int slot_end = 0;
         scroll_visible_slots(shift, &slot_start, &slot_end);
-        /* Small top/bottom breathing room so selection halo is not clipped. */`r`n        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT);
+        /* Small top/bottom breathing room so selection halo is not clipped. */`r`n        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT + 8);
         if (g_list_view) {
             for (int slot = slot_start; slot <= slot_end; slot++) {
                 const int index = first + slot;
