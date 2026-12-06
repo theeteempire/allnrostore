@@ -1200,8 +1200,8 @@ static const InstalledState* package_state(const HbPackage* package) {
                     installed_status.st_mtime > 0 &&
                     (unsigned long long)installed_status.st_mtime < published)
                     state->update = true;
-                /* No store state: use external file hash as a best-effort hint only. */
-                check_external_update(package, state);
+                /* No store state: avoid hashing large files on UI thread.
+                 * External hash hint is deferred; keep UI responsive. */
             }
         } else {
             state->times_known = true;
@@ -6953,6 +6953,10 @@ int main(void) {
     refresh_catalogs(false);
     draw_loading(&ui, "Preparing library...", 75);
     restore_nav_state();
+    /* Precompute install/update states once so category/filter switches stay instant. */
+    draw_loading(&ui, "Checking installed apps...", 85);
+    for (int i = 0; i < g_manifest.count; i++)
+        (void)package_state(&g_manifest.items[i]);
     /* Show cached catalog immediately; do slow work in background. */
     g_sidebar_focus = false;
     g_sidebar_selected = SIDEBAR_NAV_ALL;
