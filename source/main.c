@@ -2654,6 +2654,7 @@ static bool readme_for(HbPackage* package) {
 static void draw_shop_content(Ui* ui);
 static bool catalog_sync_active(void);
 static volatile bool g_state_scan_running;
+static Thread g_state_scan_thread;
 
 static void draw_shop(Ui* ui) {
     if (!ui)
