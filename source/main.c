@@ -494,6 +494,7 @@ static bool name_contains_ci(const char* text, const char* needle);
 static bool prompt_text(const char* header, const char* guide, const char* initial,
                         char* out, size_t out_size);
 static void draw_confirm(Ui* ui);
+static void draw_settings(Ui* ui);
 static void remove_package(const HbPackage* package);
 static void add_test_repo(void);
 static void add_repository(void);
