@@ -9,7 +9,7 @@ endif
 include $(DEVKITPRO)/libounce/switch2_rules
 
 #---------------------------------------------------------------------------------
-TARGET		:=	sw2store
+TARGET		:=	allnrostore
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	assets

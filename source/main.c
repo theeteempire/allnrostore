@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// brewstore: a homebrew package browser for SD-card NROs and assets.
+// All NRO Store: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub releases/archives, verifies optional SHA-256, and installs
 // them under sdmc:/switch (or an explicit /iz2s module path). No NSP/NAND content.
 #include <switch.h>
@@ -38,12 +38,13 @@
 #include "zip.h"
 
 /* Public brand. The on-disk folder, catalog name and update repository stay
- * "sw2store" so existing installs and self-updates keep working. */
+ * "allnrostore" is the canonical name. Legacy "sw2store" paths are migrated. */
 #define APP_BRAND "All NRO Store"
 #define APP_BRAND_TOP "ALL NRO"
 #define APP_BRAND_BOTTOM "STORE"
 
-#define BREWSTORE_ROOT "sdmc:/sw2store"
+#define BREWSTORE_ROOT "sdmc:/allnrostore"
+#define LEGACY_SW2STORE_ROOT "sdmc:/sw2store"
 #define LEGACY_BREWSTORE_ROOT "sdmc:/brewstore"
 #define LEGACY_BREWSTORE_ROOT_2 "sdmc:/switch/brewstore"
 #define MANIFEST_PATH BREWSTORE_ROOT "/packages.json"
@@ -54,11 +55,13 @@
 #define REPOS_PATH BREWSTORE_ROOT "/repos.json"
 #define TEST_REPO_PATH BREWSTORE_ROOT "/test-repo.json"
 #define INSTALLED_DIR BREWSTORE_ROOT "/installed"
-#define ERROR_LOG_PATH BREWSTORE_ROOT "/sw2store.log"
+#define ERROR_LOG_PATH BREWSTORE_ROOT "/allnrostore.log"
+#define LEGACY_ERROR_LOG_PATH LEGACY_SW2STORE_ROOT "/sw2store.log"
 #define README_DIR CACHE_DIR "/readme"
 #define SETTINGS_PATH BREWSTORE_ROOT "/settings.json"
 #define SHORTCUTS_PATH "sdmc:/switch/shortcuts.txt"
-#define DEFAULT_REPO_URL "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/catalog.json"
+#define DEFAULT_REPO_URL "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
+#define LEGACY_DEFAULT_REPO_URL_2 "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
 #define LEGACY_DEFAULT_REPO_URL "https://raw.githubusercontent.com/HerXayah/brewstore-repo/main/catalog.json"
 #define ASSET_URL_BASE "https://raw.githubusercontent.com/HerXayah/brewstore/main/assets/"
 #define PROGRESS_ASSET_COUNT 6
@@ -134,7 +137,7 @@ static bool is_protected_path(const char* path) {
         "sdmc:/hbmenu.nro",
         "sdmc:/switch/ounceshell/ounceshell.nro",
         "sdmc:/switch/sw2transfer/sw2transfer.nro",
-        "sdmc:/switch/sw2store/sw2store.nro",
+        "sdmc:/switch/allnrostore/allnrostore.nro",
     };
     for (size_t i = 0; i < sizeof(protected_paths) / sizeof(protected_paths[0]); i++) {
         if (strcasecmp(path, protected_paths[i]) == 0)
@@ -229,7 +232,8 @@ static int g_log_scroll;
 #ifndef APP_VERSION
 #define APP_VERSION "3.0.0-alpha.1"
 #endif
-#define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
+#define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
+#define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
 static char g_self_update_version[64];
 static char g_self_update_asset[128];
@@ -724,7 +728,7 @@ static void set_status(const char* format, ...) {
     va_end(args);
 }
 
-/* Persistent diagnostic log at /sw2store/sw2store.log. Install, update,
+/* Persistent diagnostic log at /allnrostore/allnrostore.log. Install, update,
  * self-update and delete failures are written here so they can be reviewed
  * after the console status line has come and gone. */
 static void log_event(const char* format, ...) {
@@ -772,7 +776,7 @@ static void clean_stale_cache(void) {
     static const char* const fixed[] = {
         CACHE_DIR "/release-asset",
         CACHE_DIR "/package.zip",
-        CACHE_DIR "/sw2store-update.nro",
+        CACHE_DIR "/allnrostore-update.nro",
     };
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         remove(fixed[i]);
@@ -3221,18 +3225,18 @@ static void update_all_apps(PadState* pad);
 static void check_self_update(void) {
     if (!g_network_ready || g_self_update_available)
         return;
-    /* The catalog carries a "sw2store" entry that GitHub Actions refreshes
+    /* The catalog carries an "allnrostore"/"sw2store" entry that GitHub Actions refreshes
      * daily. It is the primary source and avoids unauthenticated API limits. */
     for (int i = 0; i < g_manifest.count; i++) {
         const HbPackage* package = &g_manifest.items[i];
-        if (strcasecmp(package->name, "sw2store") != 0)
+        if (strcasecmp(package->name, "allnrostore") != 0 && strcasecmp(package->name, "sw2store") != 0)
             continue;
         if (!package->version[0] || !package->download_url[0] ||
             !version_is_newer(package->version, APP_VERSION))
             continue;
         snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", package->download_url);
         snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s",
-                 package->asset[0] ? package->asset : "sw2store.nro");
+                 package->asset[0] ? package->asset : "allnrostore.nro");
         snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", package->version);
         snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", package->sha256);
         g_self_update_available = true;
@@ -3260,7 +3264,7 @@ static void check_self_update(void) {
     if (!version_is_newer(best->tag, APP_VERSION))
         return;
     snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", best->url);
-    snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "sw2store.nro");
+    snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "allnrostore.nro");
     snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", best->tag);
     snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", best->sha256);
     g_self_update_available = true;
@@ -3292,7 +3296,7 @@ static void manual_self_update_check(void) {
     /* Show the catalog's known version when available. */
     const char* catalog_version = NULL;
     for (int i = 0; i < g_manifest.count; i++) {
-        if (strcasecmp(g_manifest.items[i].name, "sw2store") == 0) {
+        if (strcasecmp(g_manifest.items[i].name, "allnrostore") == 0 || strcasecmp(g_manifest.items[i].name, "sw2store") == 0) {
             catalog_version = g_manifest.items[i].version;
             break;
         }
@@ -3313,7 +3317,7 @@ static void perform_self_update(void) {
     }
     log_event("SELF-UPDATE start %s -> %s", g_self_update_version, g_self_update_url);
     char cache[512];
-    snprintf(cache, sizeof(cache), CACHE_DIR "/sw2store-update.nro");
+    snprintf(cache, sizeof(cache), CACHE_DIR "/allnrostore-update.nro");
     char err[256] = {0};
     char hash[65] = {0};
     set_status("Downloading app update %s...", g_self_update_version);
@@ -3331,8 +3335,8 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    const char* target = "sdmc:/switch/sw2store/sw2store.nro";
-    path_mkdirs("sdmc:/switch/sw2store");
+    const char* target = "sdmc:/switch/allnrostore/allnrostore.nro";
+    path_mkdirs("sdmc:/switch/allnrostore");
     /* Write to temp then rename for safety. */
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", target);
@@ -3370,7 +3374,7 @@ static void perform_self_update(void) {
 }
 
 static void add_suggested_repos(void) {
-    const char* url = "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/discovery/suggestions.json";
+    const char* url = "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/discovery/suggestions.json";
     char path[512];
     char err[256] = {0};
     char hash[65] = {0};
@@ -3748,7 +3752,7 @@ static void toggle_ignore_sha(void) {
 
 static void edit_default_path(void) {
     char path[256];
-    if (!prompt_text("Default install path", "Folder under sdmc:/switch or sdmc:/brewstore",
+    if (!prompt_text("Default install path", "Folder under sdmc:/switch or sdmc:/allnrostore",
                      g_settings.default_install_path, path, sizeof(path))) {
         set_status("Path edit cancelled.");
         draw_settings(g_ui);
@@ -3758,7 +3762,7 @@ static void edit_default_path(void) {
     while (path_length > 12 && path[path_length - 1] == '/')
         path[--path_length] = '\0';
     if (!settings_valid_path(path)) {
-        set_status("Path must be under sdmc:/switch or sdmc:/brewstore.");
+        set_status("Path must be under sdmc:/switch or sdmc:/allnrostore.");
         draw_settings(g_ui);
         return;
     }
@@ -4855,7 +4859,7 @@ static void prune_empty_parents(char* path) {
     while (slash) {
         *slash = '\0';
         if (strcmp(path, "sdmc:") == 0 || strcmp(path, "sdmc:/") == 0 ||
-            strcmp(path, "sdmc:/switch") == 0 || strcmp(path, "sdmc:/brewstore") == 0)
+            strcmp(path, "sdmc:/switch") == 0 || strcmp(path, "sdmc:/allnrostore") == 0 || strcmp(path, "sdmc:/sw2store") == 0)
             break;
         if (rmdir(path) != 0)
             break;
@@ -6387,9 +6391,18 @@ static void migrate_one_root(const char* legacy_root) {
 }
 
 static void migrate_brewstore_root(void) {
-    /* Prefer current sw2store data; migrate old brewstore-named data if needed. */
+    /* Migrate old data roots into the new allnrostore root. */
+    migrate_one_root(LEGACY_SW2STORE_ROOT);
     migrate_one_root(LEGACY_BREWSTORE_ROOT);
     migrate_one_root(LEGACY_BREWSTORE_ROOT_2);
+
+    /* Migrate old NRO location to new location. */
+    const char* old_nro = "sdmc:/switch/sw2store/sw2store.nro";
+    const char* new_nro = "sdmc:/switch/allnrostore/allnrostore.nro";
+    if (access(new_nro, F_OK) != 0 && access(old_nro, F_OK) == 0) {
+        path_mkdirs("sdmc:/switch/allnrostore");
+        rename(old_nro, new_nro);
+    }
 }
 
 static bool is_legacy_default_repository(const char* url) {

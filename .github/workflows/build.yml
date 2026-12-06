@@ -50,8 +50,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sw2store-nro
+          name: allnrostore-nro
           path: |
-            sw2store.nro
+            allnrostore.nro
             sw2store.nacp
             sw2store.elf
