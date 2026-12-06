@@ -1179,6 +1179,7 @@ static unsigned long long package_published_timestamp(const HbPackage* package) 
     return published && end && *end == '\0' ? published : 0;
 }
 
+static int ensure_installed_capacity(int needed);
 static const InstalledState* package_state(const HbPackage* package) {
     const int index = (int)(package - g_manifest.items);
     if (index < 0 || index >= g_manifest.count)
@@ -2652,6 +2653,7 @@ static bool readme_for(HbPackage* package) {
 
 static void draw_shop_content(Ui* ui);
 static bool catalog_sync_active(void);
+static volatile bool g_state_scan_running;
 
 static void draw_shop(Ui* ui) {
     if (!ui)
@@ -6921,8 +6923,7 @@ static bool handle_repo_touch(const TouchRegion* region) {
     return true;
 }
 
-static Thread g_state_scan_thread;
-static volatile bool g_state_scan_running;
+
 static void state_scan_worker(void* user) {
     (void)user;
     for (int i = 0; i < g_manifest.count; i++)
