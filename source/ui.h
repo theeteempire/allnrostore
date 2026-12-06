@@ -68,6 +68,10 @@ void ui_shadow(Ui* ui, int x, int y, int width, int height, int radius,
 void ui_line(Ui* ui, int x0, int y0, int x1, int y1, int thickness, u32 color);
 /// Filled anti-aliased circle.
 void ui_circle(Ui* ui, int center_x, int center_y, int radius, u32 color);
+/// Draws an image scaled to fit, clipped to a rounded rectangle. Used for the
+/// round icon tiles on cards and the detail screen.
+void ui_image_rounded(Ui* ui, int x, int y, int width, int height, int radius,
+                      const u32* pixels, int image_width, int image_height);
 
 typedef struct {
     u32* pixels;

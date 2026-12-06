@@ -774,6 +774,48 @@ void ui_image(Ui* ui, int x, int y, int width, int height,
     }
 }
 
+void ui_image_rounded(Ui* ui, int x, int y, int width, int height, int radius,
+                      const u32* pixels, int image_width, int image_height) {
+    if (!pixels || image_width <= 0 || image_height <= 0 || width <= 0 ||
+        height <= 0)
+        return;
+    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    if (radius == 0) {
+        ui_image(ui, x, y, width, height, pixels, image_width, image_height);
+        return;
+    }
+    const float scale_x = (float)width / (float)image_width;
+    const float scale_y = (float)height / (float)image_height;
+    const float scale = scale_x < scale_y ? scale_x : scale_y;
+    const int draw_width = (int)(image_width * scale);
+    const int draw_height = (int)(image_height * scale);
+    const int offset_x = x + (width - draw_width) / 2;
+    const int offset_y = y + (height - draw_height) / 2;
+    for (int row = 0; row < draw_height; row++) {
+        const int source_y = row * image_height / draw_height;
+        const int target_y = offset_y + row;
+        const float inset = rounded_inset(target_y - y, height, radius);
+        const float left = (float)x + inset;
+        const float right = (float)(x + width) - inset;
+        for (int column = 0; column < draw_width; column++) {
+            const int source_x = column * image_width / draw_width;
+            const int target_x = offset_x + column;
+            const float center = (float)target_x + 0.5f;
+            float coverage = 1.0f;
+            if (center < left)
+                continue;
+            if (center > right)
+                continue;
+            if (center < left + 1.0f)
+                coverage = center - left;
+            else if (center > right - 1.0f)
+                coverage = right - center;
+            blend_cov(ui, target_x, target_y,
+                      pixels[source_y * image_width + source_x], coverage);
+        }
+    }
+}
+
 int ui_gif_load_memory(const unsigned char* data, size_t size, UiGif* out) {
     memset(out, 0, sizeof(*out));
     if (!data || !size || size > 16 * 1024 * 1024)
