@@ -280,6 +280,26 @@ static int g_log_scroll;
 static char g_self_update_url[1024];
 static char g_self_update_version[64];
 static char g_self_update_asset[128];
+static bool self_update_prompt_seen_for(const char* version) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/seen_self_update.txt", BREWSTORE_ROOT);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[64] = {0};
+    fgets(buf, sizeof(buf), f);
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = 0;
+    return version && version[0] && strcmp(buf, version) == 0;
+}
+static void mark_self_update_prompt_seen(const char* version) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/seen_self_update.txt", BREWSTORE_ROOT);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fputs(version ? version : "", f);
+    fclose(f);
+}
+
 static char g_self_update_sha[65];
 static bool g_self_update_available;
 static bool g_quit;
@@ -7164,10 +7184,11 @@ int main(void) {
                     /* After the catalog is fresh, offer the app update and any
                      * package updates that appeared since the last launch. */
                     check_self_update();
-                    if (g_self_update_available) {
+                    if (g_self_update_available && !self_update_prompt_seen_for(g_self_update_version)) {
                         g_confirm_action = CONFIRM_SELF_UPDATE;
                         g_confirm_yes = true;
                         g_update_prompt_shown = true;
+                        mark_self_update_prompt_seen(g_self_update_version);
                         draw_confirm(&ui);
                     } else if (!g_update_prompt_shown) {
                         g_update_prompt_shown = true;
@@ -7194,9 +7215,10 @@ int main(void) {
             !g_context_menu && !g_confirm_action && !g_batch_active && !g_icon_load_all_screen) {
             self_update_checked = true;
             check_self_update();
-            if (g_self_update_available) {
+            if (g_self_update_available && !self_update_prompt_seen_for(g_self_update_version)) {
                 g_confirm_action = CONFIRM_SELF_UPDATE;
                 g_confirm_yes = true;
+                mark_self_update_prompt_seen(g_self_update_version);
                 draw_confirm(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
