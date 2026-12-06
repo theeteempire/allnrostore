@@ -112,24 +112,67 @@ static bool g_app_icon_loaded;
 
 /* V3 "Aurora" palette. Every screen reads these, so the whole app moves to the
  * new indigo/violet identity instead of only the shop page. */
-#define COLOR_BACKGROUND RGBA8(9, 12, 20, 255)
-#define COLOR_BACKGROUND_ALT RGBA8(20, 24, 44, 255)
-#define COLOR_PANEL RGBA8(15, 19, 30, 255)
-#define COLOR_PANEL_ALT RGBA8(23, 28, 43, 255)
-#define COLOR_CARD RGBA8(23, 28, 43, 255)
-#define COLOR_CARD_HOVER RGBA8(36, 45, 68, 255)
-#define COLOR_OUTLINE RGBA8(52, 62, 90, 255)
-#define COLOR_ACCENT RGBA8(112, 140, 255, 255)
-#define COLOR_ACCENT_ALT RGBA8(178, 124, 255, 255)
-#define COLOR_ACCENT_DIM RGBA8(43, 54, 112, 255)
-#define COLOR_TEXT RGBA8(238, 242, 252, 255)
-#define COLOR_MUTED RGBA8(146, 157, 182, 255)
-#define COLOR_GREEN RGBA8(86, 222, 168, 255)
-#define COLOR_RED RGBA8(255, 110, 116, 255)
-#define COLOR_UPDATE RGBA8(255, 184, 76, 255)
-#define COLOR_UPDATE_DIM RGBA8(90, 58, 16, 255)
-#define COLOR_REINSTALL RGBA8(96, 200, 255, 255)
-#define COLOR_REINSTALL_DIM RGBA8(28, 62, 96, 255)
+static u32 COLOR_BACKGROUND = RGBA8(9, 12, 20, 255);
+static u32 COLOR_BACKGROUND_ALT = RGBA8(20, 24, 44, 255);
+static u32 COLOR_PANEL = RGBA8(15, 19, 30, 255);
+static u32 COLOR_PANEL_ALT = RGBA8(23, 28, 43, 255);
+static u32 COLOR_CARD = RGBA8(23, 28, 43, 255);
+static u32 COLOR_CARD_HOVER = RGBA8(36, 45, 68, 255);
+static u32 COLOR_OUTLINE = RGBA8(52, 62, 90, 255);
+static u32 COLOR_ACCENT = RGBA8(112, 140, 255, 255);
+static u32 COLOR_ACCENT_ALT = RGBA8(178, 124, 255, 255);
+static u32 COLOR_ACCENT_DIM = RGBA8(43, 54, 112, 255);
+static u32 COLOR_TEXT = RGBA8(238, 242, 252, 255);
+static u32 COLOR_MUTED = RGBA8(146, 157, 182, 255);
+static u32 COLOR_GREEN = RGBA8(86, 222, 168, 255);
+static u32 COLOR_RED = RGBA8(255, 110, 116, 255);
+static u32 COLOR_UPDATE = RGBA8(255, 184, 76, 255);
+static u32 COLOR_UPDATE_DIM = RGBA8(90, 58, 16, 255);
+static u32 COLOR_REINSTALL = RGBA8(96, 200, 255, 255);
+static u32 COLOR_REINSTALL_DIM = RGBA8(28, 62, 96, 255);
+
+typedef struct {
+    const char* name;
+    u32 bg;
+    u32 bg_alt;
+    u32 panel;
+    u32 panel_alt;
+    u32 card;
+    u32 card_hover;
+    u32 outline;
+    u32 accent;
+    u32 accent_alt;
+    u32 accent_dim;
+    u32 muted;
+} UiThemePreset;
+
+static const UiThemePreset kUiThemes[] = {
+    {"Aurora",      RGBA8(9,12,20,255),  RGBA8(20,24,44,255),  RGBA8(15,19,30,255), RGBA8(23,28,43,255), RGBA8(23,28,43,255), RGBA8(36,45,68,255), RGBA8(52,62,90,255),  RGBA8(112,140,255,255), RGBA8(178,124,255,255), RGBA8(43,54,112,255), RGBA8(146,157,182,255)},
+    {"Midnight",    RGBA8(6,10,18,255),  RGBA8(12,20,36,255),  RGBA8(10,16,28,255), RGBA8(16,24,40,255), RGBA8(14,22,38,255), RGBA8(24,38,60,255), RGBA8(42,62,92,255),  RGBA8(90,170,255,255),  RGBA8(80,220,255,255),  RGBA8(24,54,90,255),  RGBA8(138,160,186,255)},
+    {"Sunset",      RGBA8(24,12,18,255), RGBA8(44,20,30,255),  RGBA8(34,18,26,255), RGBA8(48,24,34,255), RGBA8(44,24,34,255), RGBA8(66,34,48,255), RGBA8(96,54,74,255),  RGBA8(255,140,120,255), RGBA8(255,190,120,255), RGBA8(90,44,48,255),  RGBA8(196,154,166,255)},
+    {"Forest",      RGBA8(8,16,14,255),  RGBA8(14,28,24,255),  RGBA8(12,22,20,255), RGBA8(18,34,30,255), RGBA8(18,32,28,255), RGBA8(28,52,44,255), RGBA8(44,78,68,255),  RGBA8(110,220,170,255), RGBA8(140,230,140,255), RGBA8(28,70,56,255),  RGBA8(140,170,160,255)},
+    {"Rose",        RGBA8(20,10,18,255), RGBA8(40,18,34,255),  RGBA8(30,16,28,255), RGBA8(44,22,40,255), RGBA8(42,22,38,255), RGBA8(64,32,58,255), RGBA8(92,48,84,255),  RGBA8(255,130,190,255), RGBA8(255,170,220,255), RGBA8(90,40,76,255),  RGBA8(196,150,182,255)},
+    {"Mono",        RGBA8(12,12,14,255), RGBA8(24,24,28,255),  RGBA8(18,18,22,255), RGBA8(28,28,34,255), RGBA8(26,26,32,255), RGBA8(40,40,48,255), RGBA8(70,70,82,255),  RGBA8(220,220,230,255), RGBA8(170,180,210,255), RGBA8(60,60,72,255),  RGBA8(160,160,172,255)},
+};
+#define UI_THEME_COUNT ((int)(sizeof(kUiThemes) / sizeof(kUiThemes[0])))
+
+static void apply_ui_theme(int index) {
+    if (index < 0) index = 0;
+    if (index >= UI_THEME_COUNT) index = index % UI_THEME_COUNT;
+    const UiThemePreset* t = &kUiThemes[index];
+    COLOR_BACKGROUND = t->bg;
+    COLOR_BACKGROUND_ALT = t->bg_alt;
+    COLOR_PANEL = t->panel;
+    COLOR_PANEL_ALT = t->panel_alt;
+    COLOR_CARD = t->card;
+    COLOR_CARD_HOVER = t->card_hover;
+    COLOR_OUTLINE = t->outline;
+    COLOR_ACCENT = t->accent;
+    COLOR_ACCENT_ALT = t->accent_alt;
+    COLOR_ACCENT_DIM = t->accent_dim;
+    COLOR_MUTED = t->muted;
+}
+
 #define CARD_ICON_SIZE 88
 
 static bool is_protected_path(const char* path) {
@@ -2552,27 +2595,15 @@ typedef struct {
 } ButtonTheme;
 
 static const ButtonTheme kButtonThemes[BUTTON_THEME_COUNT] = {
-    {"Light blue", 1, {RGBA8(74, 144, 184, 255)}},
-    {"Lesbian", 5, {RGBA8(213, 45, 0, 255), RGBA8(239, 118, 39, 255),
-                    RGBA8(255, 154, 86, 255), RGBA8(209, 98, 164, 255),
-                    RGBA8(181, 86, 144, 255)}},
-    {"Trans", 5, {RGBA8(91, 206, 250, 255), RGBA8(245, 169, 184, 255),
-                  RGBA8(255, 255, 255, 255), RGBA8(245, 169, 184, 255),
-                  RGBA8(91, 206, 250, 255)}},
-    {"Aromantic", 5, {RGBA8(61, 165, 66, 255), RGBA8(167, 211, 121, 255),
-                      RGBA8(255, 255, 255, 255), RGBA8(169, 169, 169, 255),
-                      RGBA8(0, 0, 0, 255)}},
-    {"Gay", 6, {RGBA8(228, 3, 3, 255), RGBA8(255, 140, 0, 255),
-                RGBA8(255, 237, 0, 255), RGBA8(0, 128, 38, 255),
-                RGBA8(0, 77, 255, 255), RGBA8(117, 7, 135, 255)}},
-    {"Bisexual", 3, {RGBA8(214, 2, 112, 255), RGBA8(155, 79, 150, 255),
-                     RGBA8(0, 56, 168, 255)}},
-    {"Pansexual", 3, {RGBA8(255, 33, 140, 255), RGBA8(255, 216, 0, 255),
-                      RGBA8(33, 177, 255, 255)}},
-    {"Nonbinary", 4, {RGBA8(255, 244, 48, 255), RGBA8(255, 255, 255, 255),
-                      RGBA8(156, 89, 209, 255), RGBA8(0, 0, 0, 255)}},
-    {"Asexual", 4, {RGBA8(0, 0, 0, 255), RGBA8(163, 163, 163, 255),
-                    RGBA8(255, 255, 255, 255), RGBA8(128, 0, 128, 255)}},
+    {"Ocean Blue", 2, {RGBA8(74, 144, 255, 255), RGBA8(90, 210, 255, 255)}},
+    {"Sunset Glow", 3, {RGBA8(255, 120, 110, 255), RGBA8(255, 170, 90, 255), RGBA8(255, 210, 120, 255)}},
+    {"Mint Fresh", 2, {RGBA8(90, 220, 180, 255), RGBA8(120, 240, 210, 255)}},
+    {"Violet Dream", 2, {RGBA8(160, 120, 255, 255), RGBA8(220, 140, 255, 255)}},
+    {"Rose Gold", 3, {RGBA8(255, 140, 170, 255), RGBA8(255, 190, 160, 255), RGBA8(255, 220, 190, 255)}},
+    {"Neon Lime", 2, {RGBA8(170, 235, 90, 255), RGBA8(120, 220, 120, 255)}},
+    {"Ice Silver", 2, {RGBA8(200, 215, 235, 255), RGBA8(150, 175, 210, 255)}},
+    {"Fire Ember", 3, {RGBA8(255, 90, 80, 255), RGBA8(255, 150, 70, 255), RGBA8(255, 210, 90, 255)}},
+    {"Sky Breeze", 2, {RGBA8(100, 190, 255, 255), RGBA8(170, 230, 255, 255)}},
     {"Aurora", 2, {RGBA8(112, 140, 255, 255), RGBA8(178, 124, 255, 255)}},
 };
 
@@ -3732,12 +3763,14 @@ static void cycle_button_theme(int delta) {
     const int next = (previous + (delta < 0 ? BUTTON_THEME_COUNT - 1 : 1)) %
                      BUTTON_THEME_COUNT;
     g_settings.button_theme = next;
+    apply_ui_theme(next % UI_THEME_COUNT);
     char error[128] = {0};
     if (settings_save(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0) {
         g_settings.button_theme = previous;
+        apply_ui_theme(previous % UI_THEME_COUNT);
         set_status("Could not save settings: %s", error);
     } else {
-        set_status("Button theme: %s.", button_theme_name(next));
+        set_status("Theme: %s", button_theme_name(next));
     }
     draw_settings(g_ui);
 }
@@ -6997,6 +7030,7 @@ int main(void) {
     if (settings_load(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0)
         snprintf(g_status, sizeof(g_status), "settings.json: %s", error);
     g_list_view = g_settings.list_view != 0;
+    apply_ui_theme(g_settings.button_theme % UI_THEME_COUNT);
     path_mkdirs(g_settings.default_install_path);
 
     if (repos_load(REPOS_PATH, &g_repos, error, sizeof(error)) != 0) {
