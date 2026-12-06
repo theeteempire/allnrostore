@@ -257,7 +257,8 @@ enum {
     CONFIRM_DELETE_LOG,
     CONFIRM_DELETE_APP,
     CONFIRM_SELF_UPDATE,
-    CONFIRM_UPDATE_ALL
+    CONFIRM_UPDATE_ALL,
+    CONFIRM_RESTART_SELF_UPDATE
 };
 static int g_confirm_action;
 static int g_confirm_index;
@@ -3244,6 +3245,10 @@ static void draw_confirm(Ui* ui) {
                           : "App updates are available.";
             subtitle = "Update all";
             break;
+        case CONFIRM_RESTART_SELF_UPDATE:
+            message = "All NRO Store was updated. Restart now to apply it?";
+            subtitle = "Restart";
+            break;
         default: break;
     }
 
@@ -3447,8 +3452,10 @@ static void perform_self_update(void) {
     }
     log_event("OK self-update installed %s sha=%s", g_self_update_version, written_hash);
     g_self_update_available = false;
-    set_status("SW2 Store updated to %s. Restart the app.", g_self_update_version);
-    draw_shop(g_ui);
+    set_status("All NRO Store updated to %s.", g_self_update_version);
+    g_confirm_action = CONFIRM_RESTART_SELF_UPDATE;
+    g_confirm_yes = true;
+    draw_confirm(g_ui);
 }
 
 static void add_suggested_repos(void) {
@@ -3602,6 +3609,11 @@ static void perform_confirm(void) {
     if (g_confirm_action == CONFIRM_UPDATE_ALL) {
         g_confirm_action = CONFIRM_NONE;
         update_all_apps(g_pad);
+        return;
+    }
+    if (g_confirm_action == CONFIRM_RESTART_SELF_UPDATE) {
+        g_confirm_action = CONFIRM_NONE;
+        g_quit = true;
         return;
     }
     if (g_confirm_action == CONFIRM_DELETE_LOG) {
@@ -6859,7 +6871,7 @@ static bool handle_confirm_touch(const TouchRegion* region) {
         g_confirm_yes = false;
         const int action = g_confirm_action;
         g_confirm_action = CONFIRM_NONE;
-        if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+        if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
             draw_shop(g_ui);
         else
             draw_repo_manager(g_ui);
@@ -7270,7 +7282,7 @@ int main(void) {
                 } else {
                     const int action = g_confirm_action;
                     g_confirm_action = CONFIRM_NONE;
-                    if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+                    if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
                         draw_shop(&ui);
                     else
                         draw_repo_manager(&ui);
@@ -7281,7 +7293,7 @@ int main(void) {
                 g_ignore_b = true;
                 const int action = g_confirm_action;
                 g_confirm_action = CONFIRM_NONE;
-                if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+                if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
                     draw_shop(&ui);
                 else
                     draw_repo_manager(&ui);
