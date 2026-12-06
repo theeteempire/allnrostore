@@ -1084,12 +1084,21 @@ static bool is_installed(const HbPackage* package) {
         return true;
     if (package->marker[0] && access(package->marker, F_OK) == 0)
         return true;
+    /* Cheap state checks only on UI path. Deep scans are skipped for responsiveness. */
+    return false;
+}
+
+static bool is_installed_deep(const HbPackage* package) {
+    if (is_installed(package))
+        return true;
+    char path[512];
+    const bool has_state =
+        state_path(package, path, sizeof(path)) == 0 && access(path, F_OK) == 0;
     if (file_list_has_existing(package))
         return true;
     char found[MAX_NRO_PATH];
     if (find_installed_nro(package, found, sizeof(found)))
         return true;
-    /* Last resort for legacy non-NRO targets: only a package-specific dir. */
     if (has_state && package->target[0] &&
         strcmp(package->target, "sdmc:/switch") != 0 &&
         strcmp(package->target, "sdmc:/") != 0 &&
@@ -1173,6 +1182,8 @@ static unsigned long long package_published_timestamp(const HbPackage* package) 
 static const InstalledState* package_state(const HbPackage* package) {
     const int index = (int)(package - g_manifest.items);
     if (index < 0 || index >= g_manifest.count)
+        return NULL;
+    if (ensure_installed_capacity(g_manifest.count) != 0)
         return NULL;
     if (!g_installed[index].checked) {
         InstalledState* state = &g_installed[index];
@@ -2752,6 +2763,19 @@ static void draw_shop_content(Ui* ui) {
     const int header_x = CONTENT_X + 20;
     ui_text(ui, header_x, 22, browse_title(), 30, COLOR_TEXT);
     ui_fill_gradient(ui, header_x, 70, 46, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    if (g_state_scan_running) {
+        static int spin = 0;
+        spin = (spin + 1) % 60;
+        const int cx = CONTENT_X + CONTENT_VIEW_WIDTH - 18;
+        const int cy = 24;
+        for (int i = 0; i < 8; i++) {
+            const float a = (float)(i * 45 + spin * 6) * 0.0174533f;
+            const int px = cx + (int)(cosf(a) * 8.0f);
+            const int py = cy + (int)(sinf(a) * 8.0f);
+            const u8 alpha = (u8)(50 + (i * 25));
+            ui_rect_rounded(ui, px - 2, py - 2, 4, 4, 2, RGBA8(112, 140, 255, alpha));
+        }
+    }
     {
         char subtitle[192];
         snprintf(subtitle, sizeof(subtitle), "%d apps · %s · %s", visible,
@@ -6897,6 +6921,30 @@ static bool handle_repo_touch(const TouchRegion* region) {
     return true;
 }
 
+static Thread g_state_scan_thread;
+static volatile bool g_state_scan_running;
+static void state_scan_worker(void* user) {
+    (void)user;
+    for (int i = 0; i < g_manifest.count; i++)
+        (void)package_state(&g_manifest.items[i]);
+    g_state_scan_running = false;
+}
+static void start_state_scan_async(void) {
+    if (g_state_scan_running || g_manifest.count == 0)
+        return;
+    if (ensure_installed_capacity(g_manifest.count) != 0)
+        return;
+    g_state_scan_running = true;
+    if (R_FAILED(threadCreate(&g_state_scan_thread, state_scan_worker, NULL, NULL, 0x10000, 0x2C, -2))) {
+        g_state_scan_running = false;
+        return;
+    }
+    if (R_FAILED(threadStart(&g_state_scan_thread))) {
+        threadClose(&g_state_scan_thread);
+        g_state_scan_running = false;
+    }
+}
+
 int main(void) {
     Ui ui;
     char error[256] = {0};
@@ -6947,24 +6995,15 @@ int main(void) {
     http_set_proxy_prefix(g_settings.download_proxy);
 
     hidInitializeKeyboard();
-    draw_loading(&ui, "Loading settings...", 25);
-    /* settings/repos already loaded above */
-    draw_loading(&ui, "Loading catalog...", 45);
+    draw_loading(&ui, "Starting...", 40);
     refresh_catalogs(false);
-    draw_loading(&ui, "Preparing library...", 75);
     restore_nav_state();
-    /* Precompute install/update states once so category/filter switches stay instant. */
-    draw_loading(&ui, "Checking installed apps...", 85);
-    for (int i = 0; i < g_manifest.count; i++)
-        (void)package_state(&g_manifest.items[i]);
-    /* Show cached catalog immediately; do slow work in background. */
     g_sidebar_focus = false;
     g_sidebar_selected = SIDEBAR_NAV_ALL;
-    if (g_network_ready && g_manifest.count > 0) {
-        /* Lazy: load visible icons first, never block startup. */
-        icon_prefetch_start(false);
-    }
+    /* Show store immediately; do heavy work in background. */
     draw_loading(&ui, "Ready", 100);
+    if (g_network_ready && g_manifest.count > 0)
+        icon_prefetch_start(false);
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
@@ -6972,6 +7011,8 @@ int main(void) {
     else
         set_status("Ready. No network.");
     draw_shop(&ui);
+    /* Precompute states in background so filters/search stay instant. */
+    start_state_scan_async();
 
     /* Defer self-update check: run after the UI is already interactive. */
     bool self_update_checked = false;
