@@ -2729,8 +2729,7 @@ static void draw_shop_content(Ui* ui) {
     touch_targets_clear();
     const int visible = visible_count();
     HbPackage* selected = visible ? visible_package(g_selected) : NULL;
-    if (selected)
-        readme_for(selected);
+    /* README is loaded lazily; never block navigation/draw on SD I/O. */
     const int page_size = view_page_size();
     const int first = g_scroll_page * page_size;
     icon_publish_targets(first, page_size, visible);
@@ -2784,11 +2783,26 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (!g_manifest.count) {
-        ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
-        ui_text(ui, CONTENT_X + 24, 198,
-                "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
-        ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
-        touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
+        if (g_catalog_sync.running) {
+            static int spin = 0;
+            spin = (spin + 1) % 60;
+            const int cx = CONTENT_X + CONTENT_VIEW_WIDTH / 2;
+            const int cy = 320;
+            for (int i = 0; i < 12; i++) {
+                const float a = (float)(i * 30 + spin * 6) * 0.0174533f;
+                const int px = cx + (int)(cosf(a) * 26.0f);
+                const int py = cy + (int)(sinf(a) * 26.0f);
+                const u8 alpha = (u8)(60 + (i * 16));
+                ui_rect_rounded(ui, px - 4, py - 4, 8, 8, 4, RGBA8(112, 140, 255, alpha));
+            }
+            ui_text(ui, cx - 54, cy + 44, "Loading catalog...", 16, COLOR_TEXT);
+        } else {
+            ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
+            ui_text(ui, CONTENT_X + 24, 198,
+                    "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
+            ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
+            touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
+        }
     } else if (!selected) {
         ui_text(ui, CONTENT_X + 24, 156, "Nothing matches this filter", 26,
                 COLOR_TEXT);
