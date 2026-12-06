@@ -14,7 +14,7 @@ BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	assets
 INCLUDES	:=	include
-APP_TITLE	:=	SW2 Store
+APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
 APP_VERSION	:=	3.0.0-alpha.1
 

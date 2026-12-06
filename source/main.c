@@ -37,6 +37,12 @@
 #include "version.h"
 #include "zip.h"
 
+/* Public brand. The on-disk folder, catalog name and update repository stay
+ * "sw2store" so existing installs and self-updates keep working. */
+#define APP_BRAND "All NRO Store"
+#define APP_BRAND_TOP "ALL NRO"
+#define APP_BRAND_BOTTOM "STORE"
+
 #define BREWSTORE_ROOT "sdmc:/sw2store"
 #define LEGACY_BREWSTORE_ROOT "sdmc:/brewstore"
 #define LEGACY_BREWSTORE_ROOT_2 "sdmc:/switch/brewstore"
@@ -1834,34 +1840,88 @@ static const char* display_version(const HbPackage* package) {
     return package->version;
 }
 
+static void format_compact_count(unsigned long long value, char* out, size_t out_size) {
+    if (!out || !out_size)
+        return;
+    if (value >= 1000000ULL)
+        snprintf(out, out_size, "%.1fM", (double)value / 1000000.0);
+    else if (value >= 1000ULL)
+        snprintf(out, out_size, "%.1fk", (double)value / 1000.0);
+    else
+        snprintf(out, out_size, "%llu", value);
+    /* Trim trailing ".0" for cleaner badges (1.0k -> 1k). */
+    char* dot = strchr(out, '.');
+    if (dot && dot[1] == '0' && (dot[2] == 'k' || dot[2] == 'M' || dot[2] == '\0')) {
+        memmove(dot, dot + 2, strlen(dot + 2) + 1);
+    }
+}
+
 static void draw_loading(Ui* ui, const char* message) {
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24 + ui_text_width(ui, "SW2 Store", 24) + 10, 27,
-            "Community catalog · auto-sync", 9, COLOR_MUTED);
-    ui_text(ui, 24, 300, message, 18, COLOR_MUTED);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, RGBA8(18, 20, 42, 255), RGBA8(44, 24, 72, 255));
+    /* Decorative soft blocks */
+    ui_fill_gradient(ui, 760, -40, 420, 420, 180, RGBA8(112, 140, 255, 48), RGBA8(178, 124, 255, 10));
+    ui_fill_gradient(ui, -80, 420, 420, 420, 180, RGBA8(255, 122, 184, 28), RGBA8(18, 20, 42, 0));
+
+    const int card_w = 620;
+    const int card_h = 280;
+    const int card_x = (UI_WIDTH - card_w) / 2;
+    const int card_y = 210;
+    ui_rect_rounded(ui, card_x + 6, card_y + 10, card_w, card_h, 34, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 34, RGBA8(30, 36, 62, 240), RGBA8(18, 22, 40, 240));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 34, 1, RGBA8(120, 140, 255, 90));
+
+    ui_fill_gradient(ui, card_x + 48, card_y + 56, 96, 96, 28, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, card_x + 78, card_y + 84, "N", 40, RGBA8(12, 14, 24, 255));
+    ui_text(ui, card_x + 168, card_y + 68, APP_BRAND_TOP, 34, COLOR_TEXT);
+    ui_text(ui, card_x + 168, card_y + 112, APP_BRAND_BOTTOM, 26, COLOR_ACCENT);
+    ui_text(ui, card_x + 168, card_y + 156, "Fast homebrew browser for Switch 2", 14, COLOR_MUTED);
+
+    /* Small loading bar */
+    const int bar_x = card_x + 48;
+    const int bar_y = card_y + 214;
+    const int bar_w = card_w - 96;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_w, 8, 4, RGBA8(255, 255, 255, 18));
+    ui_fill_gradient(ui, bar_x, bar_y, bar_w / 3, 8, 4, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text_truncated(ui, bar_x, bar_y + 20, message ? message : "Loading...", 13, COLOR_MUTED, bar_w);
     ui_end(ui);
 }
 
 static void draw_icon_loading(Ui* ui, int done, int total, const char* message) {
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24, 280, message, 22, COLOR_TEXT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(28, 34, 72, 255), COLOR_BACKGROUND);
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, 47, 44, "N", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Loading icons", 12, COLOR_MUTED);
+
+    const int card_x = 72;
+    const int card_y = 190;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 260;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(30, 36, 62, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, COLOR_OUTLINE);
+    ui_text_truncated(ui, card_x + 36, card_y + 40, message ? message : "Loading icons...", 22, COLOR_TEXT, card_w - 72);
     char progress[64];
     snprintf(progress, sizeof(progress), "%d / %d", done, total);
-    ui_text(ui, 24, 330, progress, 34, COLOR_ACCENT);
+    ui_text(ui, card_x + 36, card_y + 86, progress, 30, COLOR_ACCENT);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 150;
+    const int bar_width = card_w - 72;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, 16, 8, RGBA8(255, 255, 255, 14));
     if (total > 0) {
-        const int bar_width = 872;
-        ui_rect(ui, 24, 390, bar_width, 12, COLOR_CARD);
-        ui_rect(ui, 24, 390, bar_width * done / total, 12, COLOR_ACCENT);
+        int filled = bar_width * done / total;
+        if (filled < 0) filled = 0;
+        if (filled > bar_width) filled = bar_width;
+        ui_fill_gradient(ui, bar_x, bar_y, filled, 16, 8, COLOR_ACCENT, COLOR_ACCENT_ALT);
     }
-    ui_text(ui, 24, 430, "B to skip and continue", 15, COLOR_MUTED);
+    draw_pill_outline(ui, card_x + 36, card_y + 196, 180, 38, "B  Skip", 13, COLOR_OUTLINE, COLOR_TEXT);
+    ui_text(ui, card_x + 236, card_y + 206, "Icons continue loading in background.", 12, COLOR_MUTED);
     ui_end(ui);
 }
 
@@ -1910,6 +1970,23 @@ static void draw_pill_outline(Ui* ui, int x, int y, int width, int height,
     ui_text(ui, x + (width - text_width) / 2, y + (height - font) / 2, label, font,
             text_color);
 }
+
+static bool g_sidebar_focus;
+static int g_sidebar_selected;
+
+enum {
+    SIDEBAR_NAV_ALL = 0,
+    SIDEBAR_NAV_UPDATES,
+    SIDEBAR_NAV_INSTALLED,
+    SIDEBAR_NAV_AVAILABLE,
+    SIDEBAR_NAV_CATEGORY_FIRST,
+    SIDEBAR_NAV_CATEGORY_LAST = SIDEBAR_NAV_CATEGORY_FIRST + (CAT_COUNT - CAT_SYSTEM) - 1,
+    SIDEBAR_NAV_SYNC,
+    SIDEBAR_NAV_SEARCH,
+    SIDEBAR_NAV_VIEW,
+    SIDEBAR_NAV_SETTINGS,
+    SIDEBAR_NAV_COUNT
+};
 
 /// Counts packages for one sidebar entry, independent of the active filter so
 /// the rail does not shuffle every time a filter is toggled.
@@ -1967,27 +2044,51 @@ static const char* package_action_label(const HbPackage* package) {
 /// One navigation row in the left rail.
 static void draw_sidebar_item(Ui* ui, int y, const char* label, int count,
                               bool active, u32 accent, TouchKind kind,
-                              int index) {
+                              int index, int nav_index) {
     const int x = 10;
     const int width = SIDEBAR_WIDTH - 20;
     const int height = 38;
-    if (active) {
-        ui_fill_gradient(ui, x, y, width, height, 12, RGBA8(46, 58, 122, 255),
-                         RGBA8(58, 42, 108, 255));
+    const bool focused = g_sidebar_focus && g_sidebar_selected == nav_index;
+    if (active || focused) {
+        const u32 top = focused ? RGBA8(62, 76, 150, 255) : RGBA8(46, 58, 122, 255);
+        const u32 bot = focused ? RGBA8(78, 56, 138, 255) : RGBA8(58, 42, 108, 255);
+        ui_fill_gradient(ui, x, y, width, height, 12, top, bot);
         ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
-                                RGBA8(126, 152, 255, 150));
+                                focused ? COLOR_ACCENT : RGBA8(126, 152, 255, 150));
         ui_rect_rounded(ui, x + 1, y + 9, 3, height - 18, 2, accent);
     }
     ui_circle(ui, x + 19, y + height / 2, 3,
               active ? accent : RGBA8(74, 86, 118, 255));
     ui_text(ui, x + 30, y + (height - 13) / 2, label, 13,
-            active ? COLOR_TEXT : COLOR_MUTED);
+            (active || focused) ? COLOR_TEXT : COLOR_MUTED);
     if (count >= 0) {
         char buffer[16];
         snprintf(buffer, sizeof(buffer), "%d", count);
         const int count_width = ui_text_width(ui, buffer, 11);
         ui_text(ui, x + width - 10 - count_width, y + (height - 11) / 2, buffer, 11,
                 active ? accent : RGBA8(104, 116, 146, 255));
+    }
+    touch_add(x, y, width, height, kind, index);
+}
+
+static void draw_sidebar_action(Ui* ui, int x, int y, int width, int height,
+                               const char* label, bool primary, int nav_index,
+                               TouchKind kind, int index) {
+    const bool focused = g_sidebar_focus && g_sidebar_selected == nav_index;
+    if (primary) {
+        draw_pill(ui, x, y, width, height,
+                  focused ? lighten_color(COLOR_ACCENT, 20) : COLOR_ACCENT,
+                  focused ? lighten_color(COLOR_ACCENT_ALT, 20) : COLOR_ACCENT_ALT,
+                  label, 13, RGBA8(255, 255, 255, 255));
+        if (focused)
+            ui_rect_rounded_outline(ui, x, y, width, height, height / 2, 2, COLOR_TEXT);
+    } else {
+        draw_pill_outline(ui, x, y, width, height, label, 11,
+                          focused ? COLOR_ACCENT : COLOR_OUTLINE,
+                          focused ? COLOR_TEXT : COLOR_TEXT);
+        if (focused)
+            ui_rect_rounded_outline(ui, x - 1, y - 1, width + 2, height + 2,
+                                    height / 2 + 1, 1, COLOR_ACCENT);
     }
     touch_add(x, y, width, height, kind, index);
 }
@@ -1999,53 +2100,53 @@ static void draw_sidebar(Ui* ui) {
                      RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
 
     ui_fill_gradient(ui, 14, 16, 44, 44, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
-    const char* mark = "S2";
-    const int mark_width = ui_text_width(ui, mark, 18);
-    ui_text(ui, 14 + (44 - mark_width) / 2, 29, mark, 18, RGBA8(12, 14, 24, 255));
-    ui_text(ui, 68, 22, "SW2", 17, COLOR_TEXT);
-    ui_text(ui, 69, 42, "STORE", 10, COLOR_MUTED);
+    const char* mark = "N";
+    const int mark_width = ui_text_width(ui, mark, 22);
+    ui_text(ui, 14 + (44 - mark_width) / 2, 26, mark, 22, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
+    ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
 
     ui_text(ui, 14, 78, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
     int y = 92;
     draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
                       g_filter == FILTER_ALL && g_category == CAT_ALL,
-                      COLOR_ACCENT, TCH_FILTER, FILTER_ALL);
+                      COLOR_ACCENT, TCH_FILTER, FILTER_ALL, SIDEBAR_NAV_ALL);
     y += 42;
     draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
                       g_filter == FILTER_UPDATES,
-                      COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES);
+                      COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES, SIDEBAR_NAV_UPDATES);
     y += 42;
     draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
                       g_filter == FILTER_INSTALLED,
-                      COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED);
+                      COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED, SIDEBAR_NAV_INSTALLED);
     y += 42;
     draw_sidebar_item(ui, y, "Available",
                       sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
                       g_filter == FILTER_NOT_INSTALLED,
-                      COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED);
+                      COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED, SIDEBAR_NAV_AVAILABLE);
 
-    y += 42;
+    y += 40;
     ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
     y += 20;
     for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
         draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
-                          g_category == i, kCategoryColors[i], TCH_CATEGORY, i);
-        y += 42;
+                          g_category == i, kCategoryColors[i], TCH_CATEGORY, i,
+                          SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
+        y += 40;
     }
 
-    draw_pill(ui, 10, 546, SIDEBAR_WIDTH - 20, 40, COLOR_ACCENT, COLOR_ACCENT_ALT,
-              "Sync catalog", 13, RGBA8(255, 255, 255, 255));
-    touch_add(10, 546, SIDEBAR_WIDTH - 20, 40, TCH_FOOTER_SYNC, 0);
-
-    draw_pill_outline(ui, 10, 594, 70, 34, g_list_view ? "List" : "Grid", 11,
-                      COLOR_OUTLINE, COLOR_TEXT);
-    touch_add(10, 594, 70, 34, TCH_FOOTER_VIEW, 0);
-    draw_pill_outline(ui, 88, 594, 70, 34, "Settings", 11, COLOR_OUTLINE,
-                      COLOR_TEXT);
-    touch_add(88, 594, 70, 34, TCH_NAV_SETTINGS, 0);
+    draw_sidebar_action(ui, 10, 520, SIDEBAR_WIDTH - 20, 36, "Sync catalog", true,
+                        SIDEBAR_NAV_SYNC, TCH_FOOTER_SYNC, 0);
+    draw_sidebar_action(ui, 10, 562, SIDEBAR_WIDTH - 20, 34,
+                        g_search[0] ? "Search *" : "Search", false,
+                        SIDEBAR_NAV_SEARCH, TCH_FOOTER_FIND, 0);
+    draw_sidebar_action(ui, 10, 602, 70, 32, g_list_view ? "List" : "Grid", false,
+                        SIDEBAR_NAV_VIEW, TCH_FOOTER_VIEW, 0);
+    draw_sidebar_action(ui, 88, 602, 70, 32, "Settings", false,
+                        SIDEBAR_NAV_SETTINGS, TCH_NAV_SETTINGS, 0);
 
     ui_text(ui, 14, 646, "v" APP_VERSION, 10, RGBA8(104, 116, 146, 255));
-    ui_text(ui, 14, 662, "Aurora theme", 10, RGBA8(104, 116, 146, 255));
+    ui_text(ui, 14, 662, "A select  RS move", 10, RGBA8(104, 116, 146, 255));
     {
         char frame[32];
         snprintf(frame, sizeof(frame), "frame %.1f ms", (double)ui->last_frame_ms);
@@ -2088,6 +2189,7 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
         const bool installed = package_is_installed(package);
         const bool fresh = !installed && package_is_new(package);
         const char* label = update ? "UPDATE" : (installed ? "READY" : (fresh ? "NEW" : NULL));
+        int badge_right = x + width - 12;
         if (label) {
             const u32 fill = update ? COLOR_UPDATE_DIM
                                     : (installed ? RGBA8(18, 64, 50, 255)
@@ -2095,11 +2197,36 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
             const u32 text = update ? COLOR_UPDATE
                                     : (installed ? COLOR_GREEN : COLOR_TEXT);
             const int label_width = ui_text_width(ui, label, 9) + 14;
-            ui_rect_rounded(ui, x + width - 12 - label_width, y + 10,
+            ui_rect_rounded(ui, badge_right - label_width, y + 10,
                             label_width, 18, 9, fill);
-            ui_text(ui, x + width - 12 - label_width + 7, y + 14, label, 9, text);
+            ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, text);
+            badge_right -= label_width + 6;
         } else if (marked) {
             ui_circle(ui, x + width - 20, y + 19, 5, COLOR_ACCENT);
+            badge_right -= 18;
+        }
+        /* Real catalog metrics (GitHub stars/downloads). Never invented. */
+        char metrics[48] = {0};
+        if (package->stars_known || package->downloads_known) {
+            char stars[16] = {0};
+            char downloads[16] = {0};
+            if (package->stars_known)
+                format_compact_count(package->stars, stars, sizeof(stars));
+            if (package->downloads_known)
+                format_compact_count(package->downloads, downloads, sizeof(downloads));
+            if (stars[0] && downloads[0])
+                snprintf(metrics, sizeof(metrics), "*%s  d%s", stars, downloads);
+            else if (stars[0])
+                snprintf(metrics, sizeof(metrics), "*%s", stars);
+            else
+                snprintf(metrics, sizeof(metrics), "d%s", downloads);
+        }
+        if (metrics[0]) {
+            const int metrics_width = ui_text_width(ui, metrics, 9);
+            const int metrics_x = badge_right - metrics_width;
+            if (metrics_x > x + 70) {
+                ui_text(ui, metrics_x, y + 14, metrics, 9, COLOR_MUTED);
+            }
         }
     }
 
@@ -2222,7 +2349,22 @@ static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int wi
     ui_text_truncated(ui, text_x, y + 29, package->author, 11, COLOR_MUTED,
                       text_width);
     const char* category = package_category_name(package);
-    ui_text_truncated(ui, text_x, y + 46, category, 10, COLOR_ACCENT, text_width / 2);
+    char meta[96];
+    char stars[16] = {0};
+    char downloads[16] = {0};
+    if (package->stars_known)
+        format_compact_count(package->stars, stars, sizeof(stars));
+    if (package->downloads_known)
+        format_compact_count(package->downloads, downloads, sizeof(downloads));
+    if (stars[0] && downloads[0])
+        snprintf(meta, sizeof(meta), "%s  *%s  dl %s", category, stars, downloads);
+    else if (stars[0])
+        snprintf(meta, sizeof(meta), "%s  *%s", category, stars);
+    else if (downloads[0])
+        snprintf(meta, sizeof(meta), "%s  dl %s", category, downloads);
+    else
+        snprintf(meta, sizeof(meta), "%s", category);
+    ui_text_truncated(ui, text_x, y + 46, meta, 10, COLOR_ACCENT, text_width / 2 + 40);
     const char* version = display_version(package);
     const int version_width = ui_text_width(ui, version, 10);
     ui_text(ui, text_x + text_width - version_width, y + 46, version, 10,
@@ -2370,6 +2512,11 @@ static void draw_shop(Ui* ui) {
     ui_begin(ui);
     ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND,
                      COLOR_BACKGROUND_ALT);
+    /* Soft Aurora glow for a less flat background. */
+    ui_fill_gradient(ui, UI_WIDTH - 420, -60, 460, 320, 160,
+                     RGBA8(112, 140, 255, 26), RGBA8(18, 20, 42, 0));
+    ui_fill_gradient(ui, SIDEBAR_WIDTH + 40, UI_HEIGHT - 260, 520, 280, 160,
+                     RGBA8(255, 122, 184, 14), RGBA8(10, 12, 24, 0));
     draw_shop_content(ui);
     ui_end(ui);
     icon_prefetch_ensure();
@@ -2403,7 +2550,7 @@ static void draw_footer_chips(Ui* ui) {
         {"RS Ver", TCH_FOOTER_VERSIONS},
         {"Cat", TCH_FOOTER_CATEGORY},
         {"Icons", TCH_FOOTER_ICONS},
-        {"+ Update", TCH_FOOTER_UPDATE_ALL},
+        {"+Update all", TCH_FOOTER_UPDATE_ALL},
         {"B Exit", TCH_FOOTER_EXIT},
     };
     const int bar_x = SIDEBAR_WIDTH;
@@ -2843,56 +2990,73 @@ static void draw_confirm(Ui* ui) {
     touch_targets_clear();
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONFIRM_NO, 0);
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Confirm", 24, COLOR_TEXT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
 
     const char* message = "Are you sure?";
+    const char* subtitle = "";
     switch (g_confirm_action) {
-        case CONFIRM_DISABLE_REPO: message = "Disable this repository?"; break;
-        case CONFIRM_ENABLE_REPO: message = "Enable this repository?"; break;
-        case CONFIRM_REMOVE_TEST: message = "Remove the test repository?"; break;
-        case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; break;
-        case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; break;
-        case CONFIRM_SELF_UPDATE: message = "A new SW2 Store version is available. Update now?"; break;
+        case CONFIRM_DISABLE_REPO: message = "Disable this repository?"; subtitle = "Repository"; break;
+        case CONFIRM_ENABLE_REPO: message = "Enable this repository?"; subtitle = "Repository"; break;
+        case CONFIRM_REMOVE_TEST: message = "Remove the test repository?"; subtitle = "Repository"; break;
+        case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; subtitle = "Maintenance"; break;
+        case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; subtitle = "Delete"; break;
+        case CONFIRM_SELF_UPDATE: message = "A new app version is available."; subtitle = "Update"; break;
         case CONFIRM_UPDATE_ALL:
             message = g_pending_update_count == 1
-                          ? "One app update is available. Update it now?"
-                          : "App updates are available. Update all now?";
+                          ? "One app update is available."
+                          : "App updates are available.";
+            subtitle = "Update all";
             break;
         default: break;
     }
-    ui_text(ui, 24, 120, message, 22, COLOR_TEXT);
+
+    const int card_x = 220;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 440;
+    const int card_h = 360;
+    ui_rect_rounded(ui, card_x + 6, card_y + 10, card_w, card_h, 30, RGBA8(0, 0, 0, 80));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 30, RGBA8(32, 38, 66, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 30, 1, COLOR_OUTLINE);
+    ui_fill_gradient(ui, card_x + 28, card_y + 28, 52, 52, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, card_x + 46, card_y + 42, "?", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, card_x + 94, card_y + 34, subtitle[0] ? subtitle : "Confirm", 13, COLOR_ACCENT);
+    ui_text_truncated(ui, card_x + 94, card_y + 56, message, 24, COLOR_TEXT, card_w - 130);
+
     if (g_confirm_action == CONFIRM_DELETE_APP) {
-        ui_text_truncated(ui, 24, 158, g_delete_path, 14, COLOR_MUTED, UI_WIDTH - 48);
-        ui_text(ui, 24, 188, "This cannot be undone.", 14, COLOR_RED);
+        ui_text_truncated(ui, card_x + 36, card_y + 126, g_delete_path, 14, COLOR_MUTED, card_w - 72);
+        ui_text(ui, card_x + 36, card_y + 156, "This removes installed files. This cannot be undone.", 14, COLOR_RED);
     } else if (g_confirm_action == CONFIRM_DELETE_LOG) {
-        ui_text(ui, 24, 158, CACHE_DIR "/catalog.log", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, CACHE_DIR "/catalog.log", 14, COLOR_MUTED);
     } else if (g_confirm_action == CONFIRM_SELF_UPDATE) {
         char line[256];
         snprintf(line, sizeof(line), "Installed: %s    Latest: %s", APP_VERSION, g_self_update_version);
-        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
-        ui_text_truncated(ui, 24, 186, g_self_update_asset, 14, COLOR_MUTED, UI_WIDTH - 48);
-        ui_text(ui, 24, 214, "The app will be written to SD and you should restart it.", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, line, 16, COLOR_MUTED);
+        ui_text_truncated(ui, card_x + 36, card_y + 154, g_self_update_asset, 14, COLOR_MUTED, card_w - 72);
+        ui_text(ui, card_x + 36, card_y + 182, "The new .nro will overwrite the current app.", 14, COLOR_MUTED);
     } else if (g_confirm_action == CONFIRM_UPDATE_ALL) {
         char line[128];
-        snprintf(line, sizeof(line), "%d app%s can be updated from the GitHub catalog.",
+        snprintf(line, sizeof(line), "%d app%s will be updated from the catalog.",
                  g_pending_update_count, g_pending_update_count == 1 ? "" : "s");
-        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
-        ui_text(ui, 24, 186, "Install to /switch and overwrite the running file.", 14, COLOR_MUTED);
-        ui_text(ui, 24, 214, "Progress and errors are written to the log.", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, line, 16, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 154, "Installed to /switch. Running file is replaced.", 14, COLOR_MUTED);
     } else if (g_confirm_index >= 0 && g_confirm_index < g_repos.count) {
-        ui_text_truncated(ui, 24, 158, g_repos.urls[g_confirm_index], 14,
-                          COLOR_MUTED, UI_WIDTH - 48);
+        ui_text_truncated(ui, card_x + 36, card_y + 126, g_repos.urls[g_confirm_index], 14,
+                          COLOR_MUTED, card_w - 72);
     }
 
-    ui_rect(ui, 24, 260, 180, 46, g_confirm_yes ? COLOR_ACCENT : COLOR_CARD);
-    ui_text(ui, 90, 273, "Yes", 17, g_confirm_yes ? COLOR_TEXT : COLOR_MUTED);
-    touch_add(24, 260, 180, 46, TCH_CONFIRM_YES, 0);
-    ui_rect(ui, 220, 260, 180, 46, g_confirm_yes ? COLOR_CARD : COLOR_ACCENT);
-    ui_text(ui, 292, 273, "No", 17, g_confirm_yes ? COLOR_MUTED : COLOR_TEXT);
-    touch_add(220, 260, 180, 46, TCH_CONFIRM_NO, 0);
-    ui_text(ui, 24, 696, "Left/Right select   A confirm   B cancel", 13, COLOR_MUTED);
+    const int yes_x = card_x + card_w - 36 - 150 - 12 - 150;
+    const int no_x = card_x + card_w - 36 - 150;
+    const int btn_y = card_y + card_h - 74;
+    if (g_confirm_yes) {
+        draw_pill(ui, yes_x, btn_y, 150, 44, COLOR_ACCENT, COLOR_ACCENT_ALT, "Yes", 16, RGBA8(255,255,255,255));
+        draw_pill_outline(ui, no_x, btn_y, 150, 44, "No", 16, COLOR_OUTLINE, COLOR_MUTED);
+    } else {
+        draw_pill_outline(ui, yes_x, btn_y, 150, 44, "Yes", 16, COLOR_OUTLINE, COLOR_MUTED);
+        draw_pill(ui, no_x, btn_y, 150, 44, COLOR_ACCENT, COLOR_ACCENT_ALT, "No", 16, RGBA8(255,255,255,255));
+    }
+    touch_add(yes_x, btn_y, 150, 44, TCH_CONFIRM_YES, 0);
+    touch_add(no_x, btn_y, 150, 44, TCH_CONFIRM_NO, 0);
+    ui_text(ui, card_x + 36, card_y + card_h - 24, "Left/Right select   A confirm   B cancel", 12, COLOR_MUTED);
     ui_end(ui);
 }
 
@@ -2979,9 +3143,9 @@ static void manual_self_update_check(void) {
         }
     }
     if (catalog_version && catalog_version[0])
-        set_status("SW2 Store is up to date. Installed %s / catalog %s.", APP_VERSION, catalog_version);
+        set_status("App is up to date. Installed %s / catalog %s.", APP_VERSION, catalog_version);
     else
-        set_status("SW2 Store is up to date. Installed %s.", APP_VERSION);
+        set_status("App is up to date. Installed %s.", APP_VERSION);
     log_event("SELF-UPDATE manual check: up to date (installed %s)", APP_VERSION);
     draw_settings(g_ui);
 }
@@ -2997,7 +3161,7 @@ static void perform_self_update(void) {
     snprintf(cache, sizeof(cache), CACHE_DIR "/sw2store-update.nro");
     char err[256] = {0};
     char hash[65] = {0};
-    set_status("Downloading SW2 Store %s...", g_self_update_version);
+    set_status("Downloading app update %s...", g_self_update_version);
     draw_shop(g_ui);
     if (http_download(g_self_update_url, cache, hash, err, sizeof(err)) != 0) {
         log_status_failure("self-update download", err);
@@ -3610,42 +3774,60 @@ static void draw_download_progress(Ui* ui, const char* title,
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_text(ui, 28, 96, "Downloading", 26, COLOR_TEXT);
-    if (g_batch_active) {
-        char batch[32];
-        snprintf(batch, sizeof(batch), "%d / %d", g_batch_index, g_batch_total);
-        const int width = ui_text_width(ui, batch, 15);
-        ui_text(ui, UI_WIDTH - 28 - width, 104, batch, 15, COLOR_ACCENT);
-    }
-    ui_text_truncated(ui, 28, 136, title, 17, COLOR_MUTED, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(28, 34, 72, 255), COLOR_BACKGROUND);
 
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, 47, 44, "A", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Downloading package", 12, COLOR_MUTED);
+
+    if (g_batch_active) {
+        char batch[64];
+        snprintf(batch, sizeof(batch), "Batch %d / %d", g_batch_index, g_batch_total);
+        draw_pill_outline(ui, UI_WIDTH - 188, 40, 160, 34, batch, 12, COLOR_OUTLINE, COLOR_ACCENT);
+    }
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 360;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(30, 36, 62, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, COLOR_OUTLINE);
+
+    ui_text(ui, card_x + 36, card_y + 34, "TRANSFER", 11, RGBA8(104, 116, 146, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
+    ui_text(ui, card_x + 36, card_y + 108, "Keep the console on. You can cancel with B.", 14, COLOR_MUTED);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 190;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
     if (total) {
         unsigned long long percent = received * 100 / total;
-        if (percent > 100)
-            percent = 100;
+        if (percent > 100) percent = 100;
         const int filled = (int)((unsigned long long)bar_width * percent / 100);
-        draw_theme_bar(ui, bar_x, bar_y, filled, bar_height);
+        if (filled > 0)
+            ui_fill_gradient(ui, bar_x, bar_y, filled, bar_height, 10, COLOR_ACCENT, COLOR_ACCENT_ALT);
         char line[128];
-        snprintf(line, sizeof(line), "%llu%%   %.1f / %.1f MB", percent,
-                 (double)received / (1024.0 * 1024.0),
-                 (double)total / (1024.0 * 1024.0));
-        ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%llu%%", percent);
+        ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
+        snprintf(line, sizeof(line), "%.1f / %.1f MB", (double)received / (1024.0 * 1024.0), (double)total / (1024.0 * 1024.0));
+        ui_text(ui, bar_x + 86, bar_y - 28, line, 14, COLOR_MUTED);
     } else {
         const int filled = bar_width / 4;
         const int travel = bar_width - filled;
         const int offset = (int)((received / 32768) % (unsigned long long)(travel + 1));
-        draw_theme_bar(ui, bar_x + offset, bar_y, filled, bar_height);
+        ui_fill_gradient(ui, bar_x + offset, bar_y, filled, bar_height, 10, COLOR_ACCENT, COLOR_ACCENT_ALT);
         char line[96];
-        snprintf(line, sizeof(line), "%.1f MB", (double)received / (1024.0 * 1024.0));
-        ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%.1f MB downloaded", (double)received / (1024.0 * 1024.0));
+        ui_text(ui, bar_x, bar_y - 30, line, 16, COLOR_TEXT);
     }
-    ui_text(ui, 28, 680, "B cancel", 13, COLOR_MUTED);
+
+    draw_pill_outline(ui, card_x + 36, card_y + 272, 150, 38, "B  Cancel", 13, COLOR_OUTLINE, COLOR_TEXT);
+    ui_text(ui, card_x + 210, card_y + 282, "Download continues in foreground for safety.", 12, COLOR_MUTED);
     draw_progress_gif(ui);
     ui_end(ui);
 }
@@ -3750,36 +3932,45 @@ static void draw_install_progress(Ui* ui, const char* title, const char* step,
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Installing", 24, COLOR_TEXT);
-    if (g_batch_active) {
-        char batch[32];
-        snprintf(batch, sizeof(batch), "%d / %d", g_batch_index, g_batch_total);
-        const int width = ui_text_width(ui, batch, 15);
-        ui_text(ui, UI_WIDTH - 28 - width, 22, batch, 15, COLOR_ACCENT);
-    }
-    ui_text_truncated(ui, 28, 96, title, 20, COLOR_TEXT, UI_WIDTH - 56);
-    ui_text_truncated(ui, 28, 132, step, 16, COLOR_MUTED, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(22, 46, 40, 255), COLOR_BACKGROUND);
 
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
-    if (percent < 0)
-        percent = 0;
-    if (percent > 100)
-        percent = 100;
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_GREEN, COLOR_REINSTALL);
+    ui_text(ui, 48, 44, "+", 28, RGBA8(10, 24, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Installing / updating", 12, COLOR_MUTED);
+    if (g_batch_active) {
+        char batch[64];
+        snprintf(batch, sizeof(batch), "Batch %d / %d", g_batch_index, g_batch_total);
+        draw_pill_outline(ui, UI_WIDTH - 188, 40, 160, 34, batch, 12, COLOR_OUTLINE, COLOR_GREEN);
+    }
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 340;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(24, 40, 46, 255), RGBA8(16, 24, 30, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, RGBA8(60, 120, 110, 120));
+
+    ui_text(ui, card_x + 36, card_y + 34, "INSTALL", 11, RGBA8(104, 146, 136, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
+    ui_text_truncated(ui, card_x + 36, card_y + 110, step ? step : "Working...", 15, COLOR_MUTED, card_w - 72);
+
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
     if (g_batch_active && g_batch_total > 0)
         percent = (g_batch_completed * 100 + percent) / g_batch_total;
-    if (percent > 100)
-        percent = 100;
-    const int filled = bar_width * percent / 100;
-    draw_theme_bar(ui, bar_x, bar_y, filled, bar_height);
+    if (percent > 100) percent = 100;
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 200;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
+    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_GREEN, COLOR_REINSTALL);
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
-    ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+    ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
     draw_progress_gif(ui);
     ui_end(ui);
 }
@@ -3789,10 +3980,24 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Uninstalling", 24, COLOR_TEXT);
-    ui_text_truncated(ui, 28, 96, title, 20, COLOR_TEXT, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(62, 28, 36, 255), COLOR_BACKGROUND);
+
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_DANGER, RGBA8(255, 120, 140, 255));
+    ui_text(ui, 48, 42, "X", 24, RGBA8(30, 10, 14, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Removing files", 12, COLOR_MUTED);
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 320;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(46, 28, 36, 255), RGBA8(26, 20, 28, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, RGBA8(120, 70, 80, 120));
+
+    ui_text(ui, card_x + 36, card_y + 34, "DELETE", 11, RGBA8(180, 120, 130, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
     char step[320];
     const char* base = path ? strrchr(path, '/') : NULL;
     base = base ? base + 1 : path;
@@ -3800,19 +4005,20 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
         snprintf(step, sizeof(step), "%d / %d  %s", current, total, base);
     else
         snprintf(step, sizeof(step), "%d / %d", current, total);
-    ui_text_truncated(ui, 28, 132, step, 16, COLOR_MUTED, UI_WIDTH - 56);
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
+    ui_text_truncated(ui, card_x + 36, card_y + 110, step, 14, COLOR_MUTED, card_w - 72);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 200;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
     int percent = total > 0 ? current * 100 / total : 0;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    draw_theme_bar(ui, bar_x, bar_y, bar_width * percent / 100, bar_height);
+    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_DANGER, RGBA8(255, 150, 120, 255));
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
-    ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+    ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
     ui_end(ui);
 }
 
@@ -6124,6 +6330,80 @@ static void install_version_choice(void) {
     install_package(&chosen, g_pad, &choice);
 }
 
+static void sidebar_set_focus(int index) {
+    if (index < 0)
+        index = 0;
+    if (index >= SIDEBAR_NAV_COUNT)
+        index = SIDEBAR_NAV_COUNT - 1;
+    g_sidebar_focus = true;
+    g_sidebar_selected = index;
+}
+
+static void activate_sidebar_index(int index) {
+    if (index < 0 || index >= SIDEBAR_NAV_COUNT)
+        return;
+    g_sidebar_focus = true;
+    g_sidebar_selected = index;
+    if (index == SIDEBAR_NAV_ALL) {
+        g_filter = FILTER_ALL;
+        g_category = CAT_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_UPDATES || index == SIDEBAR_NAV_INSTALLED ||
+        index == SIDEBAR_NAV_AVAILABLE) {
+        g_filter = (index == SIDEBAR_NAV_UPDATES) ? FILTER_UPDATES :
+                   (index == SIDEBAR_NAV_INSTALLED) ? FILTER_INSTALLED : FILTER_NOT_INSTALLED;
+        g_category = CAT_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index >= SIDEBAR_NAV_CATEGORY_FIRST && index <= SIDEBAR_NAV_CATEGORY_LAST) {
+        g_category = CAT_SYSTEM + (index - SIDEBAR_NAV_CATEGORY_FIRST);
+        g_filter = FILTER_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_SYNC) {
+        catalog_sync_request();
+        set_status("Background catalog sync started.");
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_SEARCH) {
+        edit_search();
+        return;
+    }
+    if (index == SIDEBAR_NAV_VIEW) {
+        g_list_view = !g_list_view;
+        g_settings.list_view = g_list_view ? 1 : 0;
+        g_scroll_page = visible_count() ? g_selected / view_page_size() : 0;
+        char view_error[128] = {0};
+        if (settings_save(SETTINGS_PATH, &g_settings, view_error, sizeof(view_error)) != 0)
+            set_status("Could not save view: %s", view_error);
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_SETTINGS) {
+        g_settings_screen = true;
+        g_setting_row = 0;
+        draw_settings(g_ui);
+        return;
+    }
+}
+
 static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     if (!region)
         return false;
@@ -6131,10 +6411,9 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     const int visible = visible_count();
     switch (region->kind) {
         case TCH_CATEGORY:
+            sidebar_set_focus(SIDEBAR_NAV_CATEGORY_FIRST + (region->index - CAT_SYSTEM));
             g_category = region->index;
             g_filter = FILTER_ALL;
-            /* Tabs must rebuild the visible list; otherwise the old unfiltered
-             * list stays on screen even though the tab looks active. */
             invalidate_visible();
             g_selected = 0;
             g_scroll_page = 0;
@@ -6145,6 +6424,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         case TCH_FILTER:
             if (region->index < FILTER_ALL || region->index > FILTER_NOT_INSTALLED)
                 return true;
+            sidebar_set_focus(region->index); /* FILTER_* aligns with SIDEBAR_NAV_* */
             g_filter = region->index;
             g_category = CAT_ALL;
             invalidate_visible();
@@ -6155,11 +6435,13 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_shop(g_ui);
             return true;
         case TCH_NAV_SETTINGS:
+            sidebar_set_focus(SIDEBAR_NAV_SETTINGS);
             g_settings_screen = true;
             g_setting_row = 0;
             draw_settings(g_ui);
             return true;
         case TCH_ITEM:
+            g_sidebar_focus = false;
             g_selected = region->index;
             if (g_selected < 0)
                 g_selected = 0;
@@ -6171,6 +6453,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         case TCH_ITEM_ACTION: {
             HbPackage* package = visible ? visible_package(region->index) : NULL;
             if (package) {
+                g_sidebar_focus = false;
                 g_selected = region->index;
                 install_package(package, g_pad, NULL);
             }
@@ -6223,6 +6506,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             return true;
         }
         case TCH_FOOTER_SYNC:
+            sidebar_set_focus(SIDEBAR_NAV_SYNC);
             catalog_sync_request();
             set_status("Background catalog sync started.");
             draw_shop(g_ui);
@@ -6251,6 +6535,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             return true;
         }
         case TCH_FOOTER_VIEW:
+            sidebar_set_focus(SIDEBAR_NAV_VIEW);
             g_list_view = !g_list_view;
             g_settings.list_view = g_list_view ? 1 : 0;
             g_scroll_page = visible ? g_selected / view_page_size() : 0;
@@ -6263,6 +6548,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_FIND:
+            sidebar_set_focus(SIDEBAR_NAV_SEARCH);
             edit_search();
             return true;
         case TCH_FOOTER_VERSIONS:
@@ -6492,39 +6778,27 @@ int main(void) {
     http_set_proxy_prefix(g_settings.download_proxy);
 
     hidInitializeKeyboard();
-    draw_loading(&ui, "Loading local catalog...");
+    draw_loading(&ui, "Loading catalog...");
     refresh_catalogs(false);
     restore_nav_state();
     /* Show cached catalog immediately; do slow work in background. */
-    draw_shop(&ui);
+    g_sidebar_focus = false;
+    g_sidebar_selected = SIDEBAR_NAV_ALL;
     if (g_network_ready && g_manifest.count > 0) {
-        icon_prefetch_start(true);
+        /* Lazy: load visible icons first, never block startup. */
+        icon_prefetch_start(false);
     }
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
-        set_status("Local catalog ready.");
+        set_status("Ready.");
     else
-        set_status("Local catalog ready. No network.");
+        set_status("Ready. No network.");
     draw_shop(&ui);
 
-    /* Check for app update after UI is visible (non-blocking perception). */
-    if (g_network_ready) {
-        set_status("Checking for SW2 Store update...");
-        draw_shop(&ui);
-        check_self_update();
-        if (g_self_update_available) {
-            g_confirm_action = CONFIRM_SELF_UPDATE;
-            g_confirm_yes = true;
-            draw_confirm(&ui);
-        } else {
-            if (catalog_sync_start())
-                set_status("Syncing catalog in background...");
-            else
-                set_status("Local catalog ready.");
-            draw_shop(&ui);
-        }
-    }
+    /* Defer self-update check: run after the UI is already interactive. */
+    bool self_update_checked = false;
+    u64 self_update_check_at = armGetSystemTick() + armNsToTicks(1500000000ULL);
 
     while (!g_quit && appletMainLoop()) {
         padUpdate(&pad);
@@ -6611,6 +6885,7 @@ int main(void) {
                 refresh_catalogs_preserving_nav();
                 if (sync_result == 0) {
                     set_status("Catalog refresh finished.");
+                    self_update_checked = true;
                     /* After the catalog is fresh, offer the app update and any
                      * package updates that appeared since the last launch. */
                     check_self_update();
@@ -6633,6 +6908,21 @@ int main(void) {
                     set_status("Background sync failed: %s", sync_error);
                 }
                 draw_shop(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+        }
+
+        if (!self_update_checked && g_network_ready && now_tick >= self_update_check_at &&
+            !g_catalog_sync.running &&
+            !g_settings_screen && !g_repo_manager && !g_log_screen && !g_versions_screen &&
+            !g_context_menu && !g_confirm_action && !g_batch_active && !g_icon_load_all_screen) {
+            self_update_checked = true;
+            check_self_update();
+            if (g_self_update_available) {
+                g_confirm_action = CONFIRM_SELF_UPDATE;
+                g_confirm_yes = true;
+                draw_confirm(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
             }
@@ -6994,6 +7284,72 @@ int main(void) {
 
         bool changed = false;
         const int selection_step = g_list_view ? 1 : VISIBLE_COLUMNS;
+
+        /* Right analog navigates the left rail (library/categories/actions).
+         * This keeps D-pad/left stick for the content grid while making every
+         * sidebar item reachable without touch. */
+        {
+            static u64 rs_next_tick;
+            static int rs_prev_dx;
+            static int rs_prev_dy;
+            const HidAnalogStickState rs = padGetStickPos(&pad, 1);
+            int rs_dx = 0;
+            int rs_dy = 0;
+            if (rs.x > 18000) rs_dx = 1;
+            else if (rs.x < -18000) rs_dx = -1;
+            if (rs.y > 18000) rs_dy = -1; /* up */
+            else if (rs.y < -18000) rs_dy = 1; /* down */
+            const int rs_dir_x = rs_dx;
+            const int rs_dir_y = rs_dy;
+            bool rs_fire_x = false;
+            bool rs_fire_y = false;
+            if (rs_dir_x != rs_prev_dx) {
+                rs_prev_dx = rs_dir_x;
+                rs_fire_x = rs_dir_x != 0;
+                rs_next_tick = now_tick + armNsToTicks(300000000ULL);
+            } else if (rs_dir_x != 0 && now_tick >= rs_next_tick) {
+                rs_fire_x = true;
+                rs_next_tick = now_tick + armNsToTicks(180000000ULL);
+            }
+            if (rs_dir_y != rs_prev_dy) {
+                rs_prev_dy = rs_dir_y;
+                rs_fire_y = rs_dir_y != 0;
+                if (!rs_fire_x)
+                    rs_next_tick = now_tick + armNsToTicks(300000000ULL);
+            } else if (rs_dir_y != 0 && !rs_fire_x && now_tick >= rs_next_tick) {
+                rs_fire_y = true;
+                rs_next_tick = now_tick + armNsToTicks(180000000ULL);
+            }
+            if (rs_fire_x || rs_fire_y) {
+                if (!g_sidebar_focus) {
+                    g_sidebar_focus = true;
+                    /* Start from the currently active filter/category. */
+                    if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
+                    else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
+                    else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
+                    else g_sidebar_selected = SIDEBAR_NAV_ALL;
+                    changed = true;
+                } else {
+                    if (rs_fire_y) {
+                        g_sidebar_selected += rs_dir_y;
+                        if (g_sidebar_selected < 0) g_sidebar_selected = 0;
+                        if (g_sidebar_selected >= SIDEBAR_NAV_COUNT) g_sidebar_selected = SIDEBAR_NAV_COUNT - 1;
+                        changed = true;
+                    }
+                    if (rs_fire_x) {
+                        if (rs_dir_x > 0) {
+                            g_sidebar_focus = false; /* move to content */
+                            changed = true;
+                        } else {
+                            /* already in sidebar; keep focus */
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if (down & HidNpadButton_StickR) {
             HbPackage* package = visible_package(g_selected);
             if (package) {
@@ -7016,17 +7372,51 @@ int main(void) {
                 continue;
             }
         } else if ((nav & HidNpadButton_Left) || key_left) {
-            move_selection(-1);
-            changed = true;
+            if (g_sidebar_focus) {
+                /* already at sidebar; keep focus */
+                changed = true;
+            } else {
+                /* Move focus to sidebar when at left edge of grid, else move in grid. */
+                const int col = g_list_view ? 0 : (g_selected % VISIBLE_COLUMNS);
+                if (!g_list_view && col == 0) {
+                    g_sidebar_focus = true;
+                    if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
+                    else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
+                    else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
+                    else g_sidebar_selected = SIDEBAR_NAV_ALL;
+                    changed = true;
+                } else {
+                    move_selection(-1);
+                    changed = true;
+                }
+            }
         } else if ((nav & HidNpadButton_Right) || key_right) {
-            move_selection(1);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_focus = false;
+                changed = true;
+            } else {
+                move_selection(1);
+                changed = true;
+            }
         } else if ((nav & HidNpadButton_Up) || key_up) {
-            move_selection(-selection_step);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_selected--;
+                if (g_sidebar_selected < 0) g_sidebar_selected = 0;
+                changed = true;
+            } else {
+                move_selection(-selection_step);
+                changed = true;
+            }
         } else if ((nav & HidNpadButton_Down) || key_down) {
-            move_selection(selection_step);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_selected++;
+                if (g_sidebar_selected >= SIDEBAR_NAV_COUNT) g_sidebar_selected = SIDEBAR_NAV_COUNT - 1;
+                changed = true;
+            } else {
+                move_selection(selection_step);
+                changed = true;
+            }
         } else if ((down & HidNpadButton_X) || key_context) {
             if (visible_count()) {
                 g_context_menu = true;
@@ -7067,11 +7457,18 @@ int main(void) {
             update_all_apps(&pad);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
-        } else if (visible_count() && ((down & HidNpadButton_A) || key_accept)) {
-            HbPackage* package = visible_package(g_selected);
-            if (package) {
-                install_selected_or_current(package, &pad);
-                changed = true;
+        } else if ((down & HidNpadButton_A) || key_accept) {
+            if (g_sidebar_focus) {
+                activate_sidebar_index(g_sidebar_selected);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            if (visible_count()) {
+                HbPackage* package = visible_package(g_selected);
+                if (package) {
+                    install_selected_or_current(package, &pad);
+                    changed = true;
+                }
             }
         }
 
@@ -7090,5 +7487,6 @@ int main(void) {
     ui_exit(&ui);
     return 0;
 }
+
 
 
