@@ -3616,7 +3616,7 @@ static void perform_confirm(void) {
         {
             const char* self = "sdmc:/switch/allnrostore/allnrostore.nro";
             if (access(self, F_OK) == 0)
-                envSetNextLoad(self, ""sdmc:/switch/allnrostore/allnrostore.nro"");
+                envSetNextLoad(self, "\"sdmc:/switch/allnrostore/allnrostore.nro\"");
         }
         g_quit = true;
         return;
