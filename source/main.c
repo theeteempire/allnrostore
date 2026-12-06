@@ -2640,6 +2640,7 @@ static bool readme_for(HbPackage* package) {
 }
 
 static void draw_shop_content(Ui* ui);
+static bool catalog_sync_active(void);
 
 static void draw_shop(Ui* ui) {
     if (!ui)
@@ -2787,7 +2788,7 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (!g_manifest.count) {
-        if (g_catalog_sync.running) {
+        if (catalog_sync_active()) {
             static int spin = 0;
             spin = (spin + 1) % 60;
             const int cx = CONTENT_X + CONTENT_VIEW_WIDTH / 2;
@@ -5919,6 +5920,8 @@ typedef struct {
 } CatalogSync;
 
 static CatalogSync g_catalog_sync;
+
+static bool catalog_sync_active(void) { return g_catalog_sync.running; }
 
 static void catalog_sync_worker(void* user) {
     CatalogSync* sync = user;
