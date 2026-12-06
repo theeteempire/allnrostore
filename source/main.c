@@ -1856,13 +1856,34 @@ static void format_compact_count(unsigned long long value, char* out, size_t out
     }
 }
 
+static void draw_small_star(Ui* ui, int x, int y, u32 color) {
+    /* 9x9 simple star, drawn with small rects so it renders without emoji font support. */
+    ui_rect(ui, x + 3, y + 0, 3, 2, color);
+    ui_rect(ui, x + 2, y + 2, 5, 2, color);
+    ui_rect(ui, x + 0, y + 3, 9, 2, color);
+    ui_rect(ui, x + 1, y + 5, 7, 2, color);
+    ui_rect(ui, x + 1, y + 7, 2, 2, color);
+    ui_rect(ui, x + 6, y + 7, 2, 2, color);
+}
+
+static void draw_small_download(Ui* ui, int x, int y, u32 color) {
+    /* 9x9 down-arrow. */
+    ui_rect(ui, x + 3, y + 0, 3, 5, color);
+    ui_rect(ui, x + 1, y + 4, 7, 2, color);
+    ui_rect(ui, x + 3, y + 6, 3, 2, color);
+    ui_rect(ui, x + 0, y + 8, 9, 1, color);
+}
+
+
 static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
 static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
 static u32 lighten_color(u32 color, int amount);
 
-static void draw_loading(Ui* ui, const char* message) {
+static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
         return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
     ui_begin(ui);
     ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, RGBA8(18, 20, 42, 255), RGBA8(44, 24, 72, 255));
     /* Decorative soft blocks */
@@ -1883,13 +1904,19 @@ static void draw_loading(Ui* ui, const char* message) {
     ui_text(ui, card_x + 168, card_y + 112, APP_BRAND_BOTTOM, 26, COLOR_ACCENT);
     ui_text(ui, card_x + 168, card_y + 156, "Fast homebrew browser for Switch 2", 14, COLOR_MUTED);
 
-    /* Small loading bar */
+    /* Progress bar */
     const int bar_x = card_x + 48;
     const int bar_y = card_y + 214;
     const int bar_w = card_w - 96;
-    ui_rect_rounded(ui, bar_x, bar_y, bar_w, 8, 4, RGBA8(255, 255, 255, 18));
-    ui_fill_gradient(ui, bar_x, bar_y, bar_w / 3, 8, 4, COLOR_ACCENT, COLOR_ACCENT_ALT);
-    ui_text_truncated(ui, bar_x, bar_y + 20, message ? message : "Loading...", 13, COLOR_MUTED, bar_w);
+    ui_rect_rounded(ui, bar_x, bar_y, bar_w, 10, 5, RGBA8(255, 255, 255, 18));
+    const int fill = bar_w * percent / 100;
+    if (fill > 0)
+        ui_fill_gradient(ui, bar_x, bar_y, fill, 10, 5, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    char pct[16];
+    snprintf(pct, sizeof(pct), "%d%%", percent);
+    const int pct_w = ui_text_width(ui, pct, 12);
+    ui_text(ui, bar_x + bar_w - pct_w, bar_y - 18, pct, 12, COLOR_ACCENT);
+    ui_text_truncated(ui, bar_x, bar_y + 22, message ? message : "Loading...", 13, COLOR_MUTED, bar_w - pct_w - 10);
     ui_end(ui);
 }
 
@@ -2192,45 +2219,59 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
         const bool update = package_has_update(package);
         const bool installed = package_is_installed(package);
         const bool fresh = !installed && package_is_new(package);
-        const char* label = update ? "UPDATE" : (installed ? "READY" : (fresh ? "NEW" : NULL));
+        const bool has_metrics = package->stars_known || package->downloads_known;
         int badge_right = x + width - 12;
-        if (label) {
-            const u32 fill = update ? COLOR_UPDATE_DIM
-                                    : (installed ? RGBA8(18, 64, 50, 255)
-                                                 : COLOR_ACCENT_DIM);
-            const u32 text = update ? COLOR_UPDATE
-                                    : (installed ? COLOR_GREEN : COLOR_TEXT);
+
+        if (update) {
+            const char* label = "UPDATE";
             const int label_width = ui_text_width(ui, label, 9) + 14;
-            ui_rect_rounded(ui, badge_right - label_width, y + 10,
-                            label_width, 18, 9, fill);
-            ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, text);
+            ui_rect_rounded(ui, badge_right - label_width, y + 10, label_width, 18, 9, COLOR_UPDATE_DIM);
+            ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, COLOR_UPDATE);
             badge_right -= label_width + 6;
-        } else if (marked) {
-            ui_circle(ui, x + width - 20, y + 19, 5, COLOR_ACCENT);
-            badge_right -= 18;
         }
-        /* Real catalog metrics (GitHub stars/downloads). Never invented. */
-        char metrics[48] = {0};
-        if (package->stars_known || package->downloads_known) {
+
+        if (has_metrics) {
+            /* Real catalog metrics replace READY/NEW text: star + downloads. */
             char stars[16] = {0};
             char downloads[16] = {0};
             if (package->stars_known)
                 format_compact_count(package->stars, stars, sizeof(stars));
             if (package->downloads_known)
                 format_compact_count(package->downloads, downloads, sizeof(downloads));
-            if (stars[0] && downloads[0])
-                snprintf(metrics, sizeof(metrics), "*%s  d%s", stars, downloads);
-            else if (stars[0])
-                snprintf(metrics, sizeof(metrics), "*%s", stars);
-            else
-                snprintf(metrics, sizeof(metrics), "d%s", downloads);
-        }
-        if (metrics[0]) {
-            const int metrics_width = ui_text_width(ui, metrics, 9);
-            const int metrics_x = badge_right - metrics_width;
-            if (metrics_x > x + 70) {
-                ui_text(ui, metrics_x, y + 14, metrics, 9, COLOR_MUTED);
+
+            int metrics_w = 10;
+            if (stars[0]) metrics_w += 12 + ui_text_width(ui, stars, 9);
+            if (stars[0] && downloads[0]) metrics_w += 8;
+            if (downloads[0]) metrics_w += 12 + ui_text_width(ui, downloads, 9);
+            int mx = badge_right - metrics_w;
+            if (mx < x + 74) mx = x + 74;
+            ui_rect_rounded(ui, mx - 6, y + 10, metrics_w + 2, 18, 9, RGBA8(0, 0, 0, 95));
+            int cx = mx;
+            if (stars[0]) {
+                draw_small_star(ui, cx, y + 14, RGBA8(255, 204, 84, 255));
+                cx += 12;
+                ui_text(ui, cx, y + 14, stars, 9, RGBA8(255, 228, 150, 255));
+                cx += ui_text_width(ui, stars, 9);
             }
+            if (stars[0] && downloads[0]) cx += 8;
+            if (downloads[0]) {
+                draw_small_download(ui, cx, y + 14, RGBA8(140, 200, 255, 255));
+                cx += 12;
+                ui_text(ui, cx, y + 14, downloads, 9, COLOR_MUTED);
+            }
+        } else if (!update) {
+            const char* label = installed ? "READY" : (fresh ? "NEW" : NULL);
+            if (label) {
+                const u32 fill = installed ? RGBA8(18, 64, 50, 255) : COLOR_ACCENT_DIM;
+                const u32 text = installed ? COLOR_GREEN : COLOR_TEXT;
+                const int label_width = ui_text_width(ui, label, 9) + 14;
+                ui_rect_rounded(ui, badge_right - label_width, y + 10, label_width, 18, 9, fill);
+                ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, text);
+            } else if (marked) {
+                ui_circle(ui, x + width - 20, y + 19, 5, COLOR_ACCENT);
+            }
+        } else if (marked) {
+            ui_circle(ui, x + 18, y + 19, 4, COLOR_ACCENT);
         }
     }
 
@@ -2353,22 +2394,25 @@ static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int wi
     ui_text_truncated(ui, text_x, y + 29, package->author, 11, COLOR_MUTED,
                       text_width);
     const char* category = package_category_name(package);
-    char meta[96];
-    char stars[16] = {0};
-    char downloads[16] = {0};
-    if (package->stars_known)
+    int meta_x = text_x;
+    ui_text(ui, meta_x, y + 46, category, 10, COLOR_ACCENT);
+    meta_x += ui_text_width(ui, category, 10) + 10;
+    if (package->stars_known) {
+        char stars[16] = {0};
         format_compact_count(package->stars, stars, sizeof(stars));
-    if (package->downloads_known)
+        draw_small_star(ui, meta_x, y + 46, RGBA8(255, 204, 84, 255));
+        meta_x += 12;
+        ui_text(ui, meta_x, y + 46, stars, 10, RGBA8(255, 228, 150, 255));
+        meta_x += ui_text_width(ui, stars, 10) + 10;
+    }
+    if (package->downloads_known) {
+        char downloads[16] = {0};
         format_compact_count(package->downloads, downloads, sizeof(downloads));
-    if (stars[0] && downloads[0])
-        snprintf(meta, sizeof(meta), "%s  *%s  dl %s", category, stars, downloads);
-    else if (stars[0])
-        snprintf(meta, sizeof(meta), "%s  *%s", category, stars);
-    else if (downloads[0])
-        snprintf(meta, sizeof(meta), "%s  dl %s", category, downloads);
-    else
-        snprintf(meta, sizeof(meta), "%s", category);
-    ui_text_truncated(ui, text_x, y + 46, meta, 10, COLOR_ACCENT, text_width / 2 + 40);
+        draw_small_download(ui, meta_x, y + 46, RGBA8(140, 200, 255, 255));
+        meta_x += 12;
+        ui_text(ui, meta_x, y + 46, downloads, 10, COLOR_MUTED);
+        meta_x += ui_text_width(ui, downloads, 10) + 10;
+    }
     const char* version = display_version(package);
     const int version_width = ui_text_width(ui, version, 10);
     ui_text(ui, text_x + text_width - version_width, y + 46, version, 10,
@@ -2665,7 +2709,7 @@ static void draw_shop_content(Ui* ui) {
         int slot_start = 0;
         int slot_end = 0;
         scroll_visible_slots(shift, &slot_start, &slot_end);
-        ui_clip_set(ui, CONTENT_X, CONTENT_TOP, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT);
+        /* Small top/bottom breathing room so selection halo is not clipped. */`r`n        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT);
         if (g_list_view) {
             for (int slot = slot_start; slot <= slot_end; slot++) {
                 const int index = first + slot;
@@ -6741,7 +6785,7 @@ int main(void) {
     g_ui = &ui;
     mutexInit(&g_icon_lock);
     mutexInit(&g_icon_snapshot_lock);
-    draw_loading(&ui, "Starting...");
+    draw_loading(&ui, "Starting...", 10);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -6782,8 +6826,11 @@ int main(void) {
     http_set_proxy_prefix(g_settings.download_proxy);
 
     hidInitializeKeyboard();
-    draw_loading(&ui, "Loading catalog...");
+    draw_loading(&ui, "Loading settings...", 25);
+    /* settings/repos already loaded above */
+    draw_loading(&ui, "Loading catalog...", 45);
     refresh_catalogs(false);
+    draw_loading(&ui, "Preparing library...", 75);
     restore_nav_state();
     /* Show cached catalog immediately; do slow work in background. */
     g_sidebar_focus = false;
@@ -6792,6 +6839,7 @@ int main(void) {
         /* Lazy: load visible icons first, never block startup. */
         icon_prefetch_start(false);
     }
+    draw_loading(&ui, "Ready", 100);
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
