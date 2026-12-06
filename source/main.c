@@ -1956,7 +1956,6 @@ static u32 lighten_color(u32 color, int amount);
 static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
         return;
-    ensure_app_icon_loaded();
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     ui_begin(ui);
@@ -6418,6 +6417,26 @@ static void migrate_one_root(const char* legacy_root) {
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++)
         move_legacy_entry_from(legacy_root, entries[i]);
+
+    /* If cache dir existed already, merge important subfolders. */
+    const char* cache_entries[] = { "icons", "repos", "readme", "assets" };
+    for (size_t i = 0; i < sizeof(cache_entries) / sizeof(cache_entries[0]); i++) {
+        char legacy[768];
+        char dest[768];
+        snprintf(legacy, sizeof(legacy), "%s/cache/%s", legacy_root, cache_entries[i]);
+        snprintf(dest, sizeof(dest), "%s/cache/%s", BREWSTORE_ROOT, cache_entries[i]);
+        if (access(legacy, F_OK) == 0 && access(dest, F_OK) != 0) {
+            path_mkdirs(CACHE_DIR);
+            rename(legacy, dest);
+        }
+    }
+    /* Also migrate legacy log filename. */
+    char old_log[768];
+    char new_log[768];
+    snprintf(old_log, sizeof(old_log), "%s/sw2store.log", legacy_root);
+    snprintf(new_log, sizeof(new_log), "%s/allnrostore.log", BREWSTORE_ROOT);
+    if (access(old_log, F_OK) == 0 && access(new_log, F_OK) != 0)
+        rename(old_log, new_log);
 }
 
 static void migrate_brewstore_root(void) {
