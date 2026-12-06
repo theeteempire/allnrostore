@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define GLYPH_CACHE_SIZE 256
 
@@ -128,6 +129,274 @@ static void put_pixel(Ui* ui, int x, int y, u32 color) {
                          0xff);
 }
 
+/* -------------------------------------------------------------------------
+ * V3 rendering helpers.
+ *
+ * V2 filled every shape pixel by pixel through put_pixel(), which is fine for
+ * a handful of cards but too slow once a screen has gradients, shadows and
+ * rounded corners. Everything below fills horizontal runs instead: one bounds
+ * check per row, then a tight loop over the span.
+ * ---------------------------------------------------------------------- */
+
+static double monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0.0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static int clamp_int(int value, int low, int high) {
+    if (value < low)
+        return low;
+    if (value > high)
+        return high;
+    return value;
+}
+
+static u32 color_lerp(u32 from, u32 to, float t) {
+    if (t <= 0.0f)
+        return from;
+    if (t >= 1.0f)
+        return to;
+    const int fr = (int)(from & 0xff);
+    const int fg = (int)((from >> 8) & 0xff);
+    const int fb = (int)((from >> 16) & 0xff);
+    const int fa = (int)((from >> 24) & 0xff);
+    const int tr = (int)(to & 0xff);
+    const int tg = (int)((to >> 8) & 0xff);
+    const int tb = (int)((to >> 16) & 0xff);
+    const int ta = (int)((to >> 24) & 0xff);
+    return RGBA8(fr + (int)((float)(tr - fr) * t),
+                 fg + (int)((float)(tg - fg) * t),
+                 fb + (int)((float)(tb - fb) * t),
+                 fa + (int)((float)(ta - fa) * t));
+}
+
+/// Fills [x0, x1) on one row, honouring the clip rectangle and alpha.
+static void fill_span(Ui* ui, int x0, int x1, int y, u32 color) {
+    if (!ui->active || y < 0 || y >= UI_HEIGHT)
+        return;
+    int start = x0 < 0 ? 0 : x0;
+    int end = x1 > UI_WIDTH ? UI_WIDTH : x1;
+    if (ui->clip_active) {
+        if (y < ui->clip_y0 || y >= ui->clip_y1)
+            return;
+        if (start < ui->clip_x0)
+            start = ui->clip_x0;
+        if (end > ui->clip_x1)
+            end = ui->clip_x1;
+    }
+    if (end <= start)
+        return;
+    const u32 alpha = color >> 24;
+    if (!alpha)
+        return;
+    u32* row = ui->pixels + (u32)y * (ui->stride / 4);
+    if (alpha == 0xff) {
+        for (int x = start; x < end; x++)
+            row[x] = color;
+        return;
+    }
+    const u32 inverse = 255 - alpha;
+    const u32 sr = color & 0xff;
+    const u32 sg = (color >> 8) & 0xff;
+    const u32 sb = (color >> 16) & 0xff;
+    for (int x = start; x < end; x++) {
+        const u32 old = row[x];
+        row[x] = RGBA8((sr * alpha + (old & 0xff) * inverse) / 255,
+                       (sg * alpha + ((old >> 8) & 0xff) * inverse) / 255,
+                       (sb * alpha + ((old >> 16) & 0xff) * inverse) / 255, 0xff);
+    }
+}
+
+/// Blends `color` at `coverage` (0..1) into one pixel.
+static void blend_cov(Ui* ui, int x, int y, u32 color, float coverage) {
+    if (coverage <= 0.0f)
+        return;
+    if (coverage > 1.0f)
+        coverage = 1.0f;
+    const unsigned alpha = (unsigned)((float)(color >> 24) * coverage + 0.5f);
+    if (!alpha)
+        return;
+    put_pixel(ui, x, y, (color & 0x00ffffffu) | (alpha << 24));
+}
+
+/// Fills a float span with a one-pixel anti-aliased edge on both sides.
+static void fill_span_f(Ui* ui, float left, float right, int y, u32 color) {
+    if (right <= left)
+        return;
+    const int left_pixel = (int)floorf(left);
+    const int right_pixel = (int)ceilf(right);
+    if (right_pixel - left_pixel <= 1) {
+        blend_cov(ui, left_pixel, y, color, right - left);
+        return;
+    }
+    blend_cov(ui, left_pixel, y, color, (float)left_pixel + 1.0f - left);
+    blend_cov(ui, right_pixel - 1, y, color, right - (float)(right_pixel - 1));
+    fill_span(ui, left_pixel + 1, right_pixel - 1, y, color);
+}
+
+/// Horizontal inset of a rounded rectangle at `row`, sub-pixel accurate.
+static float rounded_inset(int row, int height, int radius) {
+    if (radius <= 0)
+        return 0.0f;
+    const int top = row;
+    const int bottom = height - 1 - row;
+    float dy;
+    if (top < radius)
+        dy = (float)(radius - top) - 0.5f;
+    else if (bottom < radius)
+        dy = (float)(radius - bottom) - 0.5f;
+    else
+        return 0.0f;
+    if (dy < 0.0f)
+        dy = 0.0f;
+    const float r = (float)radius;
+    if (dy >= r)
+        return r;
+    return r - sqrtf(r * r - dy * dy);
+}
+
+static void fill_rounded(Ui* ui, int x, int y, int width, int height, int radius,
+                         u32 top, u32 bottom) {
+    if (width <= 0 || height <= 0)
+        return;
+    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    const bool gradient = top != bottom;
+    const float denominator = height > 1 ? (float)(height - 1) : 1.0f;
+    for (int row = 0; row < height; row++) {
+        const float inset = rounded_inset(row, height, radius);
+        const u32 color = gradient
+                              ? color_lerp(top, bottom, (float)row / denominator)
+                              : top;
+        fill_span_f(ui, (float)x + inset, (float)(x + width) - inset, y + row,
+                    color);
+    }
+}
+
+void ui_rect_rounded(Ui* ui, int x, int y, int width, int height, int radius,
+                     u32 color) {
+    fill_rounded(ui, x, y, width, height, radius, color, color);
+}
+
+void ui_rect_rounded_outline(Ui* ui, int x, int y, int width, int height,
+                             int radius, int thickness, u32 color) {
+    if (width <= 0 || height <= 0 || thickness <= 0)
+        return;
+    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    if (thickness * 2 >= width || thickness * 2 >= height) {
+        fill_rounded(ui, x, y, width, height, radius, color, color);
+        return;
+    }
+    const int inner_width = width - thickness * 2;
+    const int inner_height = height - thickness * 2;
+    const int inner_radius = radius > thickness ? radius - thickness : 0;
+    for (int row = 0; row < height; row++) {
+        const float outer = rounded_inset(row, height, radius);
+        const int inner_row = row - thickness;
+        if (inner_row >= 0 && inner_row < inner_height) {
+            const float inner = rounded_inset(inner_row, inner_height, inner_radius) +
+                                (float)thickness;
+            fill_span_f(ui, (float)x + outer, (float)x + inner, y + row, color);
+            fill_span_f(ui, (float)(x + width) - inner,
+                        (float)(x + width) - outer, y + row, color);
+        } else {
+            fill_span_f(ui, (float)x + outer, (float)(x + width) - outer, y + row,
+                        color);
+        }
+    }
+}
+
+void ui_fill_gradient(Ui* ui, int x, int y, int width, int height, int radius,
+                      u32 top, u32 bottom) {
+    fill_rounded(ui, x, y, width, height, radius, top, bottom);
+}
+
+void ui_shadow(Ui* ui, int x, int y, int width, int height, int radius,
+               int spread, int alpha) {
+    if (width <= 0 || height <= 0 || spread <= 0 || alpha <= 0)
+        return;
+    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    const float r = (float)radius;
+    const float half_w = (float)width * 0.5f;
+    const float half_h = (float)height * 0.5f;
+    const float center_x = (float)x + half_w;
+    const float center_y = (float)y + half_h;
+    const float spread_f = (float)spread;
+    for (int py = y - spread; py < y + height + spread; py++) {
+        if (py < 0 || py >= UI_HEIGHT)
+            continue;
+        const float dy = fabsf((float)py + 0.5f - center_y) - (half_h - r);
+        for (int px = x - spread; px < x + width + spread; px++) {
+            if (px < 0 || px >= UI_WIDTH)
+                continue;
+            const float dx = fabsf((float)px + 0.5f - center_x) - (half_w - r);
+            const float outside_x = dx > 0.0f ? dx : 0.0f;
+            const float outside_y = dy > 0.0f ? dy : 0.0f;
+            const float inside_x = dx < 0.0f ? dx : 0.0f;
+            const float inside_y = dy < 0.0f ? dy : 0.0f;
+            const float inside = inside_x > inside_y ? inside_x : inside_y;
+            const float distance = outside_x * outside_x + outside_y * outside_y > 0.0f
+                                       ? sqrtf(outside_x * outside_x +
+                                               outside_y * outside_y) + inside - r
+                                       : inside - r;
+            if (distance <= 0.0f || distance >= spread_f)
+                continue;
+            float falloff = 1.0f - distance / spread_f;
+            falloff *= falloff;
+            const int a = clamp_int((int)((float)alpha * falloff + 0.5f), 0, 255);
+            if (a > 0)
+                put_pixel(ui, px, py, RGBA8(0, 0, 0, (u32)a));
+        }
+    }
+}
+
+void ui_line(Ui* ui, int x0, int y0, int x1, int y1, int thickness, u32 color) {
+    if (thickness <= 0)
+        return;
+    const float dx = (float)(x1 - x0);
+    const float dy = (float)(y1 - y0);
+    const float length_sq = dx * dx + dy * dy;
+    const float half = (float)thickness * 0.5f;
+    const int pad = thickness + 1;
+    const int min_x = clamp_int((x0 < x1 ? x0 : x1) - pad, 0, UI_WIDTH - 1);
+    const int max_x = clamp_int((x0 > x1 ? x0 : x1) + pad, 0, UI_WIDTH - 1);
+    const int min_y = clamp_int((y0 < y1 ? y0 : y1) - pad, 0, UI_HEIGHT - 1);
+    const int max_y = clamp_int((y0 > y1 ? y0 : y1) + pad, 0, UI_HEIGHT - 1);
+    for (int py = min_y; py <= max_y; py++) {
+        for (int px = min_x; px <= max_x; px++) {
+            float t = 0.0f;
+            if (length_sq > 0.0f) {
+                t = (((float)px + 0.5f - (float)x0) * dx +
+                     ((float)py + 0.5f - (float)y0) * dy) / length_sq;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+            }
+            const float qx = (float)x0 + t * dx;
+            const float qy = (float)y0 + t * dy;
+            const float ddx = (float)px + 0.5f - qx;
+            const float ddy = (float)py + 0.5f - qy;
+            const float distance = sqrtf(ddx * ddx + ddy * ddy) - half;
+            blend_cov(ui, px, py, color, 0.5f - distance);
+        }
+    }
+}
+
+void ui_circle(Ui* ui, int center_x, int center_y, int radius, u32 color) {
+    if (radius <= 0)
+        return;
+    const float r = (float)radius;
+    for (int row = -radius; row <= radius; row++) {
+        const float dy = (float)row + 0.5f;
+        const float remaining = r * r - dy * dy;
+        if (remaining <= 0.0f)
+            continue;
+        const float half = sqrtf(remaining);
+        fill_span_f(ui, (float)center_x - half, (float)center_x + half,
+                    center_y + row, color);
+    }
+}
+
 int ui_init(Ui* ui, char* err, size_t err_size) {
     glyph_cache_clear();
     memset(ui, 0, sizeof(*ui));
@@ -212,6 +481,7 @@ void ui_clip_clear(Ui* ui) {
 }
 
 void ui_begin(Ui* ui) {
+    ui->frame_start_ms = monotonic_ms();
     ui->pixels = framebufferBegin(&ui->framebuffer, &ui->stride);
     ui->active = ui->pixels != NULL;
     ui_clip_clear(ui);
@@ -222,23 +492,35 @@ void ui_end(Ui* ui) {
         framebufferEnd(&ui->framebuffer);
         ui->active = false;
     }
+    ui->last_frame_ms = (float)(monotonic_ms() - ui->frame_start_ms);
 }
 
 void ui_clear(Ui* ui, u32 color) {
     if (!ui->active)
         return;
     const u32 pitch = ui->stride / 4;
+    const unsigned char b0 = (unsigned char)(color & 0xff);
+    const bool uniform = b0 == (unsigned char)((color >> 8) & 0xff) &&
+                         b0 == (unsigned char)((color >> 16) & 0xff) &&
+                         b0 == (unsigned char)((color >> 24) & 0xff);
     for (u32 y = 0; y < UI_HEIGHT; y++) {
-        for (u32 x = 0; x < UI_WIDTH; x++)
-            ui->pixels[y * pitch + x] = color;
+        u32* row = ui->pixels + (size_t)y * pitch;
+        if (uniform) {
+            memset(row, b0, (size_t)UI_WIDTH * sizeof(u32));
+            continue;
+        }
+        for (u32 x = 0; x + 1 < UI_WIDTH; x += 2) {
+            row[x] = color;
+            row[x + 1] = color;
+        }
     }
 }
 
 void ui_rect(Ui* ui, int x, int y, int width, int height, u32 color) {
-    for (int row = y; row < y + height; row++) {
-        for (int column = x; column < x + width; column++)
-            put_pixel(ui, column, row, color);
-    }
+    if (width <= 0 || height <= 0)
+        return;
+    for (int row = y; row < y + height; row++)
+        fill_span(ui, x, x + width, row, color);
 }
 
 static float font_scale(const Ui* ui, int pixel_height) {

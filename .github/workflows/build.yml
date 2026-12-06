@@ -6,6 +6,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host unit tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_text_util.c source/text_util.c -o test_text_util
+          ./test_text_util
+          cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_version.c source/version.c -o test_version
+          ./test_version
+
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:latest

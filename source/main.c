@@ -31,6 +31,7 @@
 #include "repos.h"
 #include "settings.h"
 #include "shortcuts.h"
+#include "text_util.h"
 #include "ui.h"
 #include "version.h"
 #include "zip.h"
@@ -195,7 +196,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.15"
+#define APP_VERSION "3.0.0-alpha.1"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
@@ -489,7 +490,6 @@ static int max_scroll_page(void) {
 }
 
 static void refresh_catalogs(bool fetch);
-static bool ends_with_ci(const char* text, const char* suffix);
 static bool name_contains_ci(const char* text, const char* needle);
 static bool prompt_text(const char* header, const char* guide, const char* initial,
                         char* out, size_t out_size);
@@ -504,10 +504,6 @@ static void clamp_selection(void);
 static void draw_shop(Ui* ui);
 static void save_nav_state_throttled(void);
 static void catalog_sync_request(void);
-
-static bool path_equal_ci(const char* left, const char* right) {
-    return left[0] && right[0] && strcasecmp(left, right) == 0;
-}
 
 static void canonical_repo_key(const char* url, char* out, size_t out_size) {
     size_t used = 0;
@@ -524,24 +520,6 @@ static bool same_variant(const HbPackage* left, const HbPackage* right) {
     if (!left->variant[0] || !right->variant[0])
         return true;
     return strcasecmp(left->variant, right->variant) == 0;
-}
-
-static void sanitize_name_component(const char* in, char* out, size_t out_size) {
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 1 < out_size; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-            out[j++] = (char)c;
-        } else if (j && out[j - 1] != '-') {
-            out[j++] = '-';
-        }
-    }
-    while (j > 0 && (out[j - 1] == '-' || out[j - 1] == '.'))
-        j--;
-    out[j] = '\0';
-    if (!out[0])
-        snprintf(out, out_size, "app");
 }
 
 /* Canonical installed NRO path. One package => one predictable location.
@@ -783,10 +761,6 @@ static void clean_stale_cache(void) {
 static int state_path(const HbPackage* package, char* out, size_t out_size) {
     const int written = snprintf(out, out_size, INSTALLED_DIR "/%s", package->name);
     return written > 0 && (size_t)written < out_size ? 0 : -1;
-}
-
-static void trim_newline(char* text) {
-    text[strcspn(text, "\r\n")] = '\0';
 }
 
 static bool file_sha256(const char* path, char out[65]) {
@@ -3017,19 +2991,7 @@ static void perform_confirm(void) {
 }
 
 static void format_age(unsigned long long published, char* out, size_t out_size) {
-    if (!published) {
-        snprintf(out, out_size, "released unknown");
-        return;
-    }
-    const unsigned long long now = (unsigned long long)time(NULL);
-    const unsigned long long age = now > published ? now - published : 0;
-    if (age < 3600) {
-        snprintf(out, out_size, "released %llu min ago", age / 60);
-    } else if (age < 86400) {
-        snprintf(out, out_size, "released %llu h ago", age / 3600);
-    } else {
-        snprintf(out, out_size, "released %llu days ago", age / 86400);
-    }
+    format_age_at(published, (unsigned long long)time(NULL), out, out_size);
 }
 
 static int first_stable_version(void) {
@@ -5505,32 +5467,6 @@ static bool prompt_repository(char* out, size_t out_size) {
 static bool prompt_git_repo(char* out, size_t out_size) {
     return prompt_text("Test a git repository", "GitHub repo or direct archive URL",
                        "https://github.com/", out, out_size);
-}
-
-static bool url_asset_name(const char* url, char* out, size_t out_size) {
-    const char* slash = strrchr(url, '/');
-    if (!slash || !slash[1])
-        return false;
-    const char* end = strchr(slash + 1, '?');
-    const size_t length = end ? (size_t)(end - slash - 1) : strlen(slash + 1);
-    if (!length || length >= out_size)
-        return false;
-    for (size_t i = 0; i < length; i++) {
-        const char c = slash[1 + i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
-            return false;
-    }
-    memcpy(out, slash + 1, length);
-    out[length] = '\0';
-    return true;
-}
-
-static bool ends_with_ci(const char* text, const char* suffix) {
-    const size_t text_length = strlen(text);
-    const size_t suffix_length = strlen(suffix);
-    return suffix_length <= text_length &&
-           strcasecmp(text + text_length - suffix_length, suffix) == 0;
 }
 
 static bool write_test_package(const char* url, char* err, size_t err_size) {
