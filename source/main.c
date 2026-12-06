@@ -100,6 +100,12 @@ static const char* const kProgressAssets[PROGRESS_ASSET_COUNT] = {
 
 extern const u8 lisa_imai_gif[];
 extern const u32 lisa_imai_gif_size;
+extern const u8 app_icon_jpg[];
+extern const u32 app_icon_jpg_size;
+static u32* g_app_icon_pixels;
+static int g_app_icon_w;
+static int g_app_icon_h;
+static bool g_app_icon_loaded;
 
 /* V3 "Aurora" palette. Every screen reads these, so the whole app moves to the
  * new indigo/violet identity instead of only the shop page. */
@@ -1684,15 +1690,46 @@ static HbPackage* package_by_name(const char* name) {
 
 /* Downloading and decoding both happen here. The draw path only reads ready
  * pixels, so neither network timeouts nor PNG decoding can freeze a frame. */
-static void icon_prepare_package(const HbPackage* package) {
-    if (!package || !package->icon[0] || icon_cached(package->name))
+static void package_icon_url(const HbPackage* package, char* out, size_t out_size) {
+    if (!out || !out_size)
         return;
+    out[0] = 0;
+    if (!package)
+        return;
+    if (package->icon[0]) {
+        snprintf(out, out_size, "%s", package->icon);
+        return;
+    }
+    /* Fallback: GitHub owner avatar (real image) when package has no icon. */
+    char owner[128];
+    char repo[128];
+    if (github_repo_parts(package->url, owner, sizeof(owner), repo, sizeof(repo)) == 0 && owner[0]) {
+        snprintf(out, out_size, "https://github.com/%s.png?size=128", owner);
+    }
+}
+
+static bool package_has_icon_source(const HbPackage* package) {
+    char url[256];
+    package_icon_url(package, url, sizeof(url));
+    return url[0] != 0;
+}
+
+
+static void icon_prepare_package(const HbPackage* package) {
+    if (!package || icon_cached(package->name))
+        return;
+    char icon_url[1024];
+    package_icon_url(package, icon_url, sizeof(icon_url));
+    if (!icon_url[0]) {
+        icon_cache_put(package, NULL, 0, 0);
+        return;
+    }
     char path[512];
     snprintf(path, sizeof(path), ICON_DIR "/%s.img", package->name);
     if (access(path, F_OK) != 0) {
         char hash[65];
         char error[128];
-        if (http_download_cancel(package->icon, path, hash, error, sizeof(error),
+        if (http_download_cancel(icon_url, path, hash, error, sizeof(error),
                                  NULL, NULL, icon_prefetch_cancelled, NULL) != 0) {
             icon_cache_put(package, NULL, 0, 0);
             return;
@@ -1721,7 +1758,7 @@ static void icon_prefetch_worker(void* user) {
         if (full) {
             for (int i = 0; i < g_manifest.count; i++) {
                 const HbPackage* package = &g_manifest.items[i];
-                if (package->icon[0] && !icon_cached(package->name))
+                if (package_has_icon_source(package) && !icon_cached(package->name))
                     total++;
             }
         } else {
@@ -1732,7 +1769,7 @@ static void icon_prefetch_worker(void* user) {
             mutexUnlock(&g_icon_snapshot_lock);
             for (int i = 0; i < name_count; i++) {
                 const HbPackage* package = package_by_name(names[i]);
-                if (package && package->icon[0] && !icon_cached(names[i]))
+                if (package && package_has_icon_source(package) && !icon_cached(names[i]))
                     total++;
             }
         }
@@ -1744,7 +1781,7 @@ static void icon_prefetch_worker(void* user) {
         if (full) {
             for (int i = 0; i < g_manifest.count && !g_icon_prefetch.stop; i++) {
                 HbPackage* package = &g_manifest.items[i];
-                if (!package->icon[0] || icon_cached(package->name))
+                if (!package_has_icon_source(package) || icon_cached(package->name))
                     continue;
                 icon_prepare_package(package);
                 g_icon_prefetch.done = ++done;
@@ -1752,7 +1789,7 @@ static void icon_prefetch_worker(void* user) {
         } else {
             for (int i = 0; i < name_count && !g_icon_prefetch.stop; i++) {
                 HbPackage* package = package_by_name(names[i]);
-                if (!package || !package->icon[0] || icon_cached(names[i]))
+                if (!package || !package_has_icon_source(package) || icon_cached(names[i]))
                     continue;
                 icon_prepare_package(package);
                 g_icon_prefetch.done = ++done;
@@ -1874,6 +1911,27 @@ static void draw_small_download(Ui* ui, int x, int y, u32 color) {
     ui_rect(ui, x + 0, y + 8, 9, 1, color);
 }
 
+static void ensure_app_icon_loaded(void) {
+    if (g_app_icon_loaded)
+        return;
+    char path[256];
+    snprintf(path, sizeof(path), CACHE_DIR "/app_icon.jpg");
+    path_mkdirs(CACHE_DIR);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(app_icon_jpg, 1, (size_t)app_icon_jpg_size, f);
+        fclose(f);
+    }
+    if (ui_load_image(path, &g_app_icon_pixels, &g_app_icon_w, &g_app_icon_h) == 0) {
+        g_app_icon_loaded = true;
+    } else {
+        g_app_icon_pixels = NULL;
+        g_app_icon_w = g_app_icon_h = 0;
+        /* Keep retrying on next frame until dirs are ready. */
+    }
+}
+
+
 
 static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
 static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
@@ -1882,6 +1940,7 @@ static u32 lighten_color(u32 color, int amount);
 static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
         return;
+    ensure_app_icon_loaded();
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     ui_begin(ui);
@@ -1898,8 +1957,14 @@ static void draw_loading(Ui* ui, const char* message, int percent) {
     ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 34, RGBA8(30, 36, 62, 240), RGBA8(18, 22, 40, 240));
     ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 34, 1, RGBA8(120, 140, 255, 90));
 
-    ui_fill_gradient(ui, card_x + 48, card_y + 56, 96, 96, 28, COLOR_ACCENT, COLOR_ACCENT_ALT);
-    ui_text(ui, card_x + 78, card_y + 84, "N", 40, RGBA8(12, 14, 24, 255));
+    if (g_app_icon_pixels && g_app_icon_w > 0 && g_app_icon_h > 0) {
+        ui_image_rounded(ui, card_x + 48, card_y + 56, 96, 96, 28,
+                         g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
+        ui_rect_rounded_outline(ui, card_x + 45, card_y + 53, 102, 102, 30, 2, RGBA8(140, 160, 255, 120));
+    } else {
+        ui_fill_gradient(ui, card_x + 48, card_y + 56, 96, 96, 28, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        ui_text(ui, card_x + 78, card_y + 84, "N", 40, RGBA8(12, 14, 24, 255));
+    }
     ui_text(ui, card_x + 168, card_y + 68, APP_BRAND_TOP, 34, COLOR_TEXT);
     ui_text(ui, card_x + 168, card_y + 112, APP_BRAND_BOTTOM, 26, COLOR_ACCENT);
     ui_text(ui, card_x + 168, card_y + 156, "Fast homebrew browser for Switch 2", 14, COLOR_MUTED);
@@ -2130,10 +2195,28 @@ static void draw_sidebar(Ui* ui) {
     ui_fill_gradient(ui, SIDEBAR_WIDTH - 1, 0, 1, UI_HEIGHT, 0,
                      RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
 
-    ui_fill_gradient(ui, 14, 16, 44, 44, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
-    const char* mark = "N";
-    const int mark_width = ui_text_width(ui, mark, 22);
-    ui_text(ui, 14 + (44 - mark_width) / 2, 26, mark, 22, RGBA8(12, 14, 24, 255));
+    ensure_app_icon_loaded();
+    {
+        static float icon_pulse = 0.0f;
+        icon_pulse += 0.08f;
+        if (icon_pulse > 6.28318f) icon_pulse -= 6.28318f;
+        const int pulse = (int)(sinf(icon_pulse) * 2.0f);
+        const int icon_x = 14 - pulse;
+        const int icon_y = 16 - pulse;
+        const int icon_s = 44 + pulse * 2;
+        ui_fill_gradient(ui, icon_x - 3, icon_y - 3, icon_s + 6, icon_s + 6, 15,
+                         RGBA8(112, 140, 255, 70), RGBA8(178, 124, 255, 40));
+        if (g_app_icon_pixels && g_app_icon_w > 0 && g_app_icon_h > 0) {
+            ui_image_rounded(ui, icon_x, icon_y, icon_s, icon_s, 13,
+                             g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
+        } else {
+            ui_fill_gradient(ui, icon_x, icon_y, icon_s, icon_s, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
+            const char* mark = "N";
+            const int mark_width = ui_text_width(ui, mark, 22);
+            ui_text(ui, icon_x + (icon_s - mark_width) / 2, icon_y + 10, mark, 22, RGBA8(12, 14, 24, 255));
+        }
+        ui_rect_rounded_outline(ui, icon_x - 3, icon_y - 3, icon_s + 6, icon_s + 6, 15, 1, RGBA8(140, 160, 255, 120));
+    }
     ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
     ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
 
@@ -2718,7 +2801,8 @@ static void draw_shop_content(Ui* ui) {
         int slot_start = 0;
         int slot_end = 0;
         scroll_visible_slots(shift, &slot_start, &slot_end);
-        /* Small top/bottom breathing room so selection halo is not clipped. */`r`n        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT + 8);
+        /* Small top/bottom breathing room so selection halo is not clipped. */
+        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT + 8);
         if (g_list_view) {
             for (int slot = slot_start; slot <= slot_end; slot++) {
                 const int index = first + slot;
@@ -3885,7 +3969,6 @@ static void draw_download_progress(Ui* ui, const char* title,
 
     draw_pill_outline(ui, card_x + 36, card_y + 272, 150, 38, "B  Cancel", 13, COLOR_OUTLINE, COLOR_TEXT);
     ui_text(ui, card_x + 210, card_y + 282, "Download continues in foreground for safety.", 12, COLOR_MUTED);
-    draw_progress_gif(ui);
     ui_end(ui);
 }
 
@@ -3926,7 +4009,6 @@ static void download_worker(void* user) {
 }
 
 static int run_download(DownloadJob* job, PadState* pad) {
-    progress_gif_begin();
     job->result = -1;
     job->running = true;
     job->cancel = false;
@@ -4028,7 +4110,6 @@ static void draw_install_progress(Ui* ui, const char* title, const char* step,
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
     ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
-    draw_progress_gif(ui);
     ui_end(ui);
 }
 
@@ -6812,6 +6893,7 @@ int main(void) {
     path_mkdirs(REPO_CACHE_DIR);
     path_mkdirs(README_DIR);
     log_event("START SW2 Store %s", APP_VERSION);
+    ensure_app_icon_loaded();
 
     if (settings_load(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0)
         snprintf(g_status, sizeof(g_status), "settings.json: %s", error);
