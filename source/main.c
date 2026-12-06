@@ -1856,6 +1856,10 @@ static void format_compact_count(unsigned long long value, char* out, size_t out
     }
 }
 
+static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
+static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
+static u32 lighten_color(u32 color, int amount);
+
 static void draw_loading(Ui* ui, const char* message) {
     if (!ui)
         return;
@@ -3983,7 +3987,7 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
     ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
     ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(62, 28, 36, 255), COLOR_BACKGROUND);
 
-    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_DANGER, RGBA8(255, 120, 140, 255));
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_RED, RGBA8(255, 120, 140, 255));
     ui_text(ui, 48, 42, "X", 24, RGBA8(30, 10, 14, 255));
     ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
     ui_text(ui, 98, 58, "Removing files", 12, COLOR_MUTED);
@@ -4015,7 +4019,7 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
     int percent = total > 0 ? current * 100 / total : 0;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_DANGER, RGBA8(255, 150, 120, 255));
+    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_RED, RGBA8(255, 150, 120, 255));
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
     ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
