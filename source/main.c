@@ -171,7 +171,6 @@ static void apply_ui_theme(int index) {
     COLOR_ACCENT_ALT = t->accent_alt;
     COLOR_ACCENT_DIM = t->accent_dim;
     COLOR_MUTED = t->muted;
-    kCategoryColors[CAT_ALL] = t->accent;
 }
 
 #define CARD_ICON_SIZE 88
@@ -3765,6 +3764,7 @@ static void cycle_button_theme(int delta) {
                      BUTTON_THEME_COUNT;
     g_settings.button_theme = next;
     apply_ui_theme(next % UI_THEME_COUNT);
+    kCategoryColors[0] = COLOR_ACCENT;
     char error[128] = {0};
     if (settings_save(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0) {
         g_settings.button_theme = previous;
@@ -7032,6 +7032,7 @@ int main(void) {
         snprintf(g_status, sizeof(g_status), "settings.json: %s", error);
     g_list_view = g_settings.list_view != 0;
     apply_ui_theme(g_settings.button_theme % UI_THEME_COUNT);
+    kCategoryColors[0] = COLOR_ACCENT;
     path_mkdirs(g_settings.default_install_path);
 
     if (repos_load(REPOS_PATH, &g_repos, error, sizeof(error)) != 0) {
