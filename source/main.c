@@ -2678,8 +2678,14 @@ static void draw_shop_content(Ui* ui) {
         const int search_width = 172;
         const int sync_x = right - sync_width;
         const int search_x = sync_x - 10 - search_width;
-        draw_pill(ui, sync_x, 38, sync_width, 40, COLOR_ACCENT, COLOR_ACCENT_ALT,
+        const bool sync_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SYNC;
+        const bool search_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SEARCH;
+        draw_pill(ui, sync_x, 38, sync_width, 40,
+                  sync_focused ? lighten_color(COLOR_ACCENT, 20) : COLOR_ACCENT,
+                  sync_focused ? lighten_color(COLOR_ACCENT_ALT, 20) : COLOR_ACCENT_ALT,
                   "Sync", 13, RGBA8(255, 255, 255, 255));
+        if (sync_focused)
+            ui_rect_rounded_outline(ui, sync_x - 2, 36, sync_width + 4, 44, 22, 2, COLOR_TEXT);
         touch_add(sync_x, 38, sync_width, 40, TCH_FOOTER_SYNC, 0);
         char search_label[96];
         if (g_search[0])
@@ -2687,7 +2693,10 @@ static void draw_shop_content(Ui* ui) {
         else
             snprintf(search_label, sizeof(search_label), "Search");
         draw_pill_outline(ui, search_x, 38, search_width, 40, search_label, 12,
-                          COLOR_OUTLINE, g_search[0] ? COLOR_TEXT : COLOR_MUTED);
+                          search_focused ? COLOR_ACCENT : COLOR_OUTLINE,
+                          (g_search[0] || search_focused) ? COLOR_TEXT : COLOR_MUTED);
+        if (search_focused)
+            ui_rect_rounded_outline(ui, search_x - 2, 36, search_width + 4, 44, 22, 2, COLOR_ACCENT);
         touch_add(search_x, 38, search_width, 40, TCH_FOOTER_FIND, 0);
     }
 
