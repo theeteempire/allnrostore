@@ -3613,6 +3613,11 @@ static void perform_confirm(void) {
     }
     if (g_confirm_action == CONFIRM_RESTART_SELF_UPDATE) {
         g_confirm_action = CONFIRM_NONE;
+        {
+            const char* self = "sdmc:/switch/allnrostore/allnrostore.nro";
+            if (access(self, F_OK) == 0)
+                envSetNextLoad(self, ""sdmc:/switch/allnrostore/allnrostore.nro"");
+        }
         g_quit = true;
         return;
     }
