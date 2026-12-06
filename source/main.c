@@ -32,6 +32,7 @@
 #include "settings.h"
 #include "shortcuts.h"
 #include "text_util.h"
+#include "theme.h"
 #include "ui.h"
 #include "version.h"
 #include "zip.h"
@@ -74,6 +75,18 @@ static const char* const kProgressAssets[PROGRESS_ASSET_COUNT] = {
 #define LIST_ROW_HEIGHT 64
 #define CARD_ROW_HEIGHT 264
 #define CARD_HEIGHT 248
+/* V3 shop layout: a persistent navigation rail on the left, the package grid
+ * in the middle and the detail column on the right. */
+#define SIDEBAR_WIDTH 168
+#define CONTENT_X SIDEBAR_WIDTH
+#define CONTENT_VIEW_WIDTH 740
+#define GRID_X (CONTENT_X + 14)
+#define CARD_WIDTH 232
+#define CARD_GAP 14
+#define GRID_PITCH (CARD_WIDTH + CARD_GAP)
+#define DETAIL_X 936
+#define DETAIL_WIDTH 312
+#define CARD_RADIUS 18
 /* Small catalogs load every icon behind a progress screen. Larger ones only
  * load the visible page plus one page ahead while scrolling. */
 #define ICON_LAZY_THRESHOLD 150
@@ -82,21 +95,27 @@ static const char* const kProgressAssets[PROGRESS_ASSET_COUNT] = {
 extern const u8 lisa_imai_gif[];
 extern const u32 lisa_imai_gif_size;
 
-#define COLOR_BACKGROUND RGBA8(7, 12, 18, 255)
-#define COLOR_PANEL RGBA8(13, 22, 32, 255)
-#define COLOR_CARD RGBA8(19, 32, 45, 255)
-#define COLOR_CARD_HOVER RGBA8(27, 49, 65, 255)
-#define COLOR_ACCENT RGBA8(45, 220, 190, 255)
-#define COLOR_ACCENT_DIM RGBA8(24, 110, 96, 255)
-#define COLOR_TEXT RGBA8(232, 246, 244, 255)
-#define COLOR_MUTED RGBA8(140, 168, 176, 255)
-#define COLOR_GREEN RGBA8(96, 230, 170, 255)
-#define COLOR_RED RGBA8(230, 120, 120, 255)
-#define COLOR_UPDATE RGBA8(255, 176, 48, 255)
-#define COLOR_UPDATE_DIM RGBA8(120, 72, 12, 255)
-#define COLOR_REINSTALL RGBA8(96, 160, 255, 255)
-#define COLOR_REINSTALL_DIM RGBA8(28, 52, 112, 255)
-#define CARD_ICON_SIZE 96
+/* V3 "Aurora" palette. Every screen reads these, so the whole app moves to the
+ * new indigo/violet identity instead of only the shop page. */
+#define COLOR_BACKGROUND RGBA8(9, 12, 20, 255)
+#define COLOR_BACKGROUND_ALT RGBA8(20, 24, 44, 255)
+#define COLOR_PANEL RGBA8(15, 19, 30, 255)
+#define COLOR_PANEL_ALT RGBA8(23, 28, 43, 255)
+#define COLOR_CARD RGBA8(23, 28, 43, 255)
+#define COLOR_CARD_HOVER RGBA8(36, 45, 68, 255)
+#define COLOR_OUTLINE RGBA8(52, 62, 90, 255)
+#define COLOR_ACCENT RGBA8(112, 140, 255, 255)
+#define COLOR_ACCENT_ALT RGBA8(178, 124, 255, 255)
+#define COLOR_ACCENT_DIM RGBA8(43, 54, 112, 255)
+#define COLOR_TEXT RGBA8(238, 242, 252, 255)
+#define COLOR_MUTED RGBA8(146, 157, 182, 255)
+#define COLOR_GREEN RGBA8(86, 222, 168, 255)
+#define COLOR_RED RGBA8(255, 110, 116, 255)
+#define COLOR_UPDATE RGBA8(255, 184, 76, 255)
+#define COLOR_UPDATE_DIM RGBA8(90, 58, 16, 255)
+#define COLOR_REINSTALL RGBA8(96, 200, 255, 255)
+#define COLOR_REINSTALL_DIM RGBA8(28, 62, 96, 255)
+#define CARD_ICON_SIZE 88
 
 static bool is_protected_path(const char* path) {
     static const char* const protected_paths[] = {
@@ -136,9 +155,9 @@ static const char* const kCategoryNames[CAT_COUNT] = {
     "All", "System", "Emulators", "Media", "Network", "Ports", "Other"
 };
 static const u32 kCategoryColors[CAT_COUNT] = {
-    COLOR_ACCENT, RGBA8(120, 180, 255, 255), RGBA8(205, 150, 255, 255),
-    RGBA8(255, 190, 110, 255), RGBA8(110, 210, 255, 255),
-    RGBA8(255, 140, 170, 255), COLOR_MUTED
+    COLOR_ACCENT, RGBA8(120, 180, 255, 255), RGBA8(196, 150, 255, 255),
+    RGBA8(255, 190, 110, 255), RGBA8(110, 220, 255, 255),
+    RGBA8(255, 140, 190, 255), RGBA8(146, 157, 182, 255)
 };
 static HbPackage** g_visible;
 static int g_visible_count;
@@ -255,6 +274,8 @@ static u64 g_touch_last_tick;
 typedef enum {
     TCH_NONE = 0,
     TCH_CATEGORY,
+    TCH_FILTER,
+    TCH_NAV_SETTINGS,
     TCH_ITEM,
     TCH_ITEM_ACTION,
     TCH_SCROLLBAR,
@@ -1844,22 +1865,80 @@ static void draw_icon_loading(Ui* ui, int done, int total, const char* message) 
     ui_end(ui);
 }
 
-static void draw_category_tabs(Ui* ui) {
-    int x = 24;
-    for (int i = CAT_ALL; i < CAT_COUNT; i++) {
-        char label[64];
-        snprintf(label, sizeof(label), "%s %d", kCategoryNames[i], category_count(i));
-        const int width = ui_text_width(ui, label, 13) + 24;
-        const bool active = i == g_category;
-        ui_rect(ui, x, 62, width, 38, active ? COLOR_ACCENT_DIM : COLOR_CARD);
-        ui_rect(ui, x, 62, width, 3, active ? COLOR_ACCENT : kCategoryColors[i]);
-        ui_text(ui, x + 12, 72, label, 13, active ? COLOR_TEXT : COLOR_MUTED);
-        touch_add(x, 62, width, 38, TCH_CATEGORY, i);
-        x += width + 8;
+/* -------------------------------------------------------------------------
+ * V3 widgets. Everything below is built from the rounded/gradient primitives
+ * added in M0, so the shop no longer looks like the V2 teal grid.
+ * ---------------------------------------------------------------------- */
+
+/// Picks black or white text for the brightest end of a gradient.
+static u32 pill_text_color(u32 top, u32 bottom) {
+    unsigned brightest = 0;
+    const u32 samples[2] = {top, bottom};
+    for (int i = 0; i < 2; i++) {
+        const u32 c = samples[i];
+        const unsigned r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff;
+        const unsigned luma = 299 * r + 587 * g + 114 * b;
+        if (luma > brightest)
+            brightest = luma;
     }
-    const char* hint = "ZL+LR category";
-    const int hint_width = ui_text_width(ui, hint, 11);
-    ui_text(ui, UI_WIDTH - 24 - hint_width, 74, hint, 11, COLOR_MUTED);
+    return brightest > 170000 ? RGBA8(12, 14, 20, 255)
+                              : RGBA8(255, 255, 255, 255);
+}
+
+/// Filled gradient pill with a centred label.
+static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top,
+                      u32 bottom, const char* label, int font, u32 text_color) {
+    const int radius = height / 2;
+    ui_fill_gradient(ui, x, y, width, height, radius, top, bottom);
+    if (!label || !label[0])
+        return;
+    const int text_width = ui_text_width(ui, label, font);
+    ui_text(ui, x + (width - text_width) / 2, y + (height - font) / 2, label, font,
+            text_color);
+}
+
+/// Outlined pill used for secondary actions.
+static void draw_pill_outline(Ui* ui, int x, int y, int width, int height,
+                              const char* label, int font, u32 outline,
+                              u32 text_color) {
+    const int radius = height / 2;
+    ui_rect_rounded(ui, x, y, width, height, radius, RGBA8(0, 0, 0, 46));
+    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1, outline);
+    if (!label || !label[0])
+        return;
+    const int text_width = ui_text_width(ui, label, font);
+    ui_text(ui, x + (width - text_width) / 2, y + (height - font) / 2, label, font,
+            text_color);
+}
+
+/// Counts packages for one sidebar entry, independent of the active filter so
+/// the rail does not shuffle every time a filter is toggled.
+static int sidebar_count(int category, int filter) {
+    int total = 0;
+    for (int i = 0; i < g_manifest.count; i++) {
+        const HbPackage* package = &g_manifest.items[i];
+        if (category != CAT_ALL && package_category_index(package) != category)
+            continue;
+        const InstalledState* state = package_state(package);
+        const bool installed = state && state->installed;
+        if (filter == FILTER_UPDATES && !(installed && state->update))
+            continue;
+        if (filter == FILTER_INSTALLED && !installed)
+            continue;
+        if (filter == FILTER_NOT_INSTALLED && installed)
+            continue;
+        total++;
+    }
+    return total;
+}
+
+/// A package counts as "new" for two weeks after its release timestamp.
+static bool package_is_new(const HbPackage* package) {
+    const unsigned long long published = package_published_timestamp(package);
+    if (!published)
+        return false;
+    const unsigned long long now = (unsigned long long)time(NULL);
+    return now > published && now - published < 14ULL * 86400ULL;
 }
 
 static bool package_touch_installable(const HbPackage* package) {
@@ -1885,71 +1964,196 @@ static const char* package_action_label(const HbPackage* package) {
     return state->update ? "Update" : "Reinstall";
 }
 
-static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selected,
-                      bool marked, int index) {
-    const int width = 276;
-    const int height = CARD_HEIGHT;
-    if (selected) {
-        ui_rect(ui, x - 2, y - 2, width + 4, height + 4, COLOR_ACCENT);
-        ui_rect(ui, x, y, width, height, COLOR_CARD_HOVER);
-    } else {
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
+/// One navigation row in the left rail.
+static void draw_sidebar_item(Ui* ui, int y, const char* label, int count,
+                              bool active, u32 accent, TouchKind kind,
+                              int index) {
+    const int x = 10;
+    const int width = SIDEBAR_WIDTH - 20;
+    const int height = 38;
+    if (active) {
+        ui_fill_gradient(ui, x, y, width, height, 12, RGBA8(46, 58, 122, 255),
+                         RGBA8(58, 42, 108, 255));
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                RGBA8(126, 152, 255, 150));
+        ui_rect_rounded(ui, x + 1, y + 9, 3, height - 18, 2, accent);
+    }
+    ui_circle(ui, x + 19, y + height / 2, 3,
+              active ? accent : RGBA8(74, 86, 118, 255));
+    ui_text(ui, x + 30, y + (height - 13) / 2, label, 13,
+            active ? COLOR_TEXT : COLOR_MUTED);
+    if (count >= 0) {
+        char buffer[16];
+        snprintf(buffer, sizeof(buffer), "%d", count);
+        const int count_width = ui_text_width(ui, buffer, 11);
+        ui_text(ui, x + width - 10 - count_width, y + (height - 11) / 2, buffer, 11,
+                active ? accent : RGBA8(104, 116, 146, 255));
+    }
+    touch_add(x, y, width, height, kind, index);
+}
+
+/// Persistent left navigation rail: brand, filters, categories, quick actions.
+static void draw_sidebar(Ui* ui) {
+    ui_rect(ui, 0, 0, SIDEBAR_WIDTH, UI_HEIGHT, COLOR_PANEL);
+    ui_fill_gradient(ui, SIDEBAR_WIDTH - 1, 0, 1, UI_HEIGHT, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+
+    ui_fill_gradient(ui, 14, 16, 44, 44, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    const char* mark = "S2";
+    const int mark_width = ui_text_width(ui, mark, 18);
+    ui_text(ui, 14 + (44 - mark_width) / 2, 29, mark, 18, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 68, 22, "SW2", 17, COLOR_TEXT);
+    ui_text(ui, 69, 42, "STORE", 10, COLOR_MUTED);
+
+    ui_text(ui, 14, 78, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
+    int y = 92;
+    draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
+                      g_filter == FILTER_ALL && g_category == CAT_ALL,
+                      COLOR_ACCENT, TCH_FILTER, FILTER_ALL);
+    y += 42;
+    draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
+                      g_filter == FILTER_UPDATES,
+                      COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES);
+    y += 42;
+    draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
+                      g_filter == FILTER_INSTALLED,
+                      COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED);
+    y += 42;
+    draw_sidebar_item(ui, y, "Available",
+                      sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
+                      g_filter == FILTER_NOT_INSTALLED,
+                      COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED);
+
+    y += 42;
+    ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
+    y += 20;
+    for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
+        draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
+                          g_category == i, kCategoryColors[i], TCH_CATEGORY, i);
+        y += 42;
     }
 
-    if (marked) {
-        ui_rect(ui, x + width - 30, y + 10, 20, 20, COLOR_ACCENT);
-        ui_text(ui, x + width - 25, y + 11, "*", 16, COLOR_BACKGROUND);
+    draw_pill(ui, 10, 546, SIDEBAR_WIDTH - 20, 40, COLOR_ACCENT, COLOR_ACCENT_ALT,
+              "Sync catalog", 13, RGBA8(255, 255, 255, 255));
+    touch_add(10, 546, SIDEBAR_WIDTH - 20, 40, TCH_FOOTER_SYNC, 0);
+
+    draw_pill_outline(ui, 10, 594, 70, 34, g_list_view ? "List" : "Grid", 11,
+                      COLOR_OUTLINE, COLOR_TEXT);
+    touch_add(10, 594, 70, 34, TCH_FOOTER_VIEW, 0);
+    draw_pill_outline(ui, 88, 594, 70, 34, "Settings", 11, COLOR_OUTLINE,
+                      COLOR_TEXT);
+    touch_add(88, 594, 70, 34, TCH_NAV_SETTINGS, 0);
+
+    ui_text(ui, 14, 646, "v" APP_VERSION, 10, RGBA8(104, 116, 146, 255));
+    ui_text(ui, 14, 662, "Aurora theme", 10, RGBA8(104, 116, 146, 255));
+    {
+        char frame[32];
+        snprintf(frame, sizeof(frame), "frame %.1f ms", (double)ui->last_frame_ms);
+        ui_text(ui, 14, 684, frame, 10, RGBA8(84, 96, 126, 255));
+    }
+}
+
+static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selected,
+                      bool marked, int index) {
+    const int width = CARD_WIDTH;
+    const int height = CARD_HEIGHT;
+    const int radius = CARD_RADIUS;
+
+    /* Soft depth: a dark drop rect for every card, an accent halo for the
+     * focused one. Both are span-filled, so six cards stay cheap. */
+    if (selected) {
+        ui_rect_rounded(ui, x - 3, y - 3, width + 6, height + 6, radius + 3,
+                        COLOR_ACCENT);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
+                         RGBA8(24, 30, 52, 255));
+    } else {
+        ui_rect_rounded(ui, x + 2, y + 5, width, height, radius,
+                        RGBA8(0, 0, 0, 80));
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
+                         RGBA8(18, 22, 36, 255));
+        ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
+                                COLOR_OUTLINE);
     }
 
     {
         const int category = package_category_index(package);
-        const int badge_width = ui_text_width(ui, kCategoryNames[category], 11) + 14;
-        ui_rect(ui, x + 10, y + 8, badge_width, 20, COLOR_ACCENT_DIM);
-        ui_rect(ui, x + 10, y + 8, 3, 20, kCategoryColors[category]);
-        ui_text(ui, x + 17, y + 11, kCategoryNames[category], 11, COLOR_TEXT);
+        const int badge_width = ui_text_width(ui, kCategoryNames[category], 10) + 16;
+        ui_rect_rounded(ui, x + 12, y + 10, badge_width, 18, 9, RGBA8(0, 0, 0, 90));
+        ui_text(ui, x + 20, y + 13, kCategoryNames[category], 10,
+                kCategoryColors[category]);
+    }
+
+    {
+        const bool update = package_has_update(package);
+        const bool installed = package_is_installed(package);
+        const bool fresh = !installed && package_is_new(package);
+        const char* label = update ? "UPDATE" : (installed ? "READY" : (fresh ? "NEW" : NULL));
+        if (label) {
+            const u32 fill = update ? COLOR_UPDATE_DIM
+                                    : (installed ? RGBA8(18, 64, 50, 255)
+                                                 : COLOR_ACCENT_DIM);
+            const u32 text = update ? COLOR_UPDATE
+                                    : (installed ? COLOR_GREEN : COLOR_TEXT);
+            const int label_width = ui_text_width(ui, label, 9) + 14;
+            ui_rect_rounded(ui, x + width - 12 - label_width, y + 10,
+                            label_width, 18, 9, fill);
+            ui_text(ui, x + width - 12 - label_width + 7, y + 14, label, 9, text);
+        } else if (marked) {
+            ui_circle(ui, x + width - 20, y + 19, 5, COLOR_ACCENT);
+        }
     }
 
     const int icon_size = CARD_ICON_SIZE;
     const int icon_x = x + (width - icon_size) / 2;
-    const int icon_y = y + 34;
-    ui_rect(ui, icon_x, icon_y, icon_size, icon_size, COLOR_PANEL);
+    const int icon_y = y + 40;
+    ui_fill_gradient(ui, icon_x - 4, icon_y - 4, icon_size + 8, icon_size + 8, 22,
+                     RGBA8(112, 140, 255, 34), RGBA8(178, 124, 255, 30));
+    ui_rect_rounded(ui, icon_x, icon_y, icon_size, icon_size, 20, COLOR_PANEL);
     const CachedIcon* icon = icon_for(package);
     if (icon) {
-        ui_image(ui, icon_x, icon_y, icon_size, icon_size,
-                 icon->pixels, icon->width, icon->height);
+        ui_image_rounded(ui, icon_x, icon_y, icon_size, icon_size, 20,
+                         icon->pixels, icon->width, icon->height);
     } else {
         char initial[2] = { package->title[0] ? package->title[0] : '?', '\0' };
-        const int initial_width = ui_text_width(ui, initial, 44);
+        const int initial_width = ui_text_width(ui, initial, 38);
         ui_text(ui, icon_x + (icon_size - initial_width) / 2, icon_y + 24,
-                initial, 44, COLOR_MUTED);
+                initial, 38, COLOR_MUTED);
     }
+    ui_rect_rounded_outline(ui, icon_x - 4, icon_y - 4, icon_size + 8,
+                            icon_size + 8, 22, 1, RGBA8(112, 140, 255, 80));
 
-    ui_text_truncated(ui, x + 14, y + 140, package->title, 19, COLOR_TEXT, width - 28);
-    ui_text_truncated(ui, x + 14, y + 167, package->author, 13, COLOR_MUTED, width - 28);
-    ui_text_truncated(ui, x + 14, y + 191, display_version(package), 12, COLOR_MUTED,
+    ui_text_truncated(ui, x + 14, y + 142, package->title, 16, COLOR_TEXT,
+                      width - 28);
+    ui_text_truncated(ui, x + 14, y + 162, package->author, 12, COLOR_MUTED,
                       width - 28);
 
-    const int button_x = x + width - 98;
-    const int button_y = y + 216;
-    const int button_width = 86;
-    const int button_height = 28;
+    ui_text_truncated(ui, x + 14, y + 210, display_version(package), 10,
+                      COLOR_MUTED, width - 120);
+
     const bool active = package_touch_installable(package);
     const bool update_action = active && package_has_update(package);
     const bool reinstall_action = active && !update_action && package_is_installed(package);
     const char* label = package_action_label(package);
-    ui_rect(ui, button_x, button_y, button_width, button_height,
-            update_action ? COLOR_UPDATE_DIM
-                          : (reinstall_action ? COLOR_REINSTALL_DIM
-                                              : (active ? COLOR_ACCENT_DIM : COLOR_PANEL)));
-    if (update_action)
-        ui_rect(ui, button_x, button_y, button_width, 3, COLOR_UPDATE);
-    else if (reinstall_action)
-        ui_rect(ui, button_x, button_y, button_width, 3, COLOR_REINSTALL);
-    const int label_width = ui_text_width(ui, label, 12);
-    ui_text(ui, button_x + (button_width - label_width) / 2, button_y + 7,
-            label, 12, update_action ? COLOR_UPDATE
-                                     : (reinstall_action ? COLOR_REINSTALL
-                                                         : (active ? COLOR_TEXT : COLOR_MUTED)));
+    const int button_width = 94;
+    const int button_height = 32;
+    const int button_x = x + width - 12 - button_width;
+    const int button_y = y + 198;
+    if (update_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_UPDATE,
+                  RGBA8(255, 138, 60, 255), label, 12,
+                  pill_text_color(COLOR_UPDATE, RGBA8(255, 138, 60, 255)));
+    } else if (reinstall_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height,
+                  COLOR_REINSTALL, RGBA8(90, 230, 200, 255), label, 12,
+                  RGBA8(10, 24, 24, 255));
+    } else if (active) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_ACCENT,
+                  COLOR_ACCENT_ALT, label, 12, RGBA8(255, 255, 255, 255));
+    } else {
+        draw_pill_outline(ui, button_x, button_y, button_width, button_height,
+                          label, 12, COLOR_OUTLINE, COLOR_MUTED);
+    }
+
     touch_add(x, y, width, height, TCH_ITEM, index);
     if (active)
         touch_add(button_x, button_y, button_width, button_height,
@@ -1959,40 +2163,48 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
 static void draw_scrollbar(Ui* ui, int first, int visible, int total) {
     if (total <= visible)
         return;
-    const int x = 912, y = 112, width = 8, height = 512;
+    const int x = 912, y = 112, width = 6, height = 512;
     int thumb_height = height * visible / total;
-    if (thumb_height < 24)
-        thumb_height = 24;
+    if (thumb_height < 28)
+        thumb_height = 28;
     int max_first = total - visible;
     if (first > max_first)
         first = max_first;
     if (first < 0)
         first = 0;
-    ui_rect(ui, x, y, width, height, COLOR_PANEL);
+    ui_rect_rounded(ui, x, y, width, height, 3, RGBA8(255, 255, 255, 16));
     const int thumb_y = y + (height - thumb_height) * first / max_first;
-    ui_rect(ui, x, thumb_y, width, thumb_height, COLOR_ACCENT);
-    touch_add(x - 8, y - 8, width + 16, height + 16, TCH_SCROLLBAR, first);
+    ui_fill_gradient(ui, x, thumb_y, width, thumb_height, 3, COLOR_ACCENT,
+                     COLOR_ACCENT_ALT);
+    touch_add(x - 10, y - 8, width + 20, height + 16, TCH_SCROLLBAR, first);
 }
 
 static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int width,
                           bool selected, bool marked, int index) {
     const int height = 64;
+    const int radius = 14;
     if (selected) {
-        ui_rect(ui, x - 2, y - 2, width + 4, height + 4, COLOR_ACCENT);
-        ui_rect(ui, x, y, width, height, COLOR_CARD_HOVER);
+        ui_rect_rounded(ui, x - 2, y - 2, width + 4, height + 4, radius + 2,
+                        COLOR_ACCENT);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
+                         RGBA8(24, 30, 52, 255));
     } else {
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
+                         RGBA8(18, 22, 36, 255));
+        ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
+                                COLOR_OUTLINE);
     }
-    ui_rect(ui, x, y, 3, height, kCategoryColors[package_category_index(package)]);
+    ui_rect_rounded(ui, x + 2, y + 12, 3, height - 24, 2,
+                    kCategoryColors[package_category_index(package)]);
 
     const int icon_size = 44;
-    const int icon_x = x + 10;
+    const int icon_x = x + 12;
     const int icon_y = y + 10;
-    ui_rect(ui, icon_x, icon_y, icon_size, icon_size, COLOR_PANEL);
+    ui_rect_rounded(ui, icon_x, icon_y, icon_size, icon_size, 12, COLOR_PANEL);
     const CachedIcon* icon = icon_for(package);
     if (icon) {
-        ui_image(ui, icon_x, icon_y, icon_size, icon_size,
-                 icon->pixels, icon->width, icon->height);
+        ui_image_rounded(ui, icon_x, icon_y, icon_size, icon_size, 12,
+                         icon->pixels, icon->width, icon->height);
     } else {
         char initial[2] = { package->title[0] ? package->title[0] : '?', '\0' };
         const int initial_width = ui_text_width(ui, initial, 20);
@@ -2000,43 +2212,49 @@ static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int wi
                 initial, 20, COLOR_MUTED);
     }
 
-    const int text_x = x + 66;
-    const int text_width = width - 78;
-    ui_text_truncated(ui, text_x, y + 8, package->title, 16, COLOR_TEXT, text_width - 100);
-    ui_text_truncated(ui, text_x, y + 28, package->author, 11, COLOR_MUTED, text_width - 100);
-    ui_text_truncated(ui, text_x, y + 44, package_category_name(package), 11, COLOR_ACCENT,
-                      text_width - 100);
-    const int version_width = ui_text_width(ui, display_version(package), 11);
-    ui_text(ui, x + width - 12 - version_width, y + 42, display_version(package), 11,
+    const int button_width = 96;
+    const int button_height = 28;
+    const int button_x = x + width - 12 - button_width;
+    const int button_y = y + 18;
+    const int text_x = x + 70;
+    const int text_width = width - 82 - button_width - 12;
+    ui_text_truncated(ui, text_x, y + 10, package->title, 15, COLOR_TEXT, text_width);
+    ui_text_truncated(ui, text_x, y + 29, package->author, 11, COLOR_MUTED,
+                      text_width);
+    const char* category = package_category_name(package);
+    ui_text_truncated(ui, text_x, y + 46, category, 10, COLOR_ACCENT, text_width / 2);
+    const char* version = display_version(package);
+    const int version_width = ui_text_width(ui, version, 10);
+    ui_text(ui, text_x + text_width - version_width, y + 46, version, 10,
             COLOR_MUTED);
 
-    const int button_x = x + width - 102;
-    const int button_y = y + 6;
-    const int button_width = 90;
-    const int button_height = 24;
     const bool active = package_touch_installable(package);
     const bool update_action = active && package_has_update(package);
     const bool reinstall_action = active && !update_action && package_is_installed(package);
     const char* label = package_action_label(package);
-    ui_rect(ui, button_x, button_y, button_width, button_height,
-            update_action ? COLOR_UPDATE_DIM
-                          : (reinstall_action ? COLOR_REINSTALL_DIM
-                                              : (active ? COLOR_ACCENT_DIM : COLOR_PANEL)));
-    if (update_action)
-        ui_rect(ui, button_x, button_y, button_width, 2, COLOR_UPDATE);
-    else if (reinstall_action)
-        ui_rect(ui, button_x, button_y, button_width, 2, COLOR_REINSTALL);
-    const int label_width = ui_text_width(ui, label, 11);
-    ui_text(ui, button_x + (button_width - label_width) / 2, button_y + 6,
-            label, 11, update_action ? COLOR_UPDATE
-                                     : (reinstall_action ? COLOR_REINSTALL
-                                                         : (active ? COLOR_TEXT : COLOR_MUTED)));
+    if (update_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_UPDATE,
+                  RGBA8(255, 138, 60, 255), label, 11,
+                  pill_text_color(COLOR_UPDATE, RGBA8(255, 138, 60, 255)));
+    } else if (reinstall_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height,
+                  COLOR_REINSTALL, RGBA8(90, 230, 200, 255), label, 11,
+                  RGBA8(10, 24, 24, 255));
+    } else if (active) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_ACCENT,
+                  COLOR_ACCENT_ALT, label, 11, RGBA8(255, 255, 255, 255));
+    } else {
+        draw_pill_outline(ui, button_x, button_y, button_width, button_height,
+                          label, 11, COLOR_OUTLINE, COLOR_MUTED);
+    }
+
     touch_add(x, y, width, height, TCH_ITEM, index);
     if (active)
         touch_add(button_x, button_y, button_width, button_height,
                   TCH_ITEM_ACTION, index);
-    if (marked)
-        ui_text(ui, x + width - 14, y + 40, "*", 14, COLOR_ACCENT);
+    if (marked) {
+        ui_circle(ui, button_x - 12, y + 14, 4, COLOR_ACCENT);
+    }
 }
 
 typedef struct {
@@ -2067,7 +2285,7 @@ static const ButtonTheme kButtonThemes[BUTTON_THEME_COUNT] = {
                       RGBA8(156, 89, 209, 255), RGBA8(0, 0, 0, 255)}},
     {"Asexual", 4, {RGBA8(0, 0, 0, 255), RGBA8(163, 163, 163, 255),
                     RGBA8(255, 255, 255, 255), RGBA8(128, 0, 128, 255)}},
-    {"SW2 Teal", 2, {RGBA8(16, 104, 96, 255), RGBA8(45, 220, 190, 255)}},
+    {"Aurora", 2, {RGBA8(112, 140, 255, 255), RGBA8(178, 124, 255, 255)}},
 };
 
 static const char* button_theme_name(int theme) {
@@ -2076,58 +2294,45 @@ static const char* button_theme_name(int theme) {
     return kButtonThemes[theme].name;
 }
 
+static u32 lighten_color(u32 color, int amount) {
+    int r = (int)(color & 0xff);
+    int g = (int)((color >> 8) & 0xff);
+    int b = (int)((color >> 16) & 0xff);
+    r += (255 - r) * amount / 100;
+    g += (255 - g) * amount / 100;
+    b += (255 - b) * amount / 100;
+    return RGBA8(r, g, b, (color >> 24) & 0xff);
+}
+
 static void draw_primary_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
     int theme = g_settings.button_theme;
     if (theme < 0 || theme >= BUTTON_THEME_COUNT)
         theme = DEFAULT_BUTTON_THEME;
     const ButtonTheme* style = &kButtonThemes[theme];
-    for (int i = 0; i < style->count; i++) {
-        const int top = y + height * i / style->count;
-        const int bottom = y + height * (i + 1) / style->count;
-        ui_rect(ui, x, top, width, bottom - top, style->colors[i]);
-    }
-    const int text_width = ui_text_width(ui, label, 15);
-    const int text_x = x + (width - text_width) / 2;
-    const int text_y = y + 13;
-    unsigned brightest = 0;
-    for (int i = 0; i < style->count; i++) {
-        const u32 c = style->colors[i];
-        const unsigned r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff;
-        const unsigned luma = 299 * r + 587 * g + 114 * b;
-        if (luma > brightest)
-            brightest = luma;
-    }
-    const u32 text_color = brightest > 170000
-                               ? RGBA8(12, 14, 18, 255)
-                               : RGBA8(255, 255, 255, 255);
-    ui_text(ui, text_x, text_y, label, 15, text_color);
+    const u32 top = style->colors[0];
+    const u32 bottom = style->count > 1 ? style->colors[style->count - 1]
+                                        : lighten_color(top, 22);
+    draw_pill(ui, x, y, width, height, top, bottom, label, 15,
+              pill_text_color(top, bottom));
 }
 
 static void draw_update_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_UPDATE_DIM);
-    ui_rect(ui, x, y, width, 4, COLOR_UPDATE);
-    ui_rect(ui, x, y + height - 3, width, 3, COLOR_UPDATE);
-    const int text_width = ui_text_width(ui, label, 15);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 15,
-            RGBA8(28, 16, 4, 255));
+    draw_pill(ui, x, y, width, height, COLOR_UPDATE, RGBA8(255, 132, 54, 255),
+              label, 15, RGBA8(32, 18, 4, 255));
 }
 
 static void draw_reinstall_button(Ui* ui, int x, int y, int width, int height,
                                   const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_REINSTALL_DIM);
-    ui_rect(ui, x, y, width, 4, COLOR_REINSTALL);
-    ui_rect(ui, x, y + height - 3, width, 3, COLOR_REINSTALL);
-    const int text_width = ui_text_width(ui, label, 15);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 15, COLOR_TEXT);
+    draw_pill(ui, x, y, width, height, COLOR_REINSTALL, RGBA8(96, 230, 200, 255),
+              label, 15, RGBA8(8, 24, 24, 255));
 }
 
 static void draw_danger_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_RED);
-    const int text_width = ui_text_width(ui, label, 14);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 14, COLOR_TEXT);
+    draw_pill(ui, x, y, width, height, COLOR_RED, RGBA8(170, 44, 72, 255), label,
+              14, RGBA8(255, 240, 244, 255));
 }
 
 static bool readme_for(HbPackage* package) {
@@ -2163,10 +2368,22 @@ static void draw_shop(Ui* ui) {
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND,
+                     COLOR_BACKGROUND_ALT);
     draw_shop_content(ui);
     ui_end(ui);
     icon_prefetch_ensure();
+}
+
+/// Page title shown in the header for the current filter/category.
+static const char* browse_title(void) {
+    if (g_filter == FILTER_UPDATES)
+        return "Updates";
+    if (g_filter == FILTER_INSTALLED)
+        return "Installed";
+    if (g_filter == FILTER_NOT_INSTALLED)
+        return "Available";
+    return kCategoryNames[g_category];
 }
 
 typedef struct {
@@ -2176,40 +2393,52 @@ typedef struct {
 
 static void draw_footer_chips(Ui* ui) {
     static const FooterChip chips[] = {
-        {"A install", TCH_FOOTER_INSTALL},
-        {"ZR  Delete", TCH_FOOTER_DELETE},
-        {"Sync GitHub catalog", TCH_FOOTER_SYNC},
-        {"X menu", TCH_FOOTER_MENU},
-        {"Y status", TCH_FOOTER_STATUS},
-        {"L select", TCH_FOOTER_SELECT},
-        {"- view", TCH_FOOTER_VIEW},
-        {"L3 find", TCH_FOOTER_FIND},
-        {"RS ver", TCH_FOOTER_VERSIONS},
+        {"A Install", TCH_FOOTER_INSTALL},
+        {"ZR Delete", TCH_FOOTER_DELETE},
+        {"X Menu", TCH_FOOTER_MENU},
+        {"Y Filter", TCH_FOOTER_STATUS},
+        {"L Mark", TCH_FOOTER_SELECT},
+        {"- View", TCH_FOOTER_VIEW},
+        {"L3 Find", TCH_FOOTER_FIND},
+        {"RS Ver", TCH_FOOTER_VERSIONS},
         {"Cat", TCH_FOOTER_CATEGORY},
-        {"Icons wait", TCH_FOOTER_ICONS},
-        {"+ update all", TCH_FOOTER_UPDATE_ALL},
-        {"B exit", TCH_FOOTER_EXIT},
+        {"Icons", TCH_FOOTER_ICONS},
+        {"+ Update", TCH_FOOTER_UPDATE_ALL},
+        {"B Exit", TCH_FOOTER_EXIT},
     };
-    ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
+    const int bar_x = SIDEBAR_WIDTH;
+    ui_rect(ui, bar_x, 660, UI_WIDTH - bar_x, 60, COLOR_PANEL);
+    ui_fill_gradient(ui, bar_x, 660, UI_WIDTH - bar_x, 1, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+    const int text_x = bar_x + 20;
+    const int right_edge = UI_WIDTH - 24;
+    char frame[32];
+    snprintf(frame, sizeof(frame), "%.1f ms", (double)ui->last_frame_ms);
+    const int frame_width = ui_text_width(ui, frame, 11);
+    ui_text(ui, right_edge - frame_width, 668, frame, 11,
+            RGBA8(104, 116, 146, 255));
     if (g_status[0])
-        ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
+        ui_text_truncated(ui, text_x, 668, g_status, 13, COLOR_TEXT,
+                          right_edge - frame_width - 16 - text_x);
     if (!g_icon_prefetch.complete && g_icon_prefetch.total > 0) {
         char icon_progress[48];
         snprintf(icon_progress, sizeof(icon_progress), "Icons %d/%d",
                  g_icon_prefetch.done, g_icon_prefetch.total);
-        const int progress_width = ui_text_width(ui, icon_progress, 13);
-        ui_text(ui, UI_WIDTH - 24 - progress_width, 668, icon_progress, 13,
-                COLOR_ACCENT);
+        const int progress_width = ui_text_width(ui, icon_progress, 11);
+        ui_text(ui, right_edge - frame_width - 16 - progress_width, 668,
+                icon_progress, 11, COLOR_ACCENT);
     }
-    int x = 24;
+    int x = text_x;
     const int y = 688;
     const int height = 24;
     for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
         const int width = ui_text_width(ui, chips[i].label, 11) + 16;
-        if (x + width > UI_WIDTH - 24)
+        if (x + width > right_edge)
             break;
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
-        ui_rect(ui, x, y, width, 2, COLOR_ACCENT_DIM);
+        ui_rect_rounded(ui, x, y, width, height, 12,
+                        RGBA8(255, 255, 255, 12));
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                RGBA8(52, 62, 90, 170));
         ui_text(ui, x + 8, y + 6, chips[i].label, 11, COLOR_MUTED);
         touch_add(x, y, width, height, chips[i].kind, 0);
         x += width + 6;
@@ -2235,55 +2464,57 @@ static void draw_shop_content(Ui* ui) {
                 icon_for(package);
         }
     }
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24 + ui_text_width(ui, "SW2 Store", 24) + 10, 27,
-            "Community catalog · auto-sync", 9, COLOR_MUTED);
-    touch_add(24, 6, 330, 44, TCH_FOOTER_STATUS, 0);
-    char filter_label[192];
-    snprintf(filter_label, sizeof(filter_label), "%d / %d · %s · %s · %s",
-             visible, g_manifest.count, kCategoryNames[g_category],
-             filter_name(), sort_name());
-    const int filter_width = ui_text_width(ui, filter_label, 13);
-    int filter_x = UI_WIDTH - 32 - filter_width;
-    if (filter_x < 360)
-        filter_x = 360;
-    ui_text_truncated(ui, filter_x, 25, filter_label, 13, COLOR_ACCENT,
-                      UI_WIDTH - 24 - filter_x);
-    touch_add(filter_x, 14, UI_WIDTH - 24 - filter_x, 34, TCH_FOOTER_STATUS, 0);
-    if (g_search[0]) {
-        char search_label[192];
-        snprintf(search_label, sizeof(search_label), "Search: %s", g_search);
-        const int min_search_x = 300;
-        const int available = filter_x - 16 - min_search_x;
-        if (available >= 40) {
-            int search_width = ui_text_width(ui, search_label, 13);
-            if (search_width > available)
-                search_width = available;
-            ui_text_truncated(ui, filter_x - 16 - search_width, 25, search_label,
-                              13, COLOR_TEXT, search_width);
-            touch_add(filter_x - 16 - search_width, 14, search_width, 34,
-                      TCH_FOOTER_FIND, 0);
-        }
+    draw_sidebar(ui);
+    ui_fill_gradient(ui, SIDEBAR_WIDTH, 0, UI_WIDTH - SIDEBAR_WIDTH, CONTENT_TOP, 0,
+                     RGBA8(21, 25, 46, 255), COLOR_BACKGROUND);
+    const int header_x = CONTENT_X + 20;
+    ui_text(ui, header_x, 22, browse_title(), 30, COLOR_TEXT);
+    ui_fill_gradient(ui, header_x, 70, 46, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    {
+        char subtitle[192];
+        snprintf(subtitle, sizeof(subtitle), "%d apps · %s · %s", visible,
+                 filter_name(), sort_name());
+        ui_text_truncated(ui, header_x, 86, subtitle, 12, COLOR_MUTED, 360);
     }
 
-    draw_category_tabs(ui);
+    {
+        const int right = CONTENT_X + CONTENT_VIEW_WIDTH;
+        const int sync_width = 120;
+        const int search_width = 172;
+        const int sync_x = right - sync_width;
+        const int search_x = sync_x - 10 - search_width;
+        draw_pill(ui, sync_x, 38, sync_width, 40, COLOR_ACCENT, COLOR_ACCENT_ALT,
+                  "Sync", 13, RGBA8(255, 255, 255, 255));
+        touch_add(sync_x, 38, sync_width, 40, TCH_FOOTER_SYNC, 0);
+        char search_label[96];
+        if (g_search[0])
+            snprintf(search_label, sizeof(search_label), "Search: %.56s", g_search);
+        else
+            snprintf(search_label, sizeof(search_label), "Search");
+        draw_pill_outline(ui, search_x, 38, search_width, 40, search_label, 12,
+                          COLOR_OUTLINE, g_search[0] ? COLOR_TEXT : COLOR_MUTED);
+        touch_add(search_x, 38, search_width, 40, TCH_FOOTER_FIND, 0);
+    }
 
     if (!g_manifest.count) {
-        ui_text(ui, 24, 132, "Nothing here yet", 26, COLOR_TEXT);
-        ui_text(ui, 24, 174, "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
-        ui_text(ui, 24, 202, REPOS_PATH, 13, COLOR_ACCENT);
-        touch_add(24, 120, 700, 110, TCH_FOOTER_SYNC, 0);
+        ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
+        ui_text(ui, CONTENT_X + 24, 198,
+                "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
+        ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
+        touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
     } else if (!selected) {
-        ui_text(ui, 24, 132, "Nothing matches this filter", 26, COLOR_TEXT);
-        ui_text(ui, 24, 174, "Press Y for status, ZL+LR for category.", 16, COLOR_MUTED);
-        touch_add(24, 120, 700, 90, TCH_FOOTER_STATUS, 0);
+        ui_text(ui, CONTENT_X + 24, 156, "Nothing matches this filter", 26,
+                COLOR_TEXT);
+        ui_text(ui, CONTENT_X + 24, 198,
+                "Pick another category on the left, or change the filter.", 16,
+                COLOR_MUTED);
+        touch_add(CONTENT_X + 24, 144, 700, 90, TCH_FOOTER_STATUS, 0);
     } else {
         const int shift = (int)lroundf(g_scroll_pixels);
         int slot_start = 0;
         int slot_end = 0;
         scroll_visible_slots(shift, &slot_start, &slot_end);
-        ui_clip_set(ui, 0, CONTENT_TOP, 920, CONTENT_HEIGHT);
+        ui_clip_set(ui, CONTENT_X, CONTENT_TOP, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT);
         if (g_list_view) {
             for (int slot = slot_start; slot <= slot_end; slot++) {
                 const int index = first + slot;
@@ -2294,8 +2525,10 @@ static void draw_shop_content(Ui* ui) {
                 HbPackage* package = visible_package(index);
                 if (!package)
                     break;
-                draw_list_row(ui, package, 24, CONTENT_TOP + slot * LIST_ROW_HEIGHT + shift,
-                              872, index == g_selected, is_marked(package), index);
+                draw_list_row(ui, package, CONTENT_X + 14,
+                              CONTENT_TOP + slot * LIST_ROW_HEIGHT + shift,
+                              CONTENT_VIEW_WIDTH - 20, index == g_selected,
+                              is_marked(package), index);
             }
         } else {
             for (int slot = slot_start; slot <= slot_end; slot++) {
@@ -2310,16 +2543,21 @@ static void draw_shop_content(Ui* ui) {
                 const int row = (int)floorf((float)slot / (float)VISIBLE_COLUMNS);
                 const int column = ((slot % VISIBLE_COLUMNS) + VISIBLE_COLUMNS) %
                                    VISIBLE_COLUMNS;
-                draw_card(ui, package, 32 + column * 292,
+                draw_card(ui, package, GRID_X + column * GRID_PITCH,
                           CONTENT_TOP + row * CARD_ROW_HEIGHT + shift,
                           index == g_selected, is_marked(package), index);
             }
         }
-        draw_scrollbar(ui, first, page_size, visible);
         ui_clip_clear(ui);
+        draw_scrollbar(ui, first, page_size, visible);
 
-        ui_rect(ui, 936, 76, 312, 568, COLOR_PANEL);
-        touch_add(936, 76, 312, 470, TCH_DETAIL_INFO, g_selected);
+        ui_fill_gradient(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22,
+                         RGBA8(26, 31, 50, 255), COLOR_PANEL);
+        ui_rect_rounded_outline(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22, 1,
+                                COLOR_OUTLINE);
+        ui_fill_gradient(ui, DETAIL_X + 22, 86, 42, 3, 1, COLOR_ACCENT,
+                         COLOR_ACCENT_ALT);
+        touch_add(DETAIL_X, 76, DETAIL_WIDTH, 470, TCH_DETAIL_INFO, g_selected);
 
         ui_text_truncated(ui, 958, 96, selected->title, 24, COLOR_TEXT, 268);
         {
@@ -5894,6 +6132,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     switch (region->kind) {
         case TCH_CATEGORY:
             g_category = region->index;
+            g_filter = FILTER_ALL;
             /* Tabs must rebuild the visible list; otherwise the old unfiltered
              * list stays on screen even though the tab looks active. */
             invalidate_visible();
@@ -5902,6 +6141,23 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             clamp_selection();
             set_status("Category: %s", kCategoryNames[g_category]);
             draw_shop(g_ui);
+            return true;
+        case TCH_FILTER:
+            if (region->index < FILTER_ALL || region->index > FILTER_NOT_INSTALLED)
+                return true;
+            g_filter = region->index;
+            g_category = CAT_ALL;
+            invalidate_visible();
+            g_selected = 0;
+            g_scroll_page = 0;
+            clamp_selection();
+            set_status("Filter: %s", filter_name());
+            draw_shop(g_ui);
+            return true;
+        case TCH_NAV_SETTINGS:
+            g_settings_screen = true;
+            g_setting_row = 0;
+            draw_settings(g_ui);
             return true;
         case TCH_ITEM:
             g_selected = region->index;
