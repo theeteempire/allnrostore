@@ -3040,7 +3040,7 @@ static void draw_shop_content(Ui* ui) {
         snprintf(line, sizeof(line), "%.1f MB", (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
         ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
-        ui_text(ui, px + 470, py + 114, "B: close", 11, COLOR_MUTED);
+        ui_text(ui, px + 470, py + 114, "L/B: close", 11, COLOR_MUTED);
 
         /* Transfers section */
         int ly = py + 148;
@@ -6943,7 +6943,7 @@ static void activate_sidebar_index(int index) {
     }
     if (index == SIDEBAR_NAV_SYNC) {
         g_show_transfer_panel = true;
-        set_status("Transfer panel. Port 7777 is open. (B to close)");
+        set_status("Transfer panel. Port 7777 is open. (L/B to close)");
         draw_shop(g_ui);
         return;
     }
@@ -7074,13 +7074,13 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         }
         case TCH_TRANSFER_TOGGLE:
             g_show_transfer_panel = true;
-            set_status("Transfer panel. Port 7777 is open. (B to close)");
+            set_status("Transfer panel. Port 7777 is open. (L/B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_SYNC:
             /* Repurposed: Transfer port (keeps same button place). */
             g_show_transfer_panel = true;
-            set_status("Transfer panel. Port 7777 is open. (B to close)");
+            set_status("Transfer panel. Port 7777 is open. (L/B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -7913,7 +7913,7 @@ int main(int argc, char** argv) {
         }
         if (g_show_transfer_panel) {
             bool tchanged = false;
-            if ((b_down && !swallow_b) || key_exit) {
+            if ((down & HidNpadButton_L) || (b_down && !swallow_b) || key_exit) {
                 g_show_transfer_panel = false;
                 g_ignore_b = true;
                 draw_shop(&ui);
@@ -7960,6 +7960,14 @@ int main(int argc, char** argv) {
             ((nav & HidNpadButton_Right) && (held_buttons & HidNpadButton_ZL));
         if (category_left || category_right) {
             cycle_category(category_right ? 1 : -1);
+            draw_shop(&ui);
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
+        }
+
+        if (down & HidNpadButton_L) {
+            g_show_transfer_panel = !g_show_transfer_panel;
+            if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open. (B/L to close)");
             draw_shop(&ui);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
