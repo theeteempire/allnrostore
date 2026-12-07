@@ -7926,13 +7926,15 @@ int main(int argc, char** argv) {
             }
             if ((down & HidNpadButton_Up) || key_up) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
             if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
-            if (tchanged) { draw_shop(&ui); memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys)); continue; }
+            if (tchanged) { draw_shop(&ui); memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys)); consoleUpdate(NULL); svcSleepThread(16000000ULL); continue; }
             /* periodic refresh so speed/progress updates without user input */
             static u64 last_panel_redraw = 0;
             if (now_tick - last_panel_redraw > armNsToTicks(500000000ULL)) {
                 last_panel_redraw = now_tick;
                 draw_shop(&ui);
             }
+            consoleUpdate(NULL);
+            svcSleepThread(16000000ULL);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
         }
