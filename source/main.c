@@ -3099,7 +3099,7 @@ static void draw_shop_content(Ui* ui) {
         /* Performance factors list */
         int perf_y = graph_y + graph_h + 2;
         ui_text(ui, px, perf_y, "Perf:", 9, COLOR_MUTED);
-        ui_text_truncated(ui, px + 34, perf_y, "Remote=on-demand  |  Buffer=128KB  |  TCP_NODELAY=on  |  Stats=batch 256KB  |  SD/WiFi affect speed", 9, RGBA8(150,160,185,255), panel_w - 60);
+        ui_text_truncated(ui, px + 34, perf_y, "MAX PERF: Remote=on-demand | Buffer=256KB | TCP_NODELAY=on | Socket=512KB | Batch=512KB | SD/WiFi limit", 9, RGBA8(150,160,185,255), panel_w - 60);
 
         /* Transfers section (acts as live list + history/log) */
         int ly = graph_y + graph_h + 18;
