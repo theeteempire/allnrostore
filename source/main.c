@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.1.1"
+#define APP_VERSION "3.5"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
