@@ -73,6 +73,7 @@ struct TransferServer {
     u64 hist_last_tick;
     uint64_t down_bps;
     uint64_t up_bps;
+    volatile u64 remote_wanted_until;
 
     /* latest frame (BMP-ready RGBA copy) */
     Mutex frame_lock;
@@ -583,6 +584,8 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
 }
 
 static void handle_screen(TransferServer* s, int fd) {
+    /* mark remote view as wanted for 5 seconds (on-demand capture) */
+    s->remote_wanted_until = armGetSystemTick() + armNsToTicks(5000000000ULL);
     /* Serve current frame as a simple 32-bit BMP (BGRX, bottom-up). */
     mutexLock(&s->frame_lock);
     if (!s->frame_valid || !s->frame) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "no frame"); return; }
@@ -691,7 +694,7 @@ static const char REMOTE_HTML[] =
 "async function press(b){ st.textContent='button '+b; try{ await fetch('/api/input?button='+encodeURIComponent(b),{method:'POST'}); }catch(err){ st.textContent='input failed'; } }"
 "</script></body></html>";
 
-static void handle_remote(int fd) { send_simple(fd, 200, "OK", "text/html; charset=utf-8", REMOTE_HTML); }
+static void handle_remote(TransferServer* s, int fd) { s->remote_wanted_until = armGetSystemTick() + armNsToTicks(8000000000ULL); send_simple(fd, 200, "OK", "text/html; charset=utf-8", REMOTE_HTML); }
 
 
 static void handle_index(int fd) {
@@ -744,7 +747,7 @@ static void handle_client(TransferServer* s, int fd) {
     }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) { handle_index(fd); return; }
-    if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(fd); return; }
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
@@ -875,6 +878,11 @@ void transfer_server_stop(TransferServer* s) {
     free(s);
 }
 
+
+bool transfer_server_remote_wanted(TransferServer* s) {
+    if (!s) return false;
+    return armGetSystemTick() < s->remote_wanted_until;
+}
 
 void transfer_server_capture_frame(TransferServer* s, const unsigned int* pixels, unsigned int stride_pixels) {
     if (!s || !pixels) return;

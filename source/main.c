@@ -3096,10 +3096,10 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, graph_x + 210, graph_y - 4, curdl, 9, RGBA8(140, 180, 255, 255));
         ui_text(ui, graph_x + 310, graph_y - 4, curup, 9, RGBA8(255, 180, 140, 255));
 
-        /* Transfers section (acts as live list + history) */
+        /* Transfers section (acts as live list + history/log) */
         int ly = graph_y + graph_h + 14;
-        ui_text(ui, px, ly, "Transfers", 16, COLOR_TEXT);
-        ui_text(ui, px + 100, ly + 3, "(live)", 10, COLOR_MUTED);
+        ui_text(ui, px, ly, "Transfers / Log", 16, COLOR_TEXT);
+        ui_text(ui, px + 150, ly + 3, "(uploads + downloads)", 10, COLOR_MUTED);
         ly += 24;
         ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
         ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
@@ -7481,13 +7481,13 @@ int main(int argc, char** argv) {
     u64 self_update_check_at = armGetSystemTick() + armNsToTicks(1500000000ULL);
 
     while (!g_quit && appletMainLoop()) {
-        /* Keep a fresh frame available for the web file/transfer page snapshot
-         * (on-demand). Publishing is cheap and done only when server runs. */
+        /* Remote View is on-demand only (saves CPU/transfer speed). */
         static u64 last_frame_pub;
         if (g_transfer_server) {
             u64 nowp = armGetSystemTick();
-            if (!last_frame_pub || (nowp - last_frame_pub) > armNsToTicks(2000000000ULL)) {
-                transfer_server_publish_frame(g_transfer_server, &ui);
+            if (transfer_server_remote_wanted(g_transfer_server) &&
+                (!last_frame_pub || (nowp - last_frame_pub) > armNsToTicks(1000000000ULL))) {
+                transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
                 last_frame_pub = nowp;
             }
             /* remote button input (from web page) */
@@ -7660,9 +7660,10 @@ int main(int argc, char** argv) {
             draw_shop(&ui);
         (void)frame_changed;
 
-        /* capture frame for remote view (1 fps) */
+        /* capture frame for remote view only when /remote is active */
         static u64 last_remote_cap = 0;
-        if (g_transfer_server && (now_tick - last_remote_cap > armNsToTicks(1000000000ULL))) {
+        if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server) &&
+            (now_tick - last_remote_cap > armNsToTicks(1000000000ULL))) {
             last_remote_cap = now_tick;
             transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
         }
@@ -8003,7 +8004,8 @@ int main(int argc, char** argv) {
             if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
             if (tchanged) {
                 draw_shop(&ui);
-                if (g_transfer_server) transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+                if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server))
+                    transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 consoleUpdate(NULL);
                 svcSleepThread(16000000ULL);
@@ -8016,7 +8018,8 @@ int main(int argc, char** argv) {
                 last_panel_redraw = now_tick;
                 draw_shop(&ui);
             }
-            if (g_transfer_server && (now_tick - last_cap > armNsToTicks(1000000000ULL))) {
+            if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server) &&
+                (now_tick - last_cap > armNsToTicks(1000000000ULL))) {
                 last_cap = now_tick;
                 transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
             }
