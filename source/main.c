@@ -2398,15 +2398,9 @@ static void draw_sidebar(Ui* ui) {
 
     ensure_app_icon_loaded();
     {
-        static float icon_pulse = 0.0f;
-        icon_pulse += 0.08f;
-        if (icon_pulse > 6.28318f) icon_pulse -= 6.28318f;
-        const int pulse = (int)(sinf(icon_pulse) * 2.0f);
-        const int icon_x = 14 - pulse;
-        const int icon_y = 16 - pulse;
-        const int icon_s = 44 + pulse * 2;
-        ui_fill_gradient(ui, icon_x - 3, icon_y - 3, icon_s + 6, icon_s + 6, 15,
-                         RGBA8(112, 140, 255, 70), RGBA8(178, 124, 255, 40));
+        const int icon_x = 14;
+        const int icon_y = 16;
+        const int icon_s = 44;
         if (g_app_icon_pixels && g_app_icon_w > 0 && g_app_icon_h > 0) {
             ui_image_rounded(ui, icon_x, icon_y, icon_s, icon_s, 13,
                              g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
@@ -2990,9 +2984,9 @@ static void draw_shop_content(Ui* ui) {
     if (g_show_transfer_panel) {
         /* Transfer panel (SW2Transfer-style, but inside app as a window/panel). */
         const int panel_x = CONTENT_X + 8;
-        const int panel_y = 14;
-        const int panel_w = CONTENT_VIEW_WIDTH - 16;
-        const int panel_h = UI_HEIGHT - panel_y - 14;
+        const int panel_y = CONTENT_TOP - 6;
+        const int panel_w = (DETAIL_X - 16) - panel_x;
+        const int panel_h = CONTENT_HEIGHT + 8;
         ui_rect_rounded(ui, panel_x, panel_y, panel_w, panel_h, 16, RGBA8(24, 28, 46, 255));
         ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 16, 1, RGBA8(58, 68, 98, 220));
 
@@ -3049,8 +3043,10 @@ static void draw_shop_content(Ui* ui) {
         ly += 24;
         ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
         ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
-        ui_text(ui, px + 360, ly + 6, "Progress", 10, COLOR_MUTED);
-        ui_text(ui, px + 620, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
+        int col_prog = px + (panel_w * 52 / 100);
+        int col_speed = px + (panel_w * 72 / 100);
+        ui_text(ui, col_prog, ly + 6, "Progress", 10, COLOR_MUTED);
+        ui_text(ui, col_speed, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
         ly += 30;
 
         int row_h = 54;
@@ -3081,7 +3077,7 @@ static void draw_shop_content(Ui* ui) {
             u32 dc = j->direction == 1 ? RGBA8(255, 190, 110, 255) : RGBA8(120, 200, 255, 255);
             ui_rect_rounded(ui, px + 4, ry + 8, 44, 18, 6, RGBA8(48, 56, 84, 255));
             ui_text(ui, px + 8, ry + 11, dir, 9, dc);
-            ui_text_truncated(ui, px + 56, ry + 7, j->name[0] ? j->name : "(file)", 13, COLOR_TEXT, 290);
+            ui_text_truncated(ui, px + 56, ry + 7, j->name[0] ? j->name : "(file)", 13, COLOR_TEXT, col_prog - (px + 64));
             char sizeinfo[80];
             if (j->bytes_total > 0) snprintf(sizeinfo, sizeof(sizeinfo), "%llu / %llu MB", (unsigned long long)(j->bytes_done/1048576),(unsigned long long)(j->bytes_total/1048576));
             else snprintf(sizeinfo, sizeof(sizeinfo), "%llu MB", (unsigned long long)(j->bytes_done/1048576));
@@ -3089,14 +3085,14 @@ static void draw_shop_content(Ui* ui) {
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
             if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-            int barw = 180; int barx = px + 360; int bary = ry + 18;
+            int barw = panel_w * 22 / 100; if (barw < 100) barw = 100; int barx = col_prog; int bary = ry + 18;
             ui_rect_rounded(ui, barx, bary, barw, 12, 6, RGBA8(50,56,80,255));
             if ((int)(barw * frac) >= 2)
                 ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 12, 6,
                                  j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT),
                                  j->failed ? COLOR_RED : (j->done ? RGBA8(120, 220, 160, 255) : COLOR_ACCENT_ALT));
             char pct[32]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
-            ui_text(ui, barx + barw + 8, bary - 1, pct, 11, COLOR_TEXT);
+            ui_text(ui, barx + barw + 6, bary - 1, pct, 11, COLOR_TEXT);
 
             char sp[96];
             double mbpsj = (double)j->bps / (1024.0*1024.0);
@@ -3109,7 +3105,7 @@ static void draw_shop_content(Ui* ui) {
             } else if (j->done) snprintf(sp, sizeof(sp), "Completed");
             else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
             else snprintf(sp, sizeof(sp), "Waiting");
-            ui_text_truncated(ui, barx + barw + 52, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_w - (barx + barw + 72));
+            ui_text_truncated(ui, col_speed, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - col_speed - 16);
         }
 
         draw_footer_chips(ui);
@@ -7600,6 +7596,13 @@ int main(int argc, char** argv) {
             draw_shop(&ui);
         (void)frame_changed;
 
+        /* capture frame for remote view (1 fps) */
+        static u64 last_remote_cap = 0;
+        if (g_transfer_server && (now_tick - last_remote_cap > armNsToTicks(1000000000ULL))) {
+            last_remote_cap = now_tick;
+            transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+        }
+
         if (g_confirm_action != CONFIRM_NONE) {
             if (touch_region && handle_confirm_touch(touch_region)) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
@@ -7913,7 +7916,10 @@ int main(int argc, char** argv) {
         }
         if (g_show_transfer_panel) {
             bool tchanged = false;
-            if ((down & HidNpadButton_R) || (b_down && !swallow_b) || key_exit) {
+            if (down & HidNpadButton_R) {
+                break; /* close program */
+            }
+            if ((b_down && !swallow_b) || key_exit) {
                 g_show_transfer_panel = false;
                 g_ignore_b = true;
                 draw_shop(&ui);
@@ -7965,12 +7971,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        if (down & HidNpadButton_L) {
-            g_show_transfer_panel = !g_show_transfer_panel;
-            if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open. (B/L to close)");
-            draw_shop(&ui);
-            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
-            continue;
+        if (down & HidNpadButton_R) {
+            break; /* close program */
         }
 
         if ((down & HidNpadButton_ZL) || key_settings) {
@@ -8148,13 +8150,13 @@ int main(int argc, char** argv) {
             if (settings_save(SETTINGS_PATH, &g_settings, view_error, sizeof(view_error)) != 0)
                 set_status("Could not save view: %s", view_error);
             changed = true;
-        } else if ((down & HidNpadButton_L) || key_test) {
+        } else if (down & HidNpadButton_Y) {
             HbPackage* package = visible_package(g_selected);
             if (package) {
                 toggle_mark(package);
                 changed = true;
             }
-        } else if (down & HidNpadButton_Y) {
+        } else if ((down & HidNpadButton_L) || key_test) {
             g_filter = (g_filter + 1) % 4;
             invalidate_visible();
             g_selected = 0;
