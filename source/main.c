@@ -3145,7 +3145,6 @@ static void draw_shop_content(Ui* ui) {
 
             char namebuf[320];
             const char* showp = j->path[0] ? j->path : (j->name[0] ? j->name : "(file)");
-            const char* label = (j->direction == 1) ? "Upload" : "Download";
             char shortp[240];
             size_t sl = strlen(showp);
             if (sl > 72) {
@@ -3159,9 +3158,9 @@ static void draw_shop_content(Ui* ui) {
                 snprintf(shortp, sizeof(shortp), "%s", showp);
             }
             if (j->bytes_total > 0)
-                snprintf(namebuf, sizeof(namebuf), "%s%s  (%.1f/%.1f MB)", label, shortp, (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f/%.1f MB)", shortp, (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
             else
-                snprintf(namebuf, sizeof(namebuf), "%s%s  (%.1f MB)", label, shortp, (double)j->bytes_done/1048576.0);
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f MB)", shortp, (double)j->bytes_done/1048576.0);
             ui_text_truncated(ui, px + 46, ry + 10, namebuf, 11, COLOR_TEXT, col_prog - (px + 54));
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
