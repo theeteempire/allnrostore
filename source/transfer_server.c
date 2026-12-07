@@ -803,6 +803,31 @@ void transfer_server_stop(TransferServer* s) {
     free(s);
 }
 
+
+void transfer_server_capture_frame(TransferServer* s, const unsigned int* pixels, unsigned int stride_pixels) {
+    if (!s || !pixels) return;
+    mutexLock(&s->frame_lock);
+    if (!s->frame) {
+        s->frame = (u32*)malloc((size_t)UI_W * UI_H * 4);
+        if (!s->frame) { mutexUnlock(&s->frame_lock); return; }
+    }
+    for (u32 y = 0; y < UI_H; y++) {
+        const u32* src = pixels + (size_t)y * stride_pixels;
+        u32* dst = s->frame + (size_t)y * UI_W;
+        for (u32 x = 0; x < UI_W; x++) {
+            u32 p = src[x];
+            u32 r = p & 0xFF;
+            u32 g8 = (p >> 8) & 0xFF;
+            u32 b = (p >> 16) & 0xFF;
+            u32 a = (p >> 24) & 0xFF;
+            dst[x] = (a << 24) | (r << 16) | (g8 << 8) | b; /* RGBA8 -> BGRA for BMP */
+        }
+    }
+    s->frame_valid = true;
+    s->frame_stride = UI_W;
+    mutexUnlock(&s->frame_lock);
+}
+
 void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));

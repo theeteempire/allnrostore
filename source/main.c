@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.1.0"
+#define APP_VERSION "3.1.1"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -7926,12 +7926,24 @@ int main(int argc, char** argv) {
             }
             if ((down & HidNpadButton_Up) || key_up) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
             if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
-            if (tchanged) { draw_shop(&ui); memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys)); consoleUpdate(NULL); svcSleepThread(16000000ULL); continue; }
+            if (tchanged) {
+                draw_shop(&ui);
+                if (g_transfer_server) transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                consoleUpdate(NULL);
+                svcSleepThread(16000000ULL);
+                continue;
+            }
             /* periodic refresh so speed/progress updates without user input */
             static u64 last_panel_redraw = 0;
+            static u64 last_cap = 0;
             if (now_tick - last_panel_redraw > armNsToTicks(500000000ULL)) {
                 last_panel_redraw = now_tick;
                 draw_shop(&ui);
+            }
+            if (g_transfer_server && (now_tick - last_cap > armNsToTicks(1000000000ULL))) {
+                last_cap = now_tick;
+                transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
             }
             consoleUpdate(NULL);
             svcSleepThread(16000000ULL);
