@@ -280,7 +280,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.0.2"
+#define APP_VERSION "3.0.3"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -339,7 +339,6 @@ static char g_icon_targets[ICON_SNAPSHOT_MAX][64];
 static int g_icon_target_count;
 static Ui* g_ui;
 static u64 g_previous_keys[4];
-static HidTouchScreenState g_touch;
 static bool g_touch_down;
 static bool g_touch_moved;
 static bool g_touch_handled;
@@ -415,6 +414,18 @@ typedef struct {
 
 static TouchRegion g_touch_regions[MAX_TOUCH_REGIONS];
 static int g_touch_region_count;
+/* Snapshot of the control that was under the finger when it went down. The
+ * hit map is rebuilt on every redraw, so a tap must be resolved against this
+ * snapshot instead of whatever happens to be at those coordinates later. */
+static TouchRegion g_touch_start_region;
+static bool g_touch_start_valid;
+/* True once this gesture actually moved the list; taps are suppressed then. */
+static bool g_touch_scrolled;
+/* True when a second finger was seen; a resting thumb is not a tap. */
+static bool g_touch_multi;
+/* Ignore taps for a moment after a drag/scroll so a finger landing on a
+ * sidebar chip right as the list gesture ends cannot activate it. */
+static u64 g_tap_suppress_until_tick;
 
 static void touch_targets_clear(void) {
     g_touch_region_count = 0;
@@ -459,18 +470,37 @@ static void touch_mark_handled(void) {
     g_touch_handled = true;
 }
 
+/// True when the current gesture began inside the scrollable results viewport.
+/// Dragging there always scrolls the list; it can never reach a chip or button.
+static bool touch_started_in_list(void) {
+    return g_touch_start_x >= CONTENT_X && g_touch_start_x < DETAIL_X - 8 &&
+           g_touch_start_y >= CONTENT_TOP &&
+           g_touch_start_y < CONTENT_TOP + CONTENT_HEIGHT;
+}
+
 static bool touch_poll(int* x, int* y) {
-    memset(&g_touch, 0, sizeof(g_touch));
-    hidGetTouchScreenStates(&g_touch, 1);
-    if (g_touch.count > 0) {
-        const int tx = (int)g_touch.touches[0].x;
-        const int ty = (int)g_touch.touches[0].y;
+    /* Read every queued sample so a second finger is noticed. Using only one
+     * state hid multi-touch completely, which let a resting thumb be treated
+     * as a fresh tap on whatever control it happened to cover. */
+    HidTouchScreenState batch[8];
+    memset(batch, 0, sizeof(batch));
+    const s32 got = hidGetTouchScreenStates(batch, 8);
+    const HidTouchScreenState* state = NULL;
+    for (s32 i = 0; i < got; i++) {
+        if (!state || batch[i].sampling_number > state->sampling_number)
+            state = &batch[i];
+    }
+    if (state && state->count > 0) {
+        const int tx = (int)state->touches[0].x;
+        const int ty = (int)state->touches[0].y;
         const u64 tick = svcGetSystemTick();
         if (!g_touch_down) {
             const TouchRegion* start = touch_hit(tx, ty);
             g_touch_down = true;
             g_touch_moved = false;
             g_touch_handled = false;
+            g_touch_scrolled = false;
+            g_touch_multi = state->count > 1;
             g_touch_start_x = tx;
             g_touch_start_y = ty;
             g_touch_last_x = tx;
@@ -483,7 +513,14 @@ static bool touch_poll(int* x, int* y) {
             g_scroll_settling = false;
             g_touch_last_tick = tick;
             g_touch_start_kind = start ? start->kind : TCH_NONE;
+            g_touch_start_valid = start != NULL;
+            if (start)
+                g_touch_start_region = *start;
+            else
+                memset(&g_touch_start_region, 0, sizeof(g_touch_start_region));
         } else {
+            if (state->count > 1)
+                g_touch_multi = true;
             const int delta_y = ty - g_touch_last_y;
             g_touch_drag_dy += delta_y;
             g_touch_drag_dx += tx - g_touch_last_x;
@@ -506,14 +543,22 @@ static bool touch_poll(int* x, int* y) {
     if (!g_touch_down)
         return false;
     g_touch_down = false;
-    const bool shop_drag = g_touch_start_kind == TCH_ITEM ||
+    const bool shop_drag = touch_started_in_list() ||
+                           g_touch_start_kind == TCH_ITEM ||
                            g_touch_start_kind == TCH_ITEM_ACTION ||
-                           g_touch_start_kind == TCH_SCROLLBAR;
+                           g_touch_start_kind == TCH_SCROLLBAR ||
+                           g_touch_start_kind == TCH_DETAIL_INFO;
     if (g_touch_moved && shop_drag) {
         const u64 idle = svcGetSystemTick() - g_touch_last_tick;
         const float idle_ms = (float)idle * 1000.0f / (float)armGetSystemTickFreq();
         if (idle_ms > 80.0f)
             g_scroll_velocity = 0.0f;
+        /* Bound the fling: a fast flick used to keep sliding for several
+         * seconds after the finger was already gone. */
+        if (g_scroll_velocity > 3.0f)
+            g_scroll_velocity = 3.0f;
+        if (g_scroll_velocity < -3.0f)
+            g_scroll_velocity = -3.0f;
         g_scroll_settling = true;
         if (abs(g_touch_drag_dx) > 80 &&
             abs(g_touch_drag_dx) > abs(g_touch_drag_dy) * 3 / 2) {
@@ -521,13 +566,33 @@ static bool touch_poll(int* x, int* y) {
             g_scroll_velocity = 0.0f;
             g_scroll_settling = false;
         }
+        /* The list moved: nothing under the finger may fire as a tap for a
+         * short while, so a chip that ends up under the finger stays inert. */
+        g_tap_suppress_until_tick =
+            svcGetSystemTick() + armNsToTicks(250000000ULL);
     } else {
         g_scroll_velocity = 0.0f;
+        if (g_touch_multi)
+            g_tap_suppress_until_tick =
+                svcGetSystemTick() + armNsToTicks(250000000ULL);
     }
-    if (g_touch_moved || g_touch_handled ||
+    if (g_touch_moved || g_touch_handled || g_touch_scrolled || g_touch_multi)
+        return false;
+    if (svcGetSystemTick() < g_tap_suppress_until_tick)
+        return false;
+    if (!g_touch_start_valid ||
         g_touch_start_x < 0 || g_touch_start_x >= UI_WIDTH ||
         g_touch_start_y < 0 || g_touch_start_y >= UI_HEIGHT)
         return false;
+    /* Resolve the tap against the control that was under the finger at
+     * press time. If the hit map changed (scroll, redraw, filter), drop it
+     * instead of activating a different button. */
+    {
+        const TouchRegion* release = touch_hit(g_touch_start_x, g_touch_start_y);
+        if (!release || release->kind != g_touch_start_region.kind ||
+            release->index != g_touch_start_region.index)
+            return false;
+    }
     if (x)
         *x = g_touch_start_x;
     if (y)
@@ -1629,6 +1694,7 @@ static void scroll_by_touch(int dy) {
     /* Finger movement is applied pixel-for-pixel; page boundaries are crossed
      * continuously instead of waiting for a fixed gesture threshold. */
     g_scroll_pixels += (float)dy;
+    g_touch_scrolled = true;
     apply_scroll_motion();
 }
 
@@ -7584,7 +7650,8 @@ int main(int argc, char** argv) {
         {
             const int drag_dy = touch_take_drag_dy();
             const TouchKind drag_kind = touch_gesture_kind();
-            if (drag_dy && (drag_kind == TCH_ITEM || drag_kind == TCH_ITEM_ACTION ||
+            if (drag_dy && (touch_started_in_list() ||
+                            drag_kind == TCH_ITEM || drag_kind == TCH_ITEM_ACTION ||
                             drag_kind == TCH_SCROLLBAR || drag_kind == TCH_DETAIL_INFO)) {
                 scroll_by_touch(drag_dy);
                 draw_shop(&ui);
