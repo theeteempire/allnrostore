@@ -3050,7 +3050,7 @@ static void draw_shop_content(Ui* ui) {
         ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
         ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
         ui_text(ui, px + 360, ly + 6, "Progress", 10, COLOR_MUTED);
-        ui_text(ui, px + 590, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
+        ui_text(ui, px + 620, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
         ly += 30;
 
         int row_h = 54;
@@ -3089,14 +3089,14 @@ static void draw_shop_content(Ui* ui) {
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
             if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-            int barw = 200; int barx = px + 360; int bary = ry + 18;
+            int barw = 180; int barx = px + 360; int bary = ry + 18;
             ui_rect_rounded(ui, barx, bary, barw, 12, 6, RGBA8(50,56,80,255));
             if ((int)(barw * frac) >= 2)
                 ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 12, 6,
                                  j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT),
                                  j->failed ? COLOR_RED : (j->done ? RGBA8(120, 220, 160, 255) : COLOR_ACCENT_ALT));
             char pct[32]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
-            ui_text(ui, barx + barw + 10, bary - 1, pct, 11, COLOR_TEXT);
+            ui_text(ui, barx + barw + 8, bary - 1, pct, 11, COLOR_TEXT);
 
             char sp[96];
             double mbpsj = (double)j->bps / (1024.0*1024.0);
@@ -3109,7 +3109,7 @@ static void draw_shop_content(Ui* ui) {
             } else if (j->done) snprintf(sp, sizeof(sp), "Completed");
             else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
             else snprintf(sp, sizeof(sp), "Waiting");
-            ui_text(ui, px + 590, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED));
+            ui_text_truncated(ui, barx + barw + 52, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_w - (barx + barw + 72));
         }
 
         draw_footer_chips(ui);
