@@ -21,6 +21,8 @@ typedef struct {
     int failed;
 } TransferJobInfo;
 
+#define TS_HIST 48
+
 typedef struct {
     bool running;
     bool listening;
@@ -36,6 +38,11 @@ typedef struct {
 
     int job_count;
     TransferJobInfo jobs[TS_MAX_JOBS];
+
+    /* speed history (bytes/sec), oldest..newest */
+    unsigned int hist_down[TS_HIST];
+    unsigned int hist_up[TS_HIST];
+    int hist_count;
 } TransferServerStatus;
 
 typedef struct TransferServer TransferServer;

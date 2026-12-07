@@ -849,6 +849,11 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     out->bytes_recv = s->bytes_recv;
     out->speed_bps = (uint64_t)g_ts_bps;
     out->active_transfers = s->active_transfers;
+    out->hist_count = s->hist_count;
+    for (int i = 0; i < TS_HIST; i++) {
+        out->hist_down[i] = s->hist_down[i];
+        out->hist_up[i] = s->hist_up[i];
+    }
     mutexLock(&s->jobs_lock);
     out->job_count = s->job_count;
     if (out->job_count > TS_MAX_JOBS) out->job_count = TS_MAX_JOBS;

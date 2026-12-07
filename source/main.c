@@ -2406,11 +2406,7 @@ static void draw_sidebar(Ui* ui) {
                              g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
         } else {
             ui_fill_gradient(ui, icon_x, icon_y, icon_s, icon_s, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
-            const char* mark = "N";
-            const int mark_width = ui_text_width(ui, mark, 22);
-            ui_text(ui, icon_x + (icon_s - mark_width) / 2, icon_y + 10, mark, 22, RGBA8(12, 14, 24, 255));
         }
-        ui_rect_rounded_outline(ui, icon_x - 3, icon_y - 3, icon_s + 6, icon_s + 6, 15, 1, RGBA8(140, 160, 255, 120));
     }
     ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
     ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
@@ -3035,6 +3031,49 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
         ui_text(ui, px + 470, py + 114, "R/B: close", 11, COLOR_MUTED);
+
+        /* Speed graph history ring buffer (2 colors: down=blue, up=orange) */
+        static u64 last_graph_tick = 0;
+        if (g_transfer_server && (now_tick - last_graph_tick > armNsToTicks(100000000ULL))) {
+            last_graph_tick = now_tick;
+            /* Sample speed into history ring buffer */
+            st.hist_down[st.hist_count % TS_HIST] = (unsigned int)(g_ts_bps / 1000000ULL);
+            st.hist_up[st.hist_count % TS_HIST] = (unsigned int)((st.speed_bps > g_ts_bps ? st.speed_bps - g_ts_bps : 0) / 1000000ULL);
+            st.hist_count++;
+        }
+
+        /* Download (blue) */
+        for (int i = 0; i < TS_HIST; i++) {
+            int h = (st.hist_down[i] * 40) / 4;
+            if (h > 0) {
+                ui_fill_gradient(ui, px + 20 + i * ((panel_w - 40) / TS_HIST), py + 130 + 40 - h,
+                                 (panel_w - 40) / TS_HIST - 2, h, 4, RGBA8(80, 150, 255, 255), RGBA8(50, 120, 200, 255));
+            }
+        }
+        /* Upload (orange/red) */
+        for (int i = 0; i < TS_HIST; i++) {
+            int h = (st.hist_up[i] * 40) / 4;
+            if (h > 0) {
+                ui_fill_gradient(ui, px + 20 + i * ((panel_w - 40) / TS_HIST), py + 130 + 40 - h,
+                                 (panel_w - 40) / TS_HIST - 2, h, 4, RGBA8(255, 120, 80, 255), RGBA8(220, 80, 40, 255));
+            }
+        }
+
+        /* Transfer history/log rows */
+        int log_y = py + 130 + 40 + 8;
+        ui_text(ui, px + 20, log_y, "History", 10, COLOR_TEXT);
+        log_y += 14;
+        int max_log_rows = (panel_y + panel_h - log_y - 10) / 20;
+        if (max_log_rows < 1) max_log_rows = 1;
+        int lstart = (st.hist_count > 0 ? st.hist_count - max_log_rows : 0);
+        if (lstart < 0) lstart = 0;
+        for (int i = 0; i < max_log_rows; i++) {
+            int idx = lstart + i;
+            if (idx >= st.hist_count) break;
+            int lh = log_y + i * 20;
+            snprintf(line, sizeof(line), "T%03d D%03d U%03d", idx, st.hist_down[idx % TS_HIST], st.hist_up[idx % TS_HIST]);
+            ui_text(ui, px + 20, lh, line, 10, COLOR_MUTED);
+        }
 
         /* Transfers section */
         int ly = py + 148;
