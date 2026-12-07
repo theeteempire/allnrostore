@@ -2989,10 +2989,10 @@ static void draw_shop_content(Ui* ui) {
 
     if (g_show_transfer_panel) {
         /* Transfer panel (SW2Transfer-style, but inside app as a window/panel). */
-        const int panel_x = CONTENT_X + 14;
-        const int panel_y = 92;
-        const int panel_w = CONTENT_VIEW_WIDTH - 28;
-        const int panel_h = CONTENT_TOP + CONTENT_HEIGHT - panel_y - 10;
+        const int panel_x = CONTENT_X + 8;
+        const int panel_y = 14;
+        const int panel_w = CONTENT_VIEW_WIDTH - 16;
+        const int panel_h = UI_HEIGHT - panel_y - 14;
         ui_rect_rounded(ui, panel_x, panel_y, panel_w, panel_h, 16, RGBA8(24, 28, 46, 255));
         ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 16, 1, RGBA8(58, 68, 98, 220));
 
