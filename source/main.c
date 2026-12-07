@@ -3146,11 +3146,15 @@ static void draw_shop_content(Ui* ui) {
             char namebuf[320];
             const char* showp = j->path[0] ? j->path : (j->name[0] ? j->name : "(file)");
             const char* label = (j->direction == 1) ? "Upload" : "Download";
-            char shortp[200];
+            char shortp[240];
             size_t sl = strlen(showp);
             if (sl > 72) {
-                /* keep start of path + ... + filename end */
-                snprintf(shortp, sizeof(shortp), "%.34s...%s", showp, showp + sl - 34);
+                /* keep start of path, but always keep file extension/end */
+                const char* ext = strrchr(showp, '.');
+                size_t tail = 28;
+                if (ext && (size_t)(showp + sl - ext) < 24) tail = (size_t)(showp + sl - ext) + 18;
+                if (tail > sl - 20) tail = sl - 20;
+                snprintf(shortp, sizeof(shortp), "%.30s...%s", showp, showp + sl - tail);
             } else {
                 snprintf(shortp, sizeof(shortp), "%s", showp);
             }

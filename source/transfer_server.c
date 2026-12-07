@@ -517,7 +517,9 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     long total_size = 0;
     if (q) {
         char off[32] = {0}; query_get(q + 1, "offset", off, sizeof(off)); if (off[0]) offset = strtol(off, NULL, 10);
-        char sz[32] = {0}; query_get(q + 1, "size", sz, sizeof(sz)); if (sz[0]) total_size = strtol(sz, NULL, 10);
+        char sz[32] = {0}; query_get(q + 1, "size", sz, sizeof(sz));
+        if (!sz[0]) query_get(q + 1, "total", sz, sizeof(sz));
+        if (sz[0]) total_size = strtol(sz, NULL, 10);
     }
     long clen = header_content_length(headers);
     if (clen < 0) { send_json_error(fd, 400, "length required"); return; }
@@ -528,8 +530,17 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (offset > 0) fseek(f, offset, SEEK_SET);
     uint64_t known_total = total_size > 0 ? (uint64_t)total_size : (uint64_t)(offset + clen);
     Job* job = job_begin(s, fs, known_total, 1);
-    if (offset == 0) { job->bytes_done = 0; job->bytes_total = known_total; job->done = 0; job->failed = 0; }
-    else { if (known_total > job->bytes_total) job->bytes_total = known_total; job->bytes_done = (uint64_t)offset; job->done = 0; job->failed = 0; }
+    if (job) {
+        if (known_total > job->bytes_total) job->bytes_total = known_total;
+        /* Only reset on a true fresh single-stream upload (offset 0 and no bytes yet / new job).
+         * For parallel chunked uploads, offset 0 may arrive after other chunks. */
+        if (offset == 0 && (job->bytes_done == 0 || job->done || (job->bytes_total > 0 && job->bytes_done >= job->bytes_total))) {
+            job->bytes_done = 0;
+            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+        }
+        job->done = 0; job->failed = 0; job->active = 1;
+        /* never rewind bytes_done for parallel chunks */
+    }
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
@@ -560,7 +571,19 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     free(buf);
     fclose(f);
     if (remaining != 0) { job_finish(s, fs, 1); send_json_error(fd, 500, "incomplete"); return; }
-    job_finish(s, fs, 0);
+    /* Mark complete only when total file received (chunked uploads send many requests). */
+    mutexLock(&s->jobs_lock);
+    for (int i = s->job_count - 1; i >= 0; i--) {
+        if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 1) {
+            if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done >= s->jobs[i].bytes_total) {
+                s->jobs[i].active = 0; s->jobs[i].done = 1; s->jobs[i].failed = 0;
+            } else {
+                s->jobs[i].active = 1; s->jobs[i].done = 0;
+            }
+            break;
+        }
+    }
+    mutexUnlock(&s->jobs_lock);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"written\":%ld}", clen);
     send_simple(fd, 200, "OK", "application/json", resp);
