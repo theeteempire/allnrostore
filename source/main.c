@@ -280,7 +280,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.0.3"
+#define APP_VERSION "3.0.4"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -560,8 +560,12 @@ static bool touch_poll(int* x, int* y) {
         if (g_scroll_velocity < -3.0f)
             g_scroll_velocity = -3.0f;
         g_scroll_settling = true;
-        if (abs(g_touch_drag_dx) > 80 &&
-            abs(g_touch_drag_dx) > abs(g_touch_drag_dy) * 3 / 2) {
+        /* Category swipe is a deliberate horizontal gesture from the sidebar/
+         * header area. Never infer it from a vertical scroll inside the results
+         * list (that was causing "Other" to be selected by itself). */
+        if (!touch_started_in_list() &&
+            abs(g_touch_drag_dx) > 96 &&
+            abs(g_touch_drag_dx) > abs(g_touch_drag_dy) * 2) {
             g_touch_category_swipe = g_touch_drag_dx < 0 ? 1 : -1;
             g_scroll_velocity = 0.0f;
             g_scroll_settling = false;
@@ -7718,10 +7722,14 @@ int main(int argc, char** argv) {
             const HidAnalogStickState rs = padGetStickPos(&pad, 1);
             int rs_dx = 0;
             int rs_dy = 0;
-            if (rs.x > 18000) rs_dx = 1;
-            else if (rs.x < -18000) rs_dx = -1;
-            if (rs.y > 18000) rs_dy = -1; /* up */
-            else if (rs.y < -18000) rs_dy = 1; /* down */
+            /* Ignore right-stick while touching (avoids accidental focus jumps),
+             * and use a firm deadzone so drift cannot move the sidebar. */
+            if (!g_touch_down) {
+                if (rs.x > 26000) rs_dx = 1;
+                else if (rs.x < -26000) rs_dx = -1;
+                if (rs.y > 26000) rs_dy = -1; /* up */
+                else if (rs.y < -26000) rs_dy = 1; /* down */
+            }
             const int rs_dir_x = rs_dx;
             const int rs_dir_y = rs_dy;
             bool rs_fire_x = false;
