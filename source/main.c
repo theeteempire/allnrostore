@@ -2978,10 +2978,10 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (g_show_transfer_panel) {
-        /* Transfer panel (SW2Transfer-style, but inside app as a window/panel). */
+        /* Transfer panel (SW2Transfer-style, full width). */
         const int panel_x = CONTENT_X + 8;
         const int panel_y = CONTENT_TOP - 6;
-        const int panel_w = (DETAIL_X - 16) - panel_x;
+        const int panel_w = (UI_WIDTH - 18) - panel_x;
         const int panel_h = CONTENT_HEIGHT + 8;
         ui_rect_rounded(ui, panel_x, panel_y, panel_w, panel_h, 16, RGBA8(24, 28, 46, 255));
         ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 16, 1, RGBA8(58, 68, 98, 220));
@@ -3034,9 +3034,9 @@ static void draw_shop_content(Ui* ui) {
 
         /* Speed graph (SW2Transfer style): download blue, upload orange. */
         int graph_x = px;
-        int graph_y = py + 130;
+        int graph_y = py + 150;
         int graph_w = panel_w - 36;
-        int graph_h = 70;
+        int graph_h = 110;
         ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 8, RGBA8(30, 36, 56, 255));
         ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 8, 1, RGBA8(58, 68, 96, 160));
         /* legend */
@@ -3168,31 +3168,6 @@ static void draw_shop_content(Ui* ui) {
             ui_text_truncated(ui, col_speed, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - col_speed - 16);
         }
 
-        /* keep right-side detail panel visible (user asked for both panels) */
-        HbPackage* sel = visible_package(g_selected);
-        if (sel) {
-            ui_fill_gradient(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22,
-                             RGBA8(26, 31, 50, 255), COLOR_PANEL);
-            ui_rect_rounded_outline(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22, 1, COLOR_OUTLINE);
-            ui_fill_gradient(ui, DETAIL_X + 22, 86, 42, 3, 1, COLOR_ACCENT, COLOR_ACCENT_ALT);
-            touch_add(DETAIL_X, 76, DETAIL_WIDTH, 470, TCH_DETAIL_INFO, g_selected);
-            ui_text_truncated(ui, 958, 96, sel->title, 24, COLOR_TEXT, 268);
-            char byline[240];
-            snprintf(byline, sizeof(byline), "%s ? %s", package_category_name(sel), sel->author[0] ? sel->author : "Unknown");
-            ui_text_truncated(ui, 958, 126, byline, 13, COLOR_ACCENT, 268);
-            const InstalledState* stsel = package_state(sel);
-            if (stsel && stsel->installed)
-                ui_text(ui, 958, 150, stsel->update ? "Update available" : "Installed", 12, stsel->update ? COLOR_UPDATE : COLOR_GREEN);
-            else
-                ui_text(ui, 958, 150, "Not installed", 12, COLOR_MUTED);
-            if (sel->version[0]) {
-                char vline[128]; snprintf(vline, sizeof(vline), "Version: %s", sel->version);
-                ui_text_truncated(ui, 958, 176, vline, 12, COLOR_TEXT, 268);
-            }
-            ui_text_truncated(ui, 958, 206, sel->description[0] ? sel->description : "No description.", 12, COLOR_MUTED, 268);
-            ui_text(ui, 958, 580, "A: Install  B: Back", 11, COLOR_MUTED);
-            ui_text(ui, 958, 598, "Y: Mark  R: Close", 11, COLOR_MUTED);
-        }
         draw_footer_chips(ui);
         return;
     }
@@ -8004,9 +7979,14 @@ int main(int argc, char** argv) {
             if (down & HidNpadButton_R) {
                 break; /* close program */
             }
-            if ((b_down && !swallow_b) || key_exit) {
+            if ((b_down && !swallow_b) || key_exit || (down & HidNpadButton_L)) {
                 g_show_transfer_panel = false;
-                g_ignore_b = true;
+                g_ignore_b = (b_down && !swallow_b);
+                /* return to All */
+                g_filter = FILTER_ALL;
+                g_category = CAT_ALL;
+                invalidate_visible();
+                clamp_selection();
                 draw_shop(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
@@ -8242,11 +8222,16 @@ int main(int argc, char** argv) {
                 changed = true;
             }
         } else if ((down & HidNpadButton_L) || key_test) {
-            g_filter = (g_filter + 1) % 4;
-            invalidate_visible();
-            g_selected = 0;
-            g_scroll_page = 0;
-            clamp_selection();
+            /* L toggles Transfer Port panel; press again returns to All */
+            g_show_transfer_panel = !g_show_transfer_panel;
+            if (g_show_transfer_panel) {
+                set_status("Transfer Port (L/B to return, R to close)");
+            } else {
+                g_filter = FILTER_ALL;
+                g_category = CAT_ALL;
+                invalidate_visible();
+                clamp_selection();
+            }
             changed = true;
         } else if (down & HidNpadButton_Plus) {
             update_all_apps(&pad);

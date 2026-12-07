@@ -613,52 +613,59 @@ static void handle_screen(TransferServer* s, int fd) {
 static const char REMOTE_HTML[] =
 "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<title>All NRO Store - Remote</title>"
-"<style>body{margin:0;background:#141720;color:#d9dbe8;font:14px system-ui,sans-serif}.top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#1d2233;border-bottom:1px solid #333a55;flex-wrap:wrap}"
+"<style>"
+"body{margin:0;background:#141720;color:#d9dbe8;font:14px system-ui,sans-serif}"
+".top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#1d2233;border-bottom:1px solid #333a55;flex-wrap:wrap}"
 ".brand{font-weight:800;font-size:18px;margin-right:10px}.brand span{color:#9a7bff}"
 ".btn{display:inline-flex;align-items:center;gap:8px;background:linear-gradient(180deg,#708cff,#b27cff);color:#fff;text-decoration:none;font-size:13px;font-weight:700;padding:9px 18px;border-radius:999px;border:0;cursor:pointer}"
-".btn2{background:#2a314a;color:#d9dbe8}.wrap{display:flex;gap:16px;padding:14px;flex-wrap:wrap;align-items:flex-start}"
-"#shot{max-width:920px;width:min(920px,100%);aspect-ratio:16/9;object-fit:contain;border-radius:10px;border:1px solid #333a55;background:#000;cursor:crosshair;touch-action:none;display:block}"
-".panel{background:#1b2030;border:1px solid #333a55;border-radius:14px;padding:12px}"
-".hint{color:#9aa3ba;font-size:12px;margin:6px 0 0 0}"
+".btn2{background:#2a314a;color:#d9dbe8}"
+".wrap{display:flex;gap:18px;padding:16px;flex-wrap:wrap;align-items:flex-start;justify-content:center}"
+".screenBox{background:#111522;border:1px solid #333a55;border-radius:14px;padding:12px}"
+"#shot{width:min(960px,72vw);aspect-ratio:16/9;display:block;background:#000;border-radius:8px;border:2px solid #2e3550;object-fit:contain;cursor:crosshair;touch-action:none}"
+".hint{color:#9aa3ba;font-size:12px;margin:8px 0 0 0}"
+".ctrl{background:#1b2030;border:1px solid #333a55;border-radius:18px;padding:16px;min-width:340px}"
+".ctrl h3{margin:0 0 10px 0;font-size:14px;color:#cfd5ea;text-align:center}"
 "svg .k{fill:#2a314a;stroke:#59627d;stroke-width:2;cursor:pointer}svg .k:hover{fill:#3a4568}svg .k:active{fill:#708cff}"
 "svg .kl{fill:#35306a;stroke:#7a6ad0}svg .kl:hover{fill:#4a4090}"
 "svg .abxy-a{fill:#2f6b4f;stroke:#6fd3a0}svg .abxy-b{fill:#6b3a3a;stroke:#ff9a9a}svg .abxy-x{fill:#3a4f7a;stroke:#9ac0ff}svg .abxy-y{fill:#6a5a2f;stroke:#ffd37a}"
 "svg text{fill:#eef1ff;font:700 15px system-ui,sans-serif;pointer-events:none;dominant-baseline:middle;text-anchor:middle}"
-"svg .sm{font-size:12px}"
+"svg .sm{font-size:11px}"
 "</style></head><body>"
 "<div class='top'><div class='brand'>All NRO <span>Store</span></div>"
-"<a class='btn btn2' href='/'><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M3 7h5l2 2h11v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'/><path d='M3 7V5a2 2 0 0 1 2-2h4l2 2h4'/></svg>Files</a>"
-"<a class='btn' href='/remote'><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='2' y='3' width='20' height='14' rx='2'/><path d='M8 21h8'/></svg>Remote View</a>"
+"<a class='btn btn2' href='/'>Files</a><a class='btn' href='/remote'>Remote View</a>"
 "<button class='btn btn2' onclick='reloadShot()'>Refresh</button><span id='st' class='hint'>Click image = touch</span></div>"
-"<div class='wrap'><div><img id='shot' src='/api/screen.bmp?ts=0' alt='screen'><p class='hint'>Tip: click on the screenshot to send a touch at that position.</p></div>"
-"<div class='panel'>"
-"<svg viewBox='0 0 560 300' width='560' style='max-width:100%;height:auto;display:block'>"
-"  <defs><linearGradient id='bg' x1='0' x2='0' y1='0' y2='1'><stop offset='0%' stop-color='#3a4158'/><stop offset='100%' stop-color='#23293a'/></linearGradient></defs>"
-"  <path d='M120 70 h320 a55 55 0 0 1 55 55 v55 a55 55 0 0 1-55 55 h-320 a55 55 0 0 1-55-55 v-55 a55 55 0 0 1 55-55 z' fill='url(#bg)' stroke='#5a647f' stroke-width='2'/>"
-"  <rect x='245' y='78' width='70' height='150' rx='10' fill='#1b2030' stroke='#3f4863'/>"
-"  <g onclick=\"press('ZL')\"><path class='k' d='M95 40 h70 l10 28 h-95 z'/><text x='132' y='56'>ZL</text></g>"
-"  <g onclick=\"press('L')\"><rect class='k' x='185' y='40' rx='10' width='55' height='28'/><text x='212' y='54'>L</text></g>"
-"  <g onclick=\"press('R')\"><rect class='k' x='320' y='40' rx='10' width='55' height='28'/><text x='348' y='54'>R</text></g>"
-"  <g onclick=\"press('ZR')\"><path class='k' d='M395 40 h70 l15 28 h-95 z'/><text x='432' y='56'>ZR</text></g>"
-"  <!-- D-pad -->"
-"  <g onclick=\"press('Up')\"><rect class='k' x='138' y='98' rx='8' width='40' height='40'/><text x='158' y='118'>&#9650;</text></g>"
-"  <g onclick=\"press('Left')\"><rect class='k' x='98' y='138' rx='8' width='40' height='40'/><text x='118' y='158'>&#9664;</text></g>"
-"  <g onclick=\"press('Right')\"><rect class='k' x='178' y='138' rx='8' width='40' height='40'/><text x='198' y='158'>&#9654;</text></g>"
-"  <g onclick=\"press('Down')\"><rect class='k' x='138' y='178' rx='8' width='40' height='40'/><text x='158' y='198'>&#9660;</text></g>"
-"  <rect x='138' y='138' rx='6' width='40' height='40' fill='#262c42' stroke='#3f4863' stroke-width='2'/>"
-"  <!-- ABXY -->"
-"  <g onclick=\"press('X')\"><circle class='k abxy-x' cx='405' cy='108' r='22'/><text x='405' y='108'>X</text></g>"
-"  <g onclick=\"press('Y')\"><circle class='k abxy-y' cx='361' cy='148' r='22'/><text x='361' y='148'>Y</text></g>"
-"  <g onclick=\"press('A')\"><circle class='k abxy-a' cx='449' cy='148' r='22'/><text x='449' y='148'>A</text></g>"
-"  <g onclick=\"press('B')\"><circle class='k abxy-b' cx='405' cy='188' r='22'/><text x='405' y='188'>B</text></g>"
-"  <!-- - / + -->"
-"  <g onclick=\"press('Minus')\"><rect class='k kl' x='238' y='122' rx='10' width='34' height='24'/><text x='255' y='134' class='sm'>-</text></g>"
-"  <g onclick=\"press('Plus')\"><rect class='k kl' x='288' y='122' rx='10' width='34' height='24'/><text x='305' y='134' class='sm'>+</text></g>"
-"  <!-- sticks -->"
-"  <circle cx='200' cy='210' r='24' fill='#1a1f30' stroke='#59627d' stroke-width='3'/><circle cx='200' cy='210' r='12' fill='#2b334a'/>"
-"  <circle cx='330' cy='210' r='24' fill='#1a1f30' stroke='#59627d' stroke-width='3'/><circle cx='330' cy='210' r='12' fill='#2b334a'/>"
+"<div class='wrap'>"
+"<div class='screenBox'><img id='shot' src='/api/screen.bmp?ts=0' alt='screen'><p class='hint'>Screen (16:9) ? click to send touch.</p></div>"
+"<div class='ctrl'><h3>Controller</h3>"
+"<svg viewBox='0 0 520 320' width='520' style='max-width:100%;height:auto;display:block'>"
+"<defs><linearGradient id='bg' x1='0' x2='0' y1='0' y2='1'><stop offset='0%' stop-color='#4a5268'/><stop offset='100%' stop-color='#2a3142'/></linearGradient></defs>"
+"<!-- body -->"
+"<rect x='70' y='70' rx='50' ry='50' width='380' height='170' fill='url(#bg)' stroke='#6a748f' stroke-width='2'/>"
+"<rect x='95' y='85' rx='24' ry='24' width='330' height='140' fill='#1a2030' stroke='#3f4863'/>"
+"<!-- shoulders -->"
+"<g onclick=\"press('ZL')\"><path class='k' d='M95 42 h75 l10 24 h-100 z'/><text x='132' y='56' class='sm'>ZL</text></g>"
+"<g onclick=\"press('L')\"><rect class='k' x='185' y='40' rx='10' width='55' height='28'/><text x='212' y='54'>L</text></g>"
+"<g onclick=\"press('R')\"><rect class='k' x='280' y='40' rx='10' width='55' height='28'/><text x='308' y='54'>R</text></g>"
+"<g onclick=\"press('ZR')\"><path class='k' d='M350 42 h75 l15 24 h-100 z'/><text x='392' y='56' class='sm'>ZR</text></g>"
+"<!-- dpad -->"
+"<g onclick=\"press('Up')\"><rect class='k' x='150' y='110' rx='8' width='36' height='36'/><text x='168' y='128'>&#9650;</text></g>"
+"<g onclick=\"press('Left')\"><rect class='k' x='114' y='146' rx='8' width='36' height='36'/><text x='132' y='164'>&#9664;</text></g>"
+"<g onclick=\"press('Right')\"><rect class='k' x='186' y='146' rx='8' width='36' height='36'/><text x='204' y='164'>&#9654;</text></g>"
+"<g onclick=\"press('Down')\"><rect class='k' x='150' y='182' rx='8' width='36' height='36'/><text x='168' y='200'>&#9660;</text></g>"
+"<rect x='150' y='146' rx='6' width='36' height='36' fill='#262c42' stroke='#3f4863' stroke-width='2'/>"
+"<!-- abxy -->"
+"<g onclick=\"press('X')\"><circle class='k abxy-x' cx='372' cy='118' r='22'/><text x='372' y='118'>X</text></g>"
+"<g onclick=\"press('Y')\"><circle class='k abxy-y' cx='332' cy='154' r='22'/><text x='332' y='154'>Y</text></g>"
+"<g onclick=\"press('A')\"><circle class='k abxy-a' cx='412' cy='154' r='22'/><text x='412' y='154'>A</text></g>"
+"<g onclick=\"press('B')\"><circle class='k abxy-b' cx='372' cy='190' r='22'/><text x='372' y='190'>B</text></g>"
+"<!-- minus plus -->"
+"<g onclick=\"press('Minus')\"><rect class='k kl' x='238' y='126' rx='10' width='34' height='22'/><text x='255' y='137' class='sm'>-</text></g>"
+"<g onclick=\"press('Plus')\"><rect class='k kl' x='288' y='126' rx='10' width='34' height='22'/><text x='305' y='137' class='sm'>+</text></g>"
+"<!-- sticks -->"
+"<circle cx='250' cy='196' r='22' fill='#1a1f30' stroke='#59627d' stroke-width='3'/><circle cx='250' cy='196' r='10' fill='#2b334a'/>"
+"<circle cx='300' cy='196' r='22' fill='#1a1f30' stroke='#59627d' stroke-width='3'/><circle cx='300' cy='196' r='10' fill='#2b334a'/>"
 "</svg>"
-"<p class='hint'>Click a button on the controller to send input. Click the screenshot to send touch.</p>"
+"<p class='hint' style='text-align:center'>Click a button to send input.</p>"
 "</div></div>"
 "<script>"
 "const shot=document.getElementById('shot'); const st=document.getElementById('st');"
@@ -870,7 +877,7 @@ void transfer_server_capture_frame(TransferServer* s, const unsigned int* pixels
         }
     }
     s->frame_valid = true;
-    s->frame_stride = UI_WIDTH;
+    s->frame_stride = UI_WIDTH * 4; /* bytes */
     mutexUnlock(&s->frame_lock);
 }
 
@@ -934,18 +941,8 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
 
 void transfer_server_publish_frame(TransferServer* s, const Ui* ui) {
     if (!s || !ui || !ui->pixels) return;
-    mutexLock(&s->frame_lock);
-    size_t needed = (size_t)ui->stride * UI_HEIGHT;
-    if (!s->frame) {
-        s->frame = (u32*)malloc(needed);
-        s->frame_stride = ui->stride;
-    }
-    if (s->frame) {
-        memcpy(s->frame, ui->pixels, needed);
-        s->frame_stride = ui->stride;
-        s->frame_valid = true;
-    }
-    mutexUnlock(&s->frame_lock);
+    /* Store packed BGRA with consistent stride (bytes) */
+    transfer_server_capture_frame(s, ui->pixels, ui->stride / 4);
 }
 
 void transfer_server_push_button(TransferServer* s, uint64_t buttons) {
