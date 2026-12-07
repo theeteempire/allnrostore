@@ -320,6 +320,8 @@ static int g_repo_scroll;
 static bool g_network_ready;
 static TransferServer* g_transfer_server;
 static bool g_transfer_enabled = false;
+static bool g_show_transfer_panel = false;
+static int g_transfer_scroll = 0;
 static uint64_t g_remote_buttons_down = 0;
 static bool g_remote_touch_pending = false;
 static int g_remote_touch_x;
@@ -371,6 +373,7 @@ typedef enum {
     TCH_CATEGORY,
     TCH_FILTER,
     TCH_NAV_SETTINGS,
+    TCH_TRANSFER_TOGGLE,
     TCH_ITEM,
     TCH_ITEM_ACTION,
     TCH_SCROLLBAR,
@@ -2418,26 +2421,33 @@ static void draw_sidebar(Ui* ui) {
     ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
     ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
 
-    ui_text(ui, 14, 78, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
-    int y = 92;
+    /* Transfer/Port button (like Sync) above All */
+    {
+        const char* plabel = g_transfer_server ? "Port 7777: ON" : "Port 7777: OFF";
+        draw_sidebar_action(ui, 10, 66, SIDEBAR_WIDTH - 20, 30, plabel, g_show_transfer_panel,
+                            -1, TCH_TRANSFER_TOGGLE, 0);
+    }
+
+    ui_text(ui, 14, 104, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
+    int y = 116;
     draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
-                      g_filter == FILTER_ALL && g_category == CAT_ALL,
+                      g_filter == FILTER_ALL && g_category == CAT_ALL && !g_show_transfer_panel,
                       COLOR_ACCENT, TCH_FILTER, FILTER_ALL, SIDEBAR_NAV_ALL);
-    y += 42;
+    y += 38;
     draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
-                      g_filter == FILTER_UPDATES,
+                      g_filter == FILTER_UPDATES && !g_show_transfer_panel,
                       COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES, SIDEBAR_NAV_UPDATES);
-    y += 42;
+    y += 38;
     draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
-                      g_filter == FILTER_INSTALLED,
+                      g_filter == FILTER_INSTALLED && !g_show_transfer_panel,
                       COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED, SIDEBAR_NAV_INSTALLED);
-    y += 42;
+    y += 38;
     draw_sidebar_item(ui, y, "Available",
                       sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
-                      g_filter == FILTER_NOT_INSTALLED,
+                      g_filter == FILTER_NOT_INSTALLED && !g_show_transfer_panel,
                       COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED, SIDEBAR_NAV_AVAILABLE);
 
-    y += 40;
+    y += 30;
     ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
     y += 20;
     for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
@@ -2982,6 +2992,89 @@ static void draw_shop_content(Ui* ui) {
         if (search_focused)
             ui_rect_rounded_outline(ui, search_x - 2, 36, search_width + 4, 44, 22, 2, COLOR_ACCENT);
         touch_add(search_x, 38, search_width, 40, TCH_FOOTER_FIND, 0);
+    }
+
+    if (g_show_transfer_panel) {
+        /* Transfer panel in place of results list (no full page change). */
+        int px = CONTENT_X + 20;
+        int py = 112;
+        ui_text(ui, px, py, "LAN Transfer / File Transfer", 22, COLOR_TEXT);
+        py += 34;
+        char line[256];
+        if (g_transfer_server) {
+            TransferServerStatus st; transfer_server_get_status(g_transfer_server, &st);
+            uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
+            if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip)
+                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+            double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
+            snprintf(line, sizeof(line), "ON  http://%s:%u   |   %.2f MB/s   |   active: %d", ipbuf, (unsigned)st.port, mbps, st.active_transfers);
+            ui_text_truncated(ui, px, py, line, 14, COLOR_ACCENT, CONTENT_VIEW_WIDTH - 20);
+            py += 24;
+            ui_text(ui, px, py, "Web: / (Files/Transfer)  and  /remote (mouse = touch).  Server runs in background thread.", 11, COLOR_MUTED);
+            py += 28;
+
+            int up_count = 0, down_count = 0;
+            for (int i = 0; i < st.job_count; i++) { if (st.jobs[i].direction == 1) up_count++; else down_count++; }
+            snprintf(line, sizeof(line), "Files: %d download  |  %d upload  |  total bytes: %.2f MB", down_count, up_count, (double)st.bytes_sent / (1024.0*1024.0));
+            ui_text(ui, px, py, line, 12, COLOR_MUTED);
+            py += 26;
+
+            ui_rect_rounded(ui, px - 6, py, CONTENT_VIEW_WIDTH - 10, 24, 6, RGBA8(40,46,70,255));
+            ui_text(ui, px, py + 5, "Name", 11, COLOR_MUTED);
+            ui_text(ui, px + 360, py + 5, "Progress", 11, COLOR_MUTED);
+            ui_text(ui, px + 560, py + 5, "Speed / ETA", 11, COLOR_MUTED);
+            py += 30;
+
+            int row_h = 46;
+            int max_rows = (CONTENT_TOP + CONTENT_HEIGHT - py - 10) / row_h;
+            if (max_rows < 1) max_rows = 1;
+            int start = g_transfer_scroll;
+            if (start > st.job_count - 1) start = st.job_count - 1;
+            if (start < 0) start = 0;
+            for (int i = 0; i < max_rows; i++) {
+                int idx = start + i;
+                if (idx >= st.job_count) break;
+                TransferJobInfo* j = &st.jobs[idx];
+                int ry = py + i * row_h;
+                ui_rect_rounded(ui, px - 6, ry, CONTENT_VIEW_WIDTH - 10, row_h - 4, 8, COLOR_CARD);
+                const char* dir = j->direction == 1 ? "UP" : "DN";
+                u32 dc = j->direction == 1 ? COLOR_ACCENT_ALT : COLOR_ACCENT;
+                ui_text(ui, px, ry + 6, dir, 10, dc);
+                ui_text_truncated(ui, px + 28, ry + 6, j->name[0] ? j->name : "(none)", 13, COLOR_TEXT, 320);
+                float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : 0.0f;
+                if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+                int barw = 170; int barx = px + 360; int bary = ry + 10;
+                ui_rect_rounded(ui, barx, bary, barw, 10, 5, RGBA8(50,56,80,255));
+                if (barw * frac >= 2) ui_rect_rounded(ui, barx, bary, (int)(barw * frac), 10, 5, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT));
+                char prog[64];
+                if (j->bytes_total > 0) snprintf(prog, sizeof(prog), "%.1f%%  (%llu/%llu MB)", frac*100.0, (unsigned long long)(j->bytes_done/1048576),(unsigned long long)(j->bytes_total/1048576));
+                else snprintf(prog, sizeof(prog), "%llu MB", (unsigned long long)(j->bytes_done/1048576));
+                ui_text(ui, barx, bary + 14, prog, 10, COLOR_MUTED);
+
+                char sp[96];
+                double mbpsj = (double)j->bps / (1024.0*1024.0);
+                if (j->active && j->bps > 0 && j->bytes_total > j->bytes_done) {
+                    unsigned long long rem = (j->bytes_total - j->bytes_done);
+                    unsigned long long eta = rem / (unsigned long long)j->bps;
+                    snprintf(sp, sizeof(sp), "%.2f MB/s  ETA %llum%02llus", mbpsj, eta/60, eta%60);
+                } else if (j->done) snprintf(sp, sizeof(sp), "Done");
+                else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
+                else snprintf(sp, sizeof(sp), "%.2f MB/s", mbpsj);
+                ui_text(ui, px + 560, ry + 10, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED));
+            }
+            if (st.job_count == 0) {
+                ui_text(ui, px, py + 10, "No transfers yet. Open the web UI from a computer on the same network.", 14, COLOR_MUTED);
+                ui_text(ui, px, py + 34, "Tip: keep this app open while transferring. Files = /   Remote = /remote", 12, COLOR_MUTED);
+            }
+        } else {
+            ui_text(ui, px, py, "Server OFF (default, no performance impact).", 16, COLOR_MUTED);
+            py += 28;
+            ui_text(ui, px, py, "Press A here (or use Settings > LAN Transfer / Web) to start port 7777.", 13, COLOR_TEXT);
+            py += 22;
+            ui_text(ui, px, py, "When ON: file transfer web UI works on LAN without internet, in background thread.", 12, COLOR_MUTED);
+        }
+        draw_footer_chips(ui);
+        return;
     }
 
     if (!g_manifest.count) {
@@ -6844,6 +6937,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     const int visible = visible_count();
     switch (region->kind) {
         case TCH_CATEGORY:
+            g_show_transfer_panel = false;
             sidebar_set_focus(SIDEBAR_NAV_CATEGORY_FIRST + (region->index - CAT_SYSTEM));
             g_category = region->index;
             g_filter = FILTER_ALL;
@@ -6857,6 +6951,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         case TCH_FILTER:
             if (region->index < FILTER_ALL || region->index > FILTER_NOT_INSTALLED)
                 return true;
+            g_show_transfer_panel = false;
             sidebar_set_focus(region->index); /* FILTER_* aligns with SIDEBAR_NAV_* */
             g_filter = region->index;
             g_category = CAT_ALL;
@@ -6938,6 +7033,11 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
                 request_delete_package(package);
             return true;
         }
+        case TCH_TRANSFER_TOGGLE:
+            g_show_transfer_panel = !g_show_transfer_panel;
+            if (g_show_transfer_panel) set_status("Transfer panel (port 7777). A: toggle server.");
+            draw_shop(g_ui);
+            return true;
         case TCH_FOOTER_SYNC:
             sidebar_set_focus(SIDEBAR_NAV_SYNC);
             catalog_sync_request();
@@ -7773,6 +7873,34 @@ int main(int argc, char** argv) {
                 g_ignore_b = false;
             }
         }
+        if (g_show_transfer_panel) {
+            bool tchanged = false;
+            if ((b_down && !swallow_b) || key_exit) {
+                g_show_transfer_panel = false;
+                g_ignore_b = true;
+                draw_shop(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            if ((down & HidNpadButton_A) || key_accept) {
+                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
+                else { char terr[128]={0}; if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0) set_status("Transfer server started on port 7777."); else set_status("Transfer server: %s", terr); }
+                tchanged = true;
+            }
+            if ((down & HidNpadButton_Up) || key_up) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
+            if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
+            if ((down & HidNpadButton_X) || key_refresh) { /* refresh */ tchanged = true; }
+            if (tchanged) { draw_shop(&ui); memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys)); continue; }
+            /* periodic refresh so speed/progress updates without user input */
+            static u64 last_panel_redraw = 0;
+            if (now_tick - last_panel_redraw > armNsToTicks(500000000ULL)) {
+                last_panel_redraw = now_tick;
+                draw_shop(&ui);
+            }
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
+        }
+
         if ((b_down && !swallow_b) || key_exit)
             break;
 

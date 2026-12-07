@@ -7,6 +7,20 @@
 
 #include "ui.h"
 
+#define TS_MAX_JOBS 24
+
+typedef struct {
+    char name[128];
+    char path[512];
+    unsigned long long bytes_done;
+    unsigned long long bytes_total;
+    unsigned long long bps;
+    int direction; /* 0=download(from switch), 1=upload(to switch) */
+    int active;
+    int done;
+    int failed;
+} TransferJobInfo;
+
 typedef struct {
     bool running;
     bool listening;
@@ -19,6 +33,9 @@ typedef struct {
     volatile uint64_t bytes_recv;
     volatile uint64_t speed_bps;
     volatile int active_transfers;
+
+    int job_count;
+    TransferJobInfo jobs[TS_MAX_JOBS];
 } TransferServerStatus;
 
 typedef struct TransferServer TransferServer;

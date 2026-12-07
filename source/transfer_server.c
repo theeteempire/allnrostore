@@ -30,6 +30,20 @@ typedef struct {
     bool valid;
 } InputEvent;
 
+typedef struct {
+    char name[128];
+    char path[512];
+    uint64_t bytes_done;
+    uint64_t bytes_total;
+    uint64_t bps;
+    uint64_t window_bytes;
+    u64 window_tick;
+    int direction; /* 0=download, 1=upload */
+    int active;
+    int done;
+    int failed;
+} Job;
+
 struct TransferServer {
     volatile bool running;
     volatile bool listening;
@@ -60,6 +74,10 @@ struct TransferServer {
     InputEvent input[32];
     int input_head;
     int input_tail;
+
+    Mutex jobs_lock;
+    Job jobs[TS_MAX_JOBS];
+    int job_count;
 };
 
 static void set_err(char* err, size_t err_size, const char* fmt, ...) {
@@ -99,6 +117,64 @@ static void ts_account(size_t n) {
         g_ts_bytes_window = 0;
         g_ts_last_tick = now;
     }
+}
+
+static void job_update(Job* j, size_t n) {
+    j->bytes_done += (uint64_t)n;
+    j->window_bytes += (uint64_t)n;
+    u64 now = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
+    if (!j->window_tick) { j->window_tick = now; return; }
+    u64 dt = now - j->window_tick;
+    if (dt >= freq) {
+        j->bps = (j->window_bytes * freq) / dt;
+        j->window_bytes = 0;
+        j->window_tick = now;
+    }
+}
+
+static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int direction) {
+    mutexLock(&s->jobs_lock);
+    /* reuse slot: remove oldest done if full */
+    if (s->job_count >= TS_MAX_JOBS) {
+        int idx = -1;
+        for (int i = 0; i < s->job_count; i++) { if (!s->jobs[i].active) { idx = i; break; } }
+        if (idx < 0) idx = 0;
+        memmove(&s->jobs[idx], &s->jobs[idx+1], (size_t)(s->job_count - idx - 1) * sizeof(Job));
+        s->job_count--;
+    }
+    Job* j = &s->jobs[s->job_count++];
+    memset(j, 0, sizeof(*j));
+    const char* name = strrchr(path, '/'); name = name ? name + 1 : path;
+    snprintf(j->name, sizeof(j->name), "%s", name);
+    snprintf(j->path, sizeof(j->path), "%s", path);
+    j->bytes_total = total;
+    j->direction = direction;
+    j->active = 1;
+    mutexUnlock(&s->jobs_lock);
+    return j;
+}
+
+static void job_finish(TransferServer* s, const char* path, int failed) {
+    mutexLock(&s->jobs_lock);
+    for (int i = s->job_count - 1; i >= 0; i--) {
+        if (s->jobs[i].active && strcmp(s->jobs[i].path, path) == 0) {
+            s->jobs[i].active = 0;
+            s->jobs[i].done = !failed;
+            s->jobs[i].failed = failed ? 1 : 0;
+            if (s->jobs[i].bps == 0 && s->jobs[i].bytes_done > 0) s->jobs[i].bps = g_ts_bps;
+            break;
+        }
+    }
+    mutexUnlock(&s->jobs_lock);
+}
+
+static void job_add_bytes(TransferServer* s, const char* path, size_t n) {
+    mutexLock(&s->jobs_lock);
+    for (int i = s->job_count - 1; i >= 0; i--) {
+        if (s->jobs[i].active && strcmp(s->jobs[i].path, path) == 0) { job_update(&s->jobs[i], n); break; }
+    }
+    mutexUnlock(&s->jobs_lock);
 }
 
 static int send_all(int fd, const void* buf, size_t len) {
@@ -371,7 +447,7 @@ static long header_content_length(const char* headers) {
     return strtol(p + 1, NULL, 10);
 }
 
-static void handle_ul(int fd, const char* url_path, char* headers, size_t hdr_len, char* body_start) {
+static void handle_ul(TransferServer* s, int fd, const char* url_path, char* headers, size_t hdr_len, char* body_start) {
     /* /ul/<path>?offset=N */
     const char* p = url_path + 3; /* skip /ul */
     char path_enc[TS_MAX_PATH] = {0};
@@ -394,6 +470,7 @@ static void handle_ul(int fd, const char* url_path, char* headers, size_t hdr_le
     if (!f) f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     if (offset > 0) fseek(f, offset, SEEK_SET);
+    job_begin(s, fs, (uint64_t)clen, 1);
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
@@ -401,6 +478,8 @@ static void handle_ul(int fd, const char* url_path, char* headers, size_t hdr_le
         size_t take = already > (size_t)remaining ? (size_t)remaining : already;
         fwrite(body_start, 1, take, f);
         remaining -= (long)take;
+        ts_account(take);
+        job_add_bytes(s, fs, take);
     }
     char buf[TS_RECV_BUF];
     while (remaining > 0) {
@@ -410,15 +489,17 @@ static void handle_ul(int fd, const char* url_path, char* headers, size_t hdr_le
         fwrite(buf, 1, (size_t)n, f);
         remaining -= (long)n;
         ts_account((size_t)n);
+        job_add_bytes(s, fs, (size_t)n);
     }
     fclose(f);
-    if (remaining != 0) { send_json_error(fd, 500, "incomplete"); return; }
+    if (remaining != 0) { job_finish(s, fs, 1); send_json_error(fd, 500, "incomplete"); return; }
+    job_finish(s, fs, 0);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"written\":%ld}", clen);
     send_simple(fd, 200, "OK", "application/json", resp);
 }
 
-static void handle_dl(int fd, const char* url_path) {
+static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     const char* p = url_path + 3; /* /dl */
     char path_enc[TS_MAX_PATH] = {0};
     const char* q = strchr(p, '?');
@@ -436,11 +517,15 @@ static void handle_dl(int fd, const char* url_path) {
     const char* name = strrchr(fs, '/'); name = name ? name + 1 : fs;
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
              (unsigned long long)st.st_size, name);
+    job_begin(s, fs, (uint64_t)st.st_size, 0);
     char buf[TS_RECV_BUF];
     size_t n;
+    int failed = 0;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (send_all(fd, buf, n) != 0) break;
+        if (send_all(fd, buf, n) != 0) { failed = 1; break; }
+        job_add_bytes(s, fs, n);
     }
+    job_finish(s, fs, failed);
     fclose(f);
 }
 
@@ -584,8 +669,8 @@ static void handle_client(TransferServer* s, int fd) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
         return;
     }
-    if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(fd, path); return; }
-    if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(fd, path, buf, hdr_len, body); return; }
+    if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(s, fd, path); return; }
+    if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(s, fd, path, buf, hdr_len, body); return; }
     if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
         uint64_t free_bytes = 0;
         char b[384];
@@ -643,6 +728,7 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
     mutexInit(&s->lock);
     mutexInit(&s->frame_lock);
     mutexInit(&s->input_lock);
+    mutexInit(&s->jobs_lock);
     s->port = port ? port : 8181;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -704,8 +790,23 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     snprintf(out->last_error, sizeof(out->last_error), "%s", s->last_error);
     out->bytes_sent = s->bytes_sent;
     out->bytes_recv = s->bytes_recv;
-    out->speed_bps = s->speed_bps;
+    out->speed_bps = (uint64_t)g_ts_bps;
     out->active_transfers = s->active_transfers;
+    mutexLock(&s->jobs_lock);
+    out->job_count = s->job_count;
+    if (out->job_count > TS_MAX_JOBS) out->job_count = TS_MAX_JOBS;
+    for (int i = 0; i < out->job_count; i++) {
+        snprintf(out->jobs[i].name, sizeof(out->jobs[i].name), "%s", s->jobs[i].name);
+        snprintf(out->jobs[i].path, sizeof(out->jobs[i].path), "%s", s->jobs[i].path);
+        out->jobs[i].bytes_done = s->jobs[i].bytes_done;
+        out->jobs[i].bytes_total = s->jobs[i].bytes_total;
+        out->jobs[i].bps = s->jobs[i].bps;
+        out->jobs[i].direction = s->jobs[i].direction;
+        out->jobs[i].active = s->jobs[i].active;
+        out->jobs[i].done = s->jobs[i].done;
+        out->jobs[i].failed = s->jobs[i].failed;
+    }
+    mutexUnlock(&s->jobs_lock);
 }
 
 void transfer_server_publish_frame(TransferServer* s, const Ui* ui) {
