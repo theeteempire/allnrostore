@@ -3096,8 +3096,13 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, graph_x + 210, graph_y - 4, curdl, 9, RGBA8(140, 180, 255, 255));
         ui_text(ui, graph_x + 310, graph_y - 4, curup, 9, RGBA8(255, 180, 140, 255));
 
+        /* Performance factors list */
+        int perf_y = graph_y + graph_h + 2;
+        ui_text(ui, px, perf_y, "Perf:", 9, COLOR_MUTED);
+        ui_text_truncated(ui, px + 34, perf_y, "Remote=on-demand  |  Buffer=128KB  |  TCP_NODELAY=on  |  Stats=batch 256KB  |  SD/WiFi affect speed", 9, RGBA8(150,160,185,255), panel_w - 60);
+
         /* Transfers section (acts as live list + history/log) */
-        int ly = graph_y + graph_h + 14;
+        int ly = graph_y + graph_h + 18;
         ui_text(ui, px, ly, "Transfers / Log", 16, COLOR_TEXT);
         ui_text(ui, px + 150, ly + 3, "(uploads + downloads)", 10, COLOR_MUTED);
         ly += 24;
