@@ -20,7 +20,7 @@
 #include <sys/statvfs.h>
 
 #define TS_MAX_CLIENTS 4
-#define TS_RECV_BUF 131072
+#define TS_RECV_BUF 262144
 #define TS_MAX_PATH 768
 #define TS_MAX_HDR 8192
 
@@ -570,18 +570,18 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (!f) f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     if (offset > 0) fseek(f, offset, SEEK_SET);
-    uint64_t known_total = total_size > 0 ? (uint64_t)total_size : (uint64_t)(offset + clen);
-    Job* job = job_begin(s, fs, known_total, 1);
+    uint64_t known_total = total_size > 0 ? (uint64_t)total_size : 0;
+    uint64_t chunk_end = (uint64_t)offset + (uint64_t)clen;
+    Job* job = job_begin(s, fs, known_total ? known_total : chunk_end, 1);
     if (job) {
-        if (known_total > job->bytes_total) job->bytes_total = known_total;
-        /* Only reset on a true fresh single-stream upload (offset 0 and no bytes yet / new job).
-         * For parallel chunked uploads, offset 0 may arrive after other chunks. */
-        if (offset == 0 && (job->bytes_done == 0 || job->done || (job->bytes_total > 0 && job->bytes_done >= job->bytes_total))) {
+        if (known_total > 0 && known_total >= job->bytes_total) job->bytes_total = known_total;
+        else if (known_total == 0 && chunk_end > job->bytes_total) job->bytes_total = chunk_end; /* unknown total, grow */
+        /* reset only for a true fresh start */
+        if (offset == 0 && (job->bytes_done == 0 || job->done || (job->bytes_total > 0 && job->bytes_done >= job->bytes_total && known_total > 0))) {
             job->bytes_done = 0;
             job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
         }
         job->done = 0; job->failed = 0; job->active = 1;
-        /* never rewind bytes_done for parallel chunks */
     }
 
     size_t already = hdr_len - (size_t)(body_start - headers);
@@ -603,7 +603,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         fwrite(buf, 1, (size_t)n, f);
         remaining -= (long)n;
         pending += (size_t)n;
-        if (pending >= 262144) {
+        if (pending >= 524288) {
             ts_account_up(pending);
             job_add_bytes(s, fs, pending, 1);
             pending = 0;
@@ -659,7 +659,7 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     while ((n = fread(buf, 1, TS_RECV_BUF, f)) > 0) {
         if (send_all(fd, buf, n) != 0) { failed = 1; break; }
         pending += n;
-        if (pending >= 262144) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
+        if (pending >= 524288) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
     }
     if (pending > 0) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); }
     job_finish(s, fs, failed);
@@ -904,7 +904,7 @@ static void server_thread(void* arg) {
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        int sb = 256 * 1024;
+        int sb = 512 * 1024;
         setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
         setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
         s->active_transfers++;
