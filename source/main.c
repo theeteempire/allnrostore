@@ -60,6 +60,12 @@
 #define README_DIR CACHE_DIR "/readme"
 #define SETTINGS_PATH BREWSTORE_ROOT "/settings.json"
 #define SHORTCUTS_PATH "sdmc:/switch/shortcuts.txt"
+/* hbMenu lists every /switch subfolder as a folder tile and has no hide
+ * option, so each app keeps the standard layout /switch/<name>/<name>.nro with
+ * its data next to it. The self-update still targets the file that was really
+ * launched. */
+#define SELF_NRO_PATH "sdmc:/switch/allnrostore/allnrostore.nro"
+#define LEGACY_SELF_NRO_PATH_2 "sdmc:/switch/sw2store/sw2store.nro"
 #define DEFAULT_REPO_URL "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
 #define LEGACY_DEFAULT_REPO_URL_2 "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
 #define LEGACY_DEFAULT_REPO_URL "https://raw.githubusercontent.com/HerXayah/brewstore-repo/main/catalog.json"
@@ -274,13 +280,16 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.0.0-alpha.1"
+#define APP_VERSION "3.0.2"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
 static char g_self_update_version[64];
 static char g_self_update_asset[128];
+/* Real path of the .nro currently running. Self-update and relaunch always
+ * target this file, so updates follow the app wherever the user keeps it. */
+static char g_self_nro_path[MAX_NRO_PATH] = SELF_NRO_PATH;
 static bool self_update_prompt_seen_for(const char* version) {
     char path[768];
     snprintf(path, sizeof(path), "%s/seen_self_update.txt", BREWSTORE_ROOT);
@@ -825,6 +834,30 @@ static void log_close(void) {
 
 static void log_status_failure(const char* action, const char* detail) {
     log_event("FAIL %s: %s", action, detail && detail[0] ? detail : "unknown error");
+}
+
+/* --- Self NRO location -------------------------------------------------- */
+static void self_nro_set_path(const char* path) {
+    if (!path || strncmp(path, "sdmc:/", 6) != 0 || !ends_with_ci(path, ".nro"))
+        return;
+    snprintf(g_self_nro_path, sizeof(g_self_nro_path), "%s", path);
+}
+
+static void self_nro_detect(int argc, char** argv) {
+    if (argc > 0 && argv && argv[0] && argv[0][0])
+        self_nro_set_path(argv[0]);
+    if (access(g_self_nro_path, F_OK) == 0)
+        return;
+    static const char* const candidates[] = {
+        SELF_NRO_PATH, LEGACY_SELF_NRO_PATH_2
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], F_OK) == 0) {
+            self_nro_set_path(candidates[i]);
+            return;
+        }
+    }
+    self_nro_set_path(SELF_NRO_PATH);
 }
 
 static void clear_logs(void) {
@@ -3418,8 +3451,15 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    const char* target = "sdmc:/switch/allnrostore/allnrostore.nro";
-    path_mkdirs("sdmc:/switch/allnrostore");
+    const char* target = g_self_nro_path[0] ? g_self_nro_path : SELF_NRO_PATH;
+    /* Create the app folder when the running NRO lives in one. */
+    char parent[MAX_NRO_PATH];
+    snprintf(parent, sizeof(parent), "%s", target);
+    char* slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        path_mkdirs(parent);
+    }
     /* Write to temp then rename for safety. */
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", target);
@@ -3614,9 +3654,11 @@ static void perform_confirm(void) {
     if (g_confirm_action == CONFIRM_RESTART_SELF_UPDATE) {
         g_confirm_action = CONFIRM_NONE;
         {
-            const char* self = "sdmc:/switch/allnrostore/allnrostore.nro";
+            const char* self = g_self_nro_path[0] ? g_self_nro_path : SELF_NRO_PATH;
+            char self_args[MAX_NRO_PATH + 8];
+            snprintf(self_args, sizeof(self_args), "\"%s\"", self);
             if (access(self, F_OK) == 0)
-                envSetNextLoad(self, "\"sdmc:/switch/allnrostore/allnrostore.nro\"");
+                envSetNextLoad(self, self_args);
         }
         g_quit = true;
         return;
@@ -6516,12 +6558,11 @@ static void migrate_brewstore_root(void) {
     migrate_one_root(LEGACY_BREWSTORE_ROOT);
     migrate_one_root(LEGACY_BREWSTORE_ROOT_2);
 
-    /* Migrate old NRO location to new location. */
-    const char* old_nro = "sdmc:/switch/sw2store/sw2store.nro";
-    const char* new_nro = "sdmc:/switch/allnrostore/allnrostore.nro";
-    if (access(new_nro, F_OK) != 0 && access(old_nro, F_OK) == 0) {
+    /* Migrate the old sw2store NRO into the current canonical folder. */
+    const char* old_nro = LEGACY_SELF_NRO_PATH_2;
+    if (access(SELF_NRO_PATH, F_OK) != 0 && access(old_nro, F_OK) == 0) {
         path_mkdirs("sdmc:/switch/allnrostore");
-        rename(old_nro, new_nro);
+        rename(old_nro, SELF_NRO_PATH);
     }
 }
 
@@ -7037,7 +7078,7 @@ static void start_state_scan_async(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char** argv) {
     Ui ui;
     char error[256] = {0};
     if (ui_init(&ui, error, sizeof(error)) != 0)
@@ -7053,6 +7094,7 @@ int main(void) {
     hidInitializeTouchScreen();
     g_pad = &pad;
 
+    self_nro_detect(argc, argv);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
     path_mkdirs(CACHE_DIR);
