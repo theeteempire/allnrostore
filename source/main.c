@@ -2988,89 +2988,128 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (g_show_transfer_panel) {
-        /* Transfer panel (SW2Transfer-like layout) */
-        int px = CONTENT_X + 20;
-        int py = 96;
-        ui_text(ui, px, py, "Transfer", 28, COLOR_TEXT);
-        ui_fill_gradient(ui, px, py + 40, 46, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        /* Transfer panel (SW2Transfer-style, but inside app as a window/panel). */
+        const int panel_x = CONTENT_X + 14;
+        const int panel_y = 92;
+        const int panel_w = CONTENT_VIEW_WIDTH - 28;
+        const int panel_h = CONTENT_TOP + CONTENT_HEIGHT - panel_y - 10;
+        ui_rect_rounded(ui, panel_x, panel_y, panel_w, panel_h, 16, RGBA8(24, 28, 46, 255));
+        ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 16, 1, RGBA8(58, 68, 98, 220));
+
+        int px = panel_x + 18;
+        int py = panel_y + 16;
+        ui_text(ui, px, py, "Transfer Port", 28, COLOR_TEXT);
+        ui_text(ui, px + 210, py + 8, "All NRO Store", 12, COLOR_MUTED);
+        ui_fill_gradient(ui, px, py + 38, 54, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
 
         TransferServerStatus st;
         memset(&st, 0, sizeof(st));
         uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
         if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip)
             snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+        if (g_transfer_server) transfer_server_get_status(g_transfer_server, &st);
 
         char line[320];
-        if (g_transfer_server) transfer_server_get_status(g_transfer_server, &st);
-        double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
+        /* URL pill */
         snprintf(line, sizeof(line), "http://%s:%u", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
-        ui_text(ui, px, py + 56, line, 16, COLOR_ACCENT);
+        int urlw = ui_text_width(ui, line, 15) + 28;
+        if (urlw < 260) urlw = 260;
+        ui_rect_rounded(ui, px, py + 54, urlw, 34, 10, RGBA8(36, 44, 72, 255));
+        ui_rect_rounded_outline(ui, px, py + 54, urlw, 34, 10, 1, RGBA8(90, 110, 170, 180));
+        ui_text(ui, px + 12, py + 62, line, 15, RGBA8(138, 180, 255, 255));
 
-        snprintf(line, sizeof(line), "%s  |  %.2f MB/s  |  active: %d", g_transfer_server ? "Port open" : "Port closed", mbps, st.active_transfers);
-        ui_text(ui, px, py + 80, line, 13, g_transfer_server ? COLOR_GREEN : COLOR_RED);
+        /* status pill */
+        const char* sttxt = g_transfer_server ? "OPEN" : "OFF";
+        u32 stc = g_transfer_server ? COLOR_GREEN : COLOR_RED;
+        ui_rect_rounded(ui, px + urlw + 12, py + 56, 72, 30, 15, RGBA8(34, 50, 44, 255));
+        ui_text(ui, px + urlw + 30, py + 63, sttxt, 12, stc);
 
+        /* stats */
+        double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
         int up_count = 0, down_count = 0, done_count = 0;
         for (int i = 0; i < st.job_count; i++) { if (st.jobs[i].direction == 1) up_count++; else down_count++; if (st.jobs[i].done) done_count++; }
-        snprintf(line, sizeof(line), "Transfers  |  down: %d  up: %d  done: %d  |  total: %.2f MB", down_count, up_count, done_count, (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
-        ui_text(ui, px, py + 102, line, 12, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%.2f MB/s", mbps);
+        ui_text(ui, px, py + 100, "Speed", 10, COLOR_MUTED);
+        ui_text(ui, px, py + 114, line, 16, COLOR_TEXT);
+        snprintf(line, sizeof(line), "%d", st.active_transfers);
+        ui_text(ui, px + 140, py + 100, "Active", 10, COLOR_MUTED);
+        ui_text(ui, px + 140, py + 114, line, 16, COLOR_TEXT);
+        snprintf(line, sizeof(line), "%d / %d", down_count, up_count);
+        ui_text(ui, px + 240, py + 100, "Down / Up", 10, COLOR_MUTED);
+        ui_text(ui, px + 240, py + 114, line, 16, COLOR_TEXT);
+        snprintf(line, sizeof(line), "%.1f MB", (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
+        ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
+        ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
+        ui_text(ui, px + 470, py + 114, "B: close", 11, COLOR_MUTED);
 
-        int ly = py + 132;
-        ui_rect_rounded(ui, px - 6, ly, CONTENT_VIEW_WIDTH - 10, 26, 6, RGBA8(40,46,70,255));
-        ui_text(ui, px, ly + 7, "File", 11, COLOR_MUTED);
-        ui_text(ui, px + 340, ly + 7, "Progress", 11, COLOR_MUTED);
-        ui_text(ui, px + 560, ly + 7, "Speed / Remaining", 11, COLOR_MUTED);
-        ly += 34;
+        /* Transfers section */
+        int ly = py + 148;
+        ui_text(ui, px, ly, "Transfers", 16, COLOR_TEXT);
+        ui_text(ui, px + 100, ly + 3, "(live)", 10, COLOR_MUTED);
+        ly += 24;
+        ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
+        ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
+        ui_text(ui, px + 360, ly + 6, "Progress", 10, COLOR_MUTED);
+        ui_text(ui, px + 590, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
+        ly += 30;
 
-        int row_h = 52;
-        int max_rows = (CONTENT_TOP + CONTENT_HEIGHT - ly - 8) / row_h;
+        int row_h = 54;
+        int max_rows = (panel_y + panel_h - ly - 10) / row_h;
         if (max_rows < 1) max_rows = 1;
-        int start = g_transfer_scroll;
-        if (start > st.job_count - max_rows) start = st.job_count - max_rows;
-        if (start < 0) start = 0;
+        int tstart = g_transfer_scroll;
+        if (tstart > st.job_count - max_rows) tstart = st.job_count - max_rows;
+        if (tstart < 0) tstart = 0;
 
         if (st.job_count == 0) {
-            ui_rect_rounded(ui, px - 6, ly, CONTENT_VIEW_WIDTH - 10, 72, 10, COLOR_CARD);
-            ui_text(ui, px + 10, ly + 14, "No transfers yet.", 16, COLOR_TEXT);
-            ui_text(ui, px + 10, ly + 40, "Open the web page on your computer: Files or Remote View. Keep this app open.", 12, COLOR_MUTED);
+            ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 96, 12, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ly, panel_w - 28, 96, 12, 1, RGBA8(62, 72, 100, 160));
+            ui_text(ui, px + 14, ly + 16, "No transfers yet", 18, COLOR_TEXT);
+            ui_text(ui, px + 14, ly + 44, "Open the web page from your computer on the same network.", 12, COLOR_MUTED);
+            snprintf(line, sizeof(line), "Files: http://%s:%u/    Remote: http://%s:%u/remote", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u, ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
+            ui_text_truncated(ui, px + 14, ly + 66, line, 12, RGBA8(138, 180, 255, 255), panel_w - 60);
         }
 
         for (int i = 0; i < max_rows; i++) {
-            int idx = start + i;
+            int idx = tstart + i;
             if (idx >= st.job_count) break;
             TransferJobInfo* j = &st.jobs[idx];
             int ry = ly + i * row_h;
-            ui_rect_rounded(ui, px - 6, ry, CONTENT_VIEW_WIDTH - 10, row_h - 6, 10, COLOR_CARD);
-            ui_rect_rounded_outline(ui, px - 6, ry, CONTENT_VIEW_WIDTH - 10, row_h - 6, 10, 1, RGBA8(52, 62, 90, 160));
+            ui_rect_rounded(ui, px - 4, ry, panel_w - 28, row_h - 6, 10, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ry, panel_w - 28, row_h - 6, 10, 1, RGBA8(58, 68, 96, 170));
 
-            const char* dir = j->direction == 1 ? "UP" : "DN";
-            u32 dc = j->direction == 1 ? RGBA8(255, 180, 90, 255) : RGBA8(120, 200, 255, 255);
-            ui_text(ui, px, ry + 8, dir, 10, dc);
-            ui_text_truncated(ui, px + 30, ry + 6, j->name[0] ? j->name : "(file)", 14, COLOR_TEXT, 300);
-            char sizeinfo[64];
+            const char* dir = j->direction == 1 ? "UP" : "DOWN";
+            u32 dc = j->direction == 1 ? RGBA8(255, 190, 110, 255) : RGBA8(120, 200, 255, 255);
+            ui_rect_rounded(ui, px + 4, ry + 8, 44, 18, 6, RGBA8(48, 56, 84, 255));
+            ui_text(ui, px + 8, ry + 11, dir, 9, dc);
+            ui_text_truncated(ui, px + 56, ry + 7, j->name[0] ? j->name : "(file)", 13, COLOR_TEXT, 290);
+            char sizeinfo[80];
             if (j->bytes_total > 0) snprintf(sizeinfo, sizeof(sizeinfo), "%llu / %llu MB", (unsigned long long)(j->bytes_done/1048576),(unsigned long long)(j->bytes_total/1048576));
             else snprintf(sizeinfo, sizeof(sizeinfo), "%llu MB", (unsigned long long)(j->bytes_done/1048576));
-            ui_text(ui, px + 30, ry + 28, sizeinfo, 10, COLOR_MUTED);
+            ui_text(ui, px + 56, ry + 28, sizeinfo, 10, COLOR_MUTED);
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
             if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-            int barw = 190; int barx = px + 340; int bary = ry + 18;
+            int barw = 200; int barx = px + 360; int bary = ry + 18;
             ui_rect_rounded(ui, barx, bary, barw, 12, 6, RGBA8(50,56,80,255));
-            if ((int)(barw * frac) >= 2) ui_rect_rounded(ui, barx, bary, (int)(barw * frac), 12, 6, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT));
+            if ((int)(barw * frac) >= 2)
+                ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 12, 6,
+                                 j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT),
+                                 j->failed ? COLOR_RED : (j->done ? RGBA8(120, 220, 160, 255) : COLOR_ACCENT_ALT));
             char pct[32]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
-            ui_text(ui, barx + barw + 8, bary + 1, pct, 11, COLOR_TEXT);
+            ui_text(ui, barx + barw + 10, bary - 1, pct, 11, COLOR_TEXT);
 
             char sp[96];
             double mbpsj = (double)j->bps / (1024.0*1024.0);
             if (j->active && j->bps > 0 && j->bytes_total > j->bytes_done) {
                 unsigned long long rem = (j->bytes_total - j->bytes_done);
                 unsigned long long eta = rem / (unsigned long long)j->bps;
-                snprintf(sp, sizeof(sp), "%.2f MB/s   %llum %02llus left", mbpsj, eta/60, eta%60);
+                snprintf(sp, sizeof(sp), "%.2f MB/s  |  %llum %02llus left", mbpsj, eta/60, eta%60);
             } else if (j->active) {
                 snprintf(sp, sizeof(sp), "%.2f MB/s", mbpsj);
-            } else if (j->done) snprintf(sp, sizeof(sp), "Done");
+            } else if (j->done) snprintf(sp, sizeof(sp), "Completed");
             else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
-            else snprintf(sp, sizeof(sp), "-");
-            ui_text(ui, px + 560, ry + 18, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED));
+            else snprintf(sp, sizeof(sp), "Waiting");
+            ui_text(ui, px + 590, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED));
         }
 
         draw_footer_chips(ui);
@@ -6903,8 +6942,8 @@ static void activate_sidebar_index(int index) {
         return;
     }
     if (index == SIDEBAR_NAV_SYNC) {
-        g_show_transfer_panel = !g_show_transfer_panel;
-        if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open.");
+        g_show_transfer_panel = true;
+        set_status("Transfer panel. Port 7777 is open. (B to close)");
         draw_shop(g_ui);
         return;
     }
@@ -7034,14 +7073,14 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             return true;
         }
         case TCH_TRANSFER_TOGGLE:
-            g_show_transfer_panel = !g_show_transfer_panel;
-            if (g_show_transfer_panel) set_status("Transfer panel (port 7777). A: toggle server.");
+            g_show_transfer_panel = true;
+            set_status("Transfer panel. Port 7777 is open. (B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_SYNC:
             /* Repurposed: Transfer port (keeps same button place). */
-            g_show_transfer_panel = !g_show_transfer_panel;
-            if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open.");
+            g_show_transfer_panel = true;
+            set_status("Transfer panel. Port 7777 is open. (B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -7881,14 +7920,12 @@ int main(int argc, char** argv) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
             }
-            if ((down & HidNpadButton_A) || key_accept) {
-                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
-                else { char terr[128]={0}; if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0) set_status("Transfer server started on port 7777."); else set_status("Transfer server: %s", terr); }
+            /* A does NOT close the panel (only B closes). A/X refreshes status. */
+            if ((down & HidNpadButton_A) || key_accept || (down & HidNpadButton_X) || key_refresh) {
                 tchanged = true;
             }
             if ((down & HidNpadButton_Up) || key_up) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
             if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
-            if ((down & HidNpadButton_X) || key_refresh) { /* refresh */ tchanged = true; }
             if (tchanged) { draw_shop(&ui); memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys)); continue; }
             /* periodic refresh so speed/progress updates without user input */
             static u64 last_panel_redraw = 0;
