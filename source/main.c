@@ -319,8 +319,11 @@ static int g_repo_selected;
 static int g_repo_scroll;
 static bool g_network_ready;
 static TransferServer* g_transfer_server;
-static bool g_transfer_enabled = true;
+static bool g_transfer_enabled = false;
 static uint64_t g_remote_buttons_down = 0;
+static bool g_remote_touch_pending = false;
+static int g_remote_touch_x;
+static int g_remote_touch_y;
 static float g_auto_sync_elapsed_ms = 0.0f;
 static char g_status[256];
 static char g_manifest_error[256];
@@ -483,6 +486,15 @@ static bool touch_started_in_list(void) {
 }
 
 static bool touch_poll(int* x, int* y) {
+    /* Remote view click -> tap (from web UI). */
+    if (g_remote_touch_pending) {
+        g_remote_touch_pending = false;
+        if (x) *x = g_remote_touch_x;
+        if (y) *y = g_remote_touch_y;
+        /* mark as handled tap by returning true with coordinates; caller will
+         * resolve hit-test normally. */
+        return true;
+    }
     /* Read every queued sample so a second finger is noticed. Using only one
      * state hid multi-touch completely, which let a resting thumb be treated
      * as a fresh tap on whatever control it happened to cover. */
@@ -7236,6 +7248,8 @@ int main(int argc, char** argv) {
     nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
+    /* Transfer server is off by default to avoid any performance impact.
+     * Enable from Settings > LAN Transfer / Web. */
     if (g_transfer_enabled) {
         char terr[128] = {0};
         if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
@@ -7282,11 +7296,13 @@ int main(int argc, char** argv) {
             uint64_t rbtn = 0; int rtx=0,rty=0; bool rtap=false;
             while (transfer_server_poll_input(g_transfer_server, &rbtn, &rtx, &rty, &rtap)) {
                 if (rbtn) {
-                    /* inject as a one-frame down event by synthesizing through a
-                     * small pending mask consumed below */
                     g_remote_buttons_down |= rbtn;
                 }
-                (void)rtx; (void)rty; (void)rtap;
+                if (rtap) {
+                    g_remote_touch_pending = true;
+                    g_remote_touch_x = rtx;
+                    g_remote_touch_y = rty;
+                }
             }
         }
         padUpdate(&pad);

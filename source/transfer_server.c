@@ -487,6 +487,36 @@ static void handle_screen(TransferServer* s, int fd) {
 
 #include "transfer_page.h"
 
+static const char REMOTE_HTML[] =
+"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>All NRO Store - Remote</title>"
+"<style>body{margin:0;font:14px system-ui;background:#111317;color:#e8eaee}"
+"header{display:flex;gap:12px;align-items:center;padding:12px 16px;background:#1a1d23;border-bottom:1px solid #2a2e36;position:sticky;top:0}"
+"h1{margin:0;font-size:18px}h1 span{color:#ff7a45}a{color:#8ab4ff;text-decoration:none;margin-right:12px}"
+".sp{flex:1}.muted{color:#9aa1ad;font-size:12px}main{max-width:1400px;margin:0 auto;padding:16px}"
+"#wrap{position:relative;display:inline-block;max-width:100%}#screen{width:100%;max-width:1280px;background:#000;border-radius:8px;display:block;cursor:pointer}"
+".keys{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}button{background:#232833;color:#e8eaee;border:1px solid #2a2e36;border-radius:8px;padding:7px 10px;cursor:pointer}"
+"button:hover{background:#2a303c}.bar{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}</style></head><body>"
+"<header><h1>All NRO <span>Store</span></h1><div class='sp'></div><a href='/'>Files / Transfer</a><a href='/remote'>Remote View</a></header>"
+"<main><div class='bar'><b>Remote View</b><span class='muted'>(click screen = touch, buttons send controller input)</span>"
+"<div class='sp'></div><label class='muted'><input type='checkbox' id='auto' checked> auto (1s)</label><button onclick='tick(true)'>Refresh</button></div>"
+"<div id='wrap'><img id='screen' src='/api/screen.bmp' alt='screen'></div>"
+"<div class='keys'>"
+"<button onclick=\"btn('Up')\">Up</button><button onclick=\"btn('Down')\">Down</button><button onclick=\"btn('Left')\">Left</button><button onclick=\"btn('Right')\">Right</button>"
+"<button onclick=\"btn('A')\">A</button><button onclick=\"btn('B')\">B</button><button onclick=\"btn('X')\">X</button><button onclick=\"btn('Y')\">Y</button>"
+"<button onclick=\"btn('L')\">L</button><button onclick=\"btn('R')\">R</button><button onclick=\"btn('ZL')\">ZL</button><button onclick=\"btn('ZR')\">ZR</button>"
+"<button onclick=\"btn('Plus')\">+</button><button onclick=\"btn('Minus')\">-</button>"
+"</div><div class='muted' id='st' style='margin-top:8px'></div>"
+"<script>"
+"function tick(force){ if(force||document.getElementById('auto').checked){ document.getElementById('screen').src='/api/screen.bmp?t='+Date.now(); } }"
+"async function btn(name){ await fetch('/api/input?button='+encodeURIComponent(name),{method:'POST'}); setTimeout(()=>tick(true),120); }"
+"document.getElementById('screen').addEventListener('click', async (e)=>{ const r=e.target.getBoundingClientRect(); const x=Math.round((e.clientX-r.left)*1280/r.width); const y=Math.round((e.clientY-r.top)*720/r.height); document.getElementById('st').textContent='touch '+x+','+y; await fetch('/api/touch?x='+x+'&y='+y,{method:'POST'}); setTimeout(()=>tick(true),120); });"
+"setInterval(()=>tick(false),1000); tick(true);"
+"</script></main></body></html>";
+
+static void handle_remote(int fd) { send_simple(fd, 200, "OK", "text/html; charset=utf-8", REMOTE_HTML); }
+
+
 static void handle_index(int fd) {
     size_t len = transfer_page_html_size;
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", len);
@@ -537,6 +567,7 @@ static void handle_client(TransferServer* s, int fd) {
     }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) { handle_index(fd); return; }
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
@@ -545,6 +576,14 @@ static void handle_client(TransferServer* s, int fd) {
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/move") == 0) { handle_api_move(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/create") == 0) { handle_api_create(fd, query); return; }
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/input") == 0) { handle_input(s, fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/touch") == 0) {
+        char xs[16]={0}, ys[16]={0}; query_get(query, "x", xs, sizeof(xs)); query_get(query, "y", ys, sizeof(ys));
+        int x = atoi(xs), y = atoi(ys);
+        if (x < 0) x = 0; if (x >= 1280) x = 1279; if (y < 0) y = 0; if (y >= 720) y = 719;
+        transfer_server_push_touch_tap(s, x, y);
+        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+        return;
+    }
     if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(fd, path); return; }
     if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(fd, path, buf, hdr_len, body); return; }
     if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
