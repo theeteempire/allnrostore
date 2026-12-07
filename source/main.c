@@ -3143,11 +3143,21 @@ static void draw_shop_content(Ui* ui) {
             ui_rect_rounded(ui, px + 4, ry + 8, 34, 18, 5, RGBA8(48, 56, 84, 255));
             ui_text(ui, px + 8, ry + 11, dir, 9, dc);
 
-            char namebuf[160];
+            char namebuf[320];
+            const char* showp = j->path[0] ? j->path : (j->name[0] ? j->name : "(file)");
+            const char* label = (j->direction == 1) ? "Upload" : "Download";
+            char shortp[180];
+            size_t sl = strlen(showp);
+            if (sl > 70) {
+                /* keep start + ... + end (filename tail) */
+                snprintf(shortp, sizeof(shortp), "%.32s...%s", showp, showp + sl - 34);
+            } else {
+                snprintf(shortp, sizeof(shortp), "%s", showp);
+            }
             if (j->bytes_total > 0)
-                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f/%.1f MB)", j->name[0] ? j->name : "(file)", (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
+                snprintf(namebuf, sizeof(namebuf), "%s %s  (%.1f/%.1f MB)", label, shortp, (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
             else
-                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f MB)", j->name[0] ? j->name : "(file)", (double)j->bytes_done/1048576.0);
+                snprintf(namebuf, sizeof(namebuf), "%s %s  (%.1f MB)", label, shortp, (double)j->bytes_done/1048576.0);
             ui_text_truncated(ui, px + 46, ry + 10, namebuf, 11, COLOR_TEXT, col_prog - (px + 54));
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
