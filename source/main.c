@@ -3032,53 +3032,72 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
         ui_text(ui, px + 470, py + 114, "R/B: close", 11, COLOR_MUTED);
 
-        /* Speed graph history ring buffer (2 colors: down=blue, up=orange) */
-        static u64 last_graph_tick = 0;
-        if (g_transfer_server && (armGetSystemTick() - last_graph_tick > armNsToTicks(100000000ULL))) {
-            last_graph_tick = armGetSystemTick();
-            /* Sample speed into history ring buffer using status struct speed_bps */
-            /* speed_bps is total aggregate from transfer_server_get_status */
-            st.hist_down[st.hist_count % TS_HIST] = (unsigned int)(st.speed_bps / 1000000ULL);
-            /* Use same value for up as we don't separately track it in this simple version */
-            st.hist_up[st.hist_count % TS_HIST] = (unsigned int)(st.speed_bps / 1000000ULL);
-            st.hist_count++;
-        }
+        /* Speed graph (SW2Transfer style): download blue, upload orange. */
+        int graph_x = px;
+        int graph_y = py + 130;
+        int graph_w = panel_w - 36;
+        int graph_h = 70;
+        ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 8, RGBA8(30, 36, 56, 255));
+        ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 8, 1, RGBA8(58, 68, 96, 160));
+        /* legend */
+        ui_rect_rounded(ui, graph_x + 10, graph_y - 2, 10, 10, 2, RGBA8(80, 150, 255, 255));
+        ui_text(ui, graph_x + 24, graph_y - 4, "Download", 9, RGBA8(140, 180, 255, 255));
+        ui_rect_rounded(ui, graph_x + 100, graph_y - 2, 10, 10, 2, RGBA8(255, 140, 90, 255));
+        ui_text(ui, graph_x + 114, graph_y - 4, "Upload (MB/s)", 9, RGBA8(255, 180, 140, 255));
 
-        /* Download (blue) */
-        for (int i = 0; i < TS_HIST; i++) {
-            int h = (st.hist_down[i] * 40) / 4;
-            if (h > 0) {
-                ui_fill_gradient(ui, px + 20 + i * ((panel_w - 40) / TS_HIST), py + 130 + 40 - h,
-                                 (panel_w - 40) / TS_HIST - 2, h, 4, RGBA8(80, 150, 255, 255), RGBA8(50, 120, 200, 255));
-            }
+        /* find max for scaling */
+        unsigned int maxv = 1024; /* at least 1 MB/s in KB units */
+        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
+            if (st.hist_down[i] > maxv) maxv = st.hist_down[i];
+            if (st.hist_up[i] > maxv) maxv = st.hist_up[i];
         }
-        /* Upload (orange/red) */
-        for (int i = 0; i < TS_HIST; i++) {
-            int h = (st.hist_up[i] * 40) / 4;
-            if (h > 0) {
-                ui_fill_gradient(ui, px + 20 + i * ((panel_w - 40) / TS_HIST), py + 130 + 40 - h,
-                                 (panel_w - 40) / TS_HIST - 2, h, 4, RGBA8(255, 120, 80, 255), RGBA8(220, 80, 40, 255));
-            }
-        }
+        /* round up to nice MB */
+        unsigned int maxmb = (maxv + 1023) / 1024;
+        if (maxmb < 1) maxmb = 1;
+        maxv = maxmb * 1024;
+        char maxlabel[32]; snprintf(maxlabel, sizeof(maxlabel), "%u MB/s", maxmb);
+        ui_text(ui, graph_x + graph_w - 58, graph_y + 4, maxlabel, 8, COLOR_MUTED);
 
-        /* Transfer history/log rows */
-        int log_y = py + 130 + 40 + 8;
-        ui_text(ui, px + 20, log_y, "History", 10, COLOR_TEXT);
-        log_y += 14;
-        int max_log_rows = (panel_y + panel_h - log_y - 10) / 20;
-        if (max_log_rows < 1) max_log_rows = 1;
-        int lstart = (st.hist_count > 0 ? st.hist_count - max_log_rows : 0);
-        if (lstart < 0) lstart = 0;
-        for (int i = 0; i < max_log_rows; i++) {
-            int idx = lstart + i;
-            if (idx >= st.hist_count) break;
-            int lh = log_y + i * 20;
-            snprintf(line, sizeof(line), "T%03d D%03d U%03d", idx, st.hist_down[idx % TS_HIST], st.hist_up[idx % TS_HIST]);
-            ui_text(ui, px + 20, lh, line, 10, COLOR_MUTED);
-        }
+        int npts = st.hist_count < TS_HIST ? st.hist_count : TS_HIST;
+        if (npts < 2) npts = 2;
+        int plot_x = graph_x + 8;
+        int plot_y = graph_y + 14;
+        int plot_w = graph_w - 16;
+        int plot_h = graph_h - 20;
+        /* grid line */
+        ui_rect(ui, plot_x, plot_y + plot_h/2, plot_w, 1, RGBA8(60, 70, 96, 120));
 
-        /* Transfers section */
-        int ly = py + 148;
+        for (int i = 1; i < TS_HIST && i < st.hist_count; i++) {
+            int i0 = i - 1;
+            int x0 = plot_x + (i0 * plot_w) / (TS_HIST - 1);
+            int x1 = plot_x + (i * plot_w) / (TS_HIST - 1);
+            /* down */
+            int v0 = (int)st.hist_down[i0]; int v1 = (int)st.hist_down[i];
+            int y0 = plot_y + plot_h - (v0 * plot_h) / (int)maxv;
+            int y1p = plot_y + plot_h - (v1 * plot_h) / (int)maxv;
+            /* draw line as thin rects */
+            int ymin = y0 < y1p ? y0 : y1p;
+            int hline = (y0-y1p); if (hline < 0) hline = -hline; if (hline < 2) hline = 2;
+            ui_rect(ui, x0, ymin, (x1-x0)+1, hline, RGBA8(80, 150, 255, 220));
+            /* up */
+            v0 = (int)st.hist_up[i0]; v1 = (int)st.hist_up[i];
+            y0 = plot_y + plot_h - (v0 * plot_h) / (int)maxv;
+            y1p = plot_y + plot_h - (v1 * plot_h) / (int)maxv;
+            ymin = y0 < y1p ? y0 : y1p;
+            hline = (y0-y1p); if (hline < 0) hline = -hline; if (hline < 2) hline = 2;
+            ui_rect(ui, x0, ymin, (x1-x0)+1, hline, RGBA8(255, 140, 90, 220));
+        }
+        /* current values */
+        char curdl[64], curup[64];
+        unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+        unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+        snprintf(curdl, sizeof(curdl), "D %.2f MB/s", (double)curd / 1024.0);
+        snprintf(curup, sizeof(curup), "U %.2f MB/s", (double)curu / 1024.0);
+        ui_text(ui, graph_x + 210, graph_y - 4, curdl, 9, RGBA8(140, 180, 255, 255));
+        ui_text(ui, graph_x + 310, graph_y - 4, curup, 9, RGBA8(255, 180, 140, 255));
+
+        /* Transfers section (acts as live list + history) */
+        int ly = graph_y + graph_h + 14;
         ui_text(ui, px, ly, "Transfers", 16, COLOR_TEXT);
         ui_text(ui, px + 100, ly + 3, "(live)", 10, COLOR_MUTED);
         ly += 24;
@@ -3149,6 +3168,31 @@ static void draw_shop_content(Ui* ui) {
             ui_text_truncated(ui, col_speed, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - col_speed - 16);
         }
 
+        /* keep right-side detail panel visible (user asked for both panels) */
+        HbPackage* sel = visible_package(g_selected);
+        if (sel) {
+            ui_fill_gradient(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22,
+                             RGBA8(26, 31, 50, 255), COLOR_PANEL);
+            ui_rect_rounded_outline(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22, 1, COLOR_OUTLINE);
+            ui_fill_gradient(ui, DETAIL_X + 22, 86, 42, 3, 1, COLOR_ACCENT, COLOR_ACCENT_ALT);
+            touch_add(DETAIL_X, 76, DETAIL_WIDTH, 470, TCH_DETAIL_INFO, g_selected);
+            ui_text_truncated(ui, 958, 96, sel->title, 24, COLOR_TEXT, 268);
+            char byline[240];
+            snprintf(byline, sizeof(byline), "%s ? %s", package_category_name(sel), sel->author[0] ? sel->author : "Unknown");
+            ui_text_truncated(ui, 958, 126, byline, 13, COLOR_ACCENT, 268);
+            const InstalledState* stsel = package_state(sel);
+            if (stsel && stsel->installed)
+                ui_text(ui, 958, 150, stsel->update ? "Update available" : "Installed", 12, stsel->update ? COLOR_UPDATE : COLOR_GREEN);
+            else
+                ui_text(ui, 958, 150, "Not installed", 12, COLOR_MUTED);
+            if (sel->version[0]) {
+                char vline[128]; snprintf(vline, sizeof(vline), "Version: %s", sel->version);
+                ui_text_truncated(ui, 958, 176, vline, 12, COLOR_TEXT, 268);
+            }
+            ui_text_truncated(ui, 958, 206, sel->description[0] ? sel->description : "No description.", 12, COLOR_MUTED, 268);
+            ui_text(ui, 958, 580, "A: Install  B: Back", 11, COLOR_MUTED);
+            ui_text(ui, 958, 598, "Y: Mark  R: Close", 11, COLOR_MUTED);
+        }
         draw_footer_chips(ui);
         return;
     }

@@ -63,6 +63,16 @@ struct TransferServer {
     uint64_t speed_window_bytes;
     u64 speed_window_tick;
 
+    /* speed history (MB/s * 100 for precision not needed; store bytes/sec) */
+    unsigned int hist_down[TS_HIST];
+    unsigned int hist_up[TS_HIST];
+    int hist_count;
+    uint64_t down_window_bytes;
+    uint64_t up_window_bytes;
+    u64 hist_last_tick;
+    uint64_t down_bps;
+    uint64_t up_bps;
+
     /* latest frame (BMP-ready RGBA copy) */
     Mutex frame_lock;
     u32* frame;
@@ -104,17 +114,45 @@ static volatile uint64_t g_ts_bytes_total = 0;
 static volatile uint64_t g_ts_bytes_window = 0;
 static volatile uint64_t g_ts_bps = 0;
 static volatile uint64_t g_ts_last_tick = 0;
+static volatile uint64_t g_ts_down_window = 0;
+static volatile uint64_t g_ts_up_window = 0;
+static volatile uint64_t g_ts_down_bps = 0;
+static volatile uint64_t g_ts_up_bps = 0;
 
 static void ts_account(size_t n) {
     g_ts_bytes_total += (uint64_t)n;
     g_ts_bytes_window += (uint64_t)n;
+    g_ts_down_window += (uint64_t)n;
     u64 now = armGetSystemTick();
     u64 freq = armGetSystemTickFreq();
     if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
     u64 dt = now - g_ts_last_tick;
     if (dt >= freq) {
         g_ts_bps = (g_ts_bytes_window * freq) / dt;
+        g_ts_down_bps = (g_ts_down_window * freq) / dt;
+        g_ts_up_bps = (g_ts_up_window * freq) / dt;
         g_ts_bytes_window = 0;
+        g_ts_down_window = 0;
+        g_ts_up_window = 0;
+        g_ts_last_tick = now;
+    }
+}
+
+static void ts_account_up(size_t n) {
+    g_ts_bytes_total += (uint64_t)n;
+    g_ts_bytes_window += (uint64_t)n;
+    g_ts_up_window += (uint64_t)n;
+    u64 now = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
+    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
+    u64 dt = now - g_ts_last_tick;
+    if (dt >= freq) {
+        g_ts_bps = (g_ts_bytes_window * freq) / dt;
+        g_ts_down_bps = (g_ts_down_window * freq) / dt;
+        g_ts_up_bps = (g_ts_up_window * freq) / dt;
+        g_ts_bytes_window = 0;
+        g_ts_down_window = 0;
+        g_ts_up_window = 0;
         g_ts_last_tick = now;
     }
 }
@@ -478,7 +516,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         size_t take = already > (size_t)remaining ? (size_t)remaining : already;
         fwrite(body_start, 1, take, f);
         remaining -= (long)take;
-        ts_account(take);
+        ts_account_up(take);
         job_add_bytes(s, fs, take);
     }
     char buf[TS_RECV_BUF];
@@ -488,7 +526,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         if (n <= 0) break;
         fwrite(buf, 1, (size_t)n, f);
         remaining -= (long)n;
-        ts_account((size_t)n);
+        ts_account_up((size_t)n);
         job_add_bytes(s, fs, (size_t)n);
     }
     fclose(f);
@@ -592,7 +630,7 @@ static const char REMOTE_HTML[] =
 "<a class='btn btn2' href='/'><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M3 7h5l2 2h11v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'/><path d='M3 7V5a2 2 0 0 1 2-2h4l2 2h4'/></svg>Files</a>"
 "<a class='btn' href='/remote'><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='2' y='3' width='20' height='14' rx='2'/><path d='M8 21h8'/></svg>Remote View</a>"
 "<button class='btn btn2' onclick='reloadShot()'>Refresh</button><span id='st' class='hint'>Click image = touch</span></div>"
-"<div class='wrap'><div><img id='shot' src='/api/screenshot.bmp?ts=0' alt='screen'><p class='hint'>Tip: click on the screenshot to send a touch at that position.</p></div>"
+"<div class='wrap'><div><img id='shot' src='/api/screen.bmp?ts=0' alt='screen'><p class='hint'>Tip: click on the screenshot to send a touch at that position.</p></div>"
 "<div class='panel'>"
 "<svg viewBox='0 0 560 300' width='560' style='max-width:100%;height:auto;display:block'>"
 "  <defs><linearGradient id='bg' x1='0' x2='0' y1='0' y2='1'><stop offset='0%' stop-color='#3a4158'/><stop offset='100%' stop-color='#23293a'/></linearGradient></defs>"
@@ -624,8 +662,8 @@ static const char REMOTE_HTML[] =
 "</div></div>"
 "<script>"
 "const shot=document.getElementById('shot'); const st=document.getElementById('st');"
-"function reloadShot(){ shot.src='/api/screenshot.bmp?ts='+Date.now(); }
-shot.onerror=function(){ st.textContent='No frame yet (open app screen and wait)...'; };"
+"function reloadShot(){ shot.src='/api/screen.bmp?ts='+Date.now(); }"
+"shot.onerror=function(){ st.textContent='No frame yet (open app screen and wait)...'; };"
 "setInterval(reloadShot, 1000);"
 "shot.addEventListener('click', async (e)=>{ const r=shot.getBoundingClientRect(); const x=Math.max(0,Math.min(1279,Math.round((e.clientX-r.left)*1280/r.width))); const y=Math.max(0,Math.min(719,Math.round((e.clientY-r.top)*720/r.height))); st.textContent='touch '+x+','+y; try{ await fetch('/api/touch?x='+x+'&y='+y,{method:'POST'}); }catch(err){ st.textContent='touch failed'; } });"
 "async function press(b){ st.textContent='button '+b; try{ await fetch('/api/input?button='+encodeURIComponent(b),{method:'POST'}); }catch(err){ st.textContent='input failed'; } }"
@@ -849,6 +887,29 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     out->bytes_recv = s->bytes_recv;
     out->speed_bps = (uint64_t)g_ts_bps;
     out->active_transfers = s->active_transfers;
+
+    /* sample speed history (1 sample per second) */
+    u64 now = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
+    if (!s->hist_last_tick) s->hist_last_tick = now;
+    if (now - s->hist_last_tick >= freq) {
+        /* push sample */
+        unsigned int down = (unsigned int)(g_ts_down_bps / 1000ULL); /* KB/s */
+        unsigned int up = (unsigned int)(g_ts_up_bps / 1000ULL);
+        if (s->hist_count < TS_HIST) {
+            s->hist_down[s->hist_count] = down;
+            s->hist_up[s->hist_count] = up;
+            s->hist_count++;
+        } else {
+            memmove(&s->hist_down[0], &s->hist_down[1], (TS_HIST - 1) * sizeof(unsigned int));
+            memmove(&s->hist_up[0], &s->hist_up[1], (TS_HIST - 1) * sizeof(unsigned int));
+            s->hist_down[TS_HIST - 1] = down;
+            s->hist_up[TS_HIST - 1] = up;
+        }
+        s->hist_last_tick = now;
+        /* reset bps windows if no traffic? they are reset in ts_account on tick */
+    }
+
     out->hist_count = s->hist_count;
     for (int i = 0; i < TS_HIST; i++) {
         out->hist_down[i] = s->hist_down[i];
