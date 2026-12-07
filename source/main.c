@@ -3103,13 +3103,13 @@ static void draw_shop_content(Ui* ui) {
         ly += 24;
         ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
         ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
-        int col_prog = px + (panel_w * 52 / 100);
+        int col_prog = px + (panel_w * 46 / 100);
         int col_speed = px + (panel_w * 72 / 100);
         ui_text(ui, col_prog, ly + 6, "Progress", 10, COLOR_MUTED);
-        ui_text(ui, col_speed, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
+        ui_text(ui, col_speed + 10, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
         ly += 30;
 
-        int row_h = 54;
+        int row_h = 40;
         int max_rows = (panel_y + panel_h - ly - 10) / row_h;
         if (max_rows < 1) max_rows = 1;
         int tstart = g_transfer_scroll;
@@ -3117,12 +3117,12 @@ static void draw_shop_content(Ui* ui) {
         if (tstart < 0) tstart = 0;
 
         if (st.job_count == 0) {
-            ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 96, 12, RGBA8(34, 40, 62, 255));
-            ui_rect_rounded_outline(ui, px - 4, ly, panel_w - 28, 96, 12, 1, RGBA8(62, 72, 100, 160));
-            ui_text(ui, px + 14, ly + 16, "No transfers yet", 18, COLOR_TEXT);
-            ui_text(ui, px + 14, ly + 44, "Open the web page from your computer on the same network.", 12, COLOR_MUTED);
+            ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 80, 10, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ly, panel_w - 28, 80, 10, 1, RGBA8(62, 72, 100, 160));
+            ui_text(ui, px + 14, ly + 12, "No transfers yet", 16, COLOR_TEXT);
+            ui_text(ui, px + 14, ly + 36, "Open the web page from your computer on the same network.", 11, COLOR_MUTED);
             snprintf(line, sizeof(line), "Files: http://%s:%u/    Remote: http://%s:%u/remote", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u, ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
-            ui_text_truncated(ui, px + 14, ly + 66, line, 12, RGBA8(138, 180, 255, 255), panel_w - 60);
+            ui_text_truncated(ui, px + 14, ly + 56, line, 11, RGBA8(138, 180, 255, 255), panel_w - 60);
         }
 
         for (int i = 0; i < max_rows; i++) {
@@ -3130,42 +3130,46 @@ static void draw_shop_content(Ui* ui) {
             if (idx >= st.job_count) break;
             TransferJobInfo* j = &st.jobs[idx];
             int ry = ly + i * row_h;
-            ui_rect_rounded(ui, px - 4, ry, panel_w - 28, row_h - 6, 10, RGBA8(34, 40, 62, 255));
-            ui_rect_rounded_outline(ui, px - 4, ry, panel_w - 28, row_h - 6, 10, 1, RGBA8(58, 68, 96, 170));
+            ui_rect_rounded(ui, px - 4, ry, panel_w - 28, row_h - 4, 8, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ry, panel_w - 28, row_h - 4, 8, 1, RGBA8(58, 68, 96, 150));
 
-            const char* dir = j->direction == 1 ? "UP" : "DOWN";
+            const char* dir = j->direction == 1 ? "UP" : "DN";
             u32 dc = j->direction == 1 ? RGBA8(255, 190, 110, 255) : RGBA8(120, 200, 255, 255);
-            ui_rect_rounded(ui, px + 4, ry + 8, 44, 18, 6, RGBA8(48, 56, 84, 255));
+            ui_rect_rounded(ui, px + 4, ry + 8, 34, 18, 5, RGBA8(48, 56, 84, 255));
             ui_text(ui, px + 8, ry + 11, dir, 9, dc);
-            ui_text_truncated(ui, px + 56, ry + 7, j->name[0] ? j->name : "(file)", 13, COLOR_TEXT, col_prog - (px + 64));
-            char sizeinfo[80];
-            if (j->bytes_total > 0) snprintf(sizeinfo, sizeof(sizeinfo), "%llu / %llu MB", (unsigned long long)(j->bytes_done/1048576),(unsigned long long)(j->bytes_total/1048576));
-            else snprintf(sizeinfo, sizeof(sizeinfo), "%llu MB", (unsigned long long)(j->bytes_done/1048576));
-            ui_text(ui, px + 56, ry + 28, sizeinfo, 10, COLOR_MUTED);
+
+            char namebuf[160];
+            if (j->bytes_total > 0)
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f/%.1f MB)", j->name[0] ? j->name : "(file)", (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
+            else
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f MB)", j->name[0] ? j->name : "(file)", (double)j->bytes_done/1048576.0);
+            ui_text_truncated(ui, px + 46, ry + 10, namebuf, 11, COLOR_TEXT, col_prog - (px + 54));
 
             float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
             if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-            int barw = panel_w * 22 / 100; if (barw < 100) barw = 100; int barx = col_prog; int bary = ry + 18;
-            ui_rect_rounded(ui, barx, bary, barw, 12, 6, RGBA8(50,56,80,255));
+            int barw = (panel_w * 18 / 100); if (barw < 90) barw = 90;
+            int barx = col_prog;
+            int bary = ry + 12;
+            ui_rect_rounded(ui, barx, bary, barw, 10, 5, RGBA8(50,56,80,255));
             if ((int)(barw * frac) >= 2)
-                ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 12, 6,
+                ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 10, 5,
                                  j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT),
                                  j->failed ? COLOR_RED : (j->done ? RGBA8(120, 220, 160, 255) : COLOR_ACCENT_ALT));
-            char pct[32]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
-            ui_text(ui, barx + barw + 6, bary - 1, pct, 11, COLOR_TEXT);
+            char pct[16]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
+            ui_text(ui, barx + barw + 8, ry + 10, pct, 10, COLOR_TEXT);
 
             char sp[96];
             double mbpsj = (double)j->bps / (1024.0*1024.0);
             if (j->active && j->bps > 0 && j->bytes_total > j->bytes_done) {
                 unsigned long long rem = (j->bytes_total - j->bytes_done);
                 unsigned long long eta = rem / (unsigned long long)j->bps;
-                snprintf(sp, sizeof(sp), "%.2f MB/s  |  %llum %02llus left", mbpsj, eta/60, eta%60);
+                snprintf(sp, sizeof(sp), "%.2f MB/s | %llum %02llus", mbpsj, eta/60, eta%60);
             } else if (j->active) {
                 snprintf(sp, sizeof(sp), "%.2f MB/s", mbpsj);
             } else if (j->done) snprintf(sp, sizeof(sp), "Completed");
             else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
             else snprintf(sp, sizeof(sp), "Waiting");
-            ui_text_truncated(ui, col_speed, ry + 16, sp, 11, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - col_speed - 16);
+            ui_text_truncated(ui, col_speed + 10, ry + 10, sp, 10, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - (col_speed + 26));
         }
 
         draw_footer_chips(ui);
