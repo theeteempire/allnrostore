@@ -533,7 +533,7 @@ static void handle_screen(TransferServer* s, int fd) {
     /* Serve current frame as a simple 32-bit BMP (BGRX, bottom-up). */
     mutexLock(&s->frame_lock);
     if (!s->frame_valid || !s->frame) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "no frame"); return; }
-    const uint32_t w = UI_WIDTHIDTH, h = UI_HEIGHTEIGHT;
+    const uint32_t w = UI_WIDTH, h = UI_HEIGHT;
     const uint32_t row_bytes = w * 4;
     const uint32_t pixel_bytes = row_bytes * h;
     const uint32_t file_size = 54 + pixel_bytes;
@@ -861,7 +861,7 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
 void transfer_server_publish_frame(TransferServer* s, const Ui* ui) {
     if (!s || !ui || !ui->pixels) return;
     mutexLock(&s->frame_lock);
-    size_t needed = (size_t)ui->stride * UI_HEIGHTEIGHT;
+    size_t needed = (size_t)ui->stride * UI_HEIGHT;
     if (!s->frame) {
         s->frame = (u32*)malloc(needed);
         s->frame_stride = ui->stride;
