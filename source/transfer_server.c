@@ -834,6 +834,13 @@ static void handle_client(TransferServer* s, int fd) {
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/stat") == 0) {
+        char req[TS_MAX_PATH]={0}, fs[TS_MAX_PATH]={0}; query_get(query, "path", req, sizeof(req));
+        if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd,400,"bad path"); return; }
+        struct stat st; if (stat(fs,&st)!=0) { send_simple(fd,200,"OK","application/json","{\"ok\":true,\"exists\":false}"); return; }
+        char b[256]; snprintf(b,sizeof(b),"{\"ok\":true,\"exists\":true,\"size\":%llu,\"dir\":%s}",(unsigned long long)st.st_size,S_ISDIR(st.st_mode)?"true":"false");
+        send_simple(fd,200,"OK","application/json",b); return;
+    }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
