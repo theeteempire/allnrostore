@@ -3034,8 +3034,8 @@ static void draw_shop_content(Ui* ui) {
 
         /* Speed graph history ring buffer (2 colors: down=blue, up=orange) */
         static u64 last_graph_tick = 0;
-        if (g_transfer_server && (now_tick - last_graph_tick > armNsToTicks(100000000ULL))) {
-            last_graph_tick = now_tick;
+        if (g_transfer_server && (armGetSystemTick() - last_graph_tick > armNsToTicks(100000000ULL))) {
+            last_graph_tick = armGetSystemTick();
             /* Sample speed into history ring buffer */
             st.hist_down[st.hist_count % TS_HIST] = (unsigned int)(g_ts_bps / 1000000ULL);
             st.hist_up[st.hist_count % TS_HIST] = (unsigned int)((st.speed_bps > g_ts_bps ? st.speed_bps - g_ts_bps : 0) / 1000000ULL);
