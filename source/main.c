@@ -319,7 +319,7 @@ static int g_repo_selected;
 static int g_repo_scroll;
 static bool g_network_ready;
 static TransferServer* g_transfer_server;
-static bool g_transfer_enabled = false;
+static bool g_transfer_enabled = true;
 static bool g_show_transfer_panel = false;
 static int g_transfer_scroll = 0;
 static uint64_t g_remote_buttons_down = 0;
@@ -2421,33 +2421,26 @@ static void draw_sidebar(Ui* ui) {
     ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
     ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
 
-    /* Transfer/Port button (like Sync) above All */
-    {
-        const char* plabel = g_transfer_server ? "Port 7777: ON" : "Port 7777: OFF";
-        draw_sidebar_action(ui, 10, 66, SIDEBAR_WIDTH - 20, 30, plabel, g_show_transfer_panel,
-                            -1, TCH_TRANSFER_TOGGLE, 0);
-    }
-
-    ui_text(ui, 14, 104, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
-    int y = 116;
+    ui_text(ui, 14, 78, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
+    int y = 92;
     draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
                       g_filter == FILTER_ALL && g_category == CAT_ALL && !g_show_transfer_panel,
                       COLOR_ACCENT, TCH_FILTER, FILTER_ALL, SIDEBAR_NAV_ALL);
-    y += 38;
+    y += 42;
     draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
                       g_filter == FILTER_UPDATES && !g_show_transfer_panel,
                       COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES, SIDEBAR_NAV_UPDATES);
-    y += 38;
+    y += 42;
     draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
                       g_filter == FILTER_INSTALLED && !g_show_transfer_panel,
                       COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED, SIDEBAR_NAV_INSTALLED);
-    y += 38;
+    y += 42;
     draw_sidebar_item(ui, y, "Available",
                       sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
                       g_filter == FILTER_NOT_INSTALLED && !g_show_transfer_panel,
                       COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED, SIDEBAR_NAV_AVAILABLE);
 
-    y += 30;
+    y += 40;
     ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
     y += 20;
     for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
@@ -2457,7 +2450,7 @@ static void draw_sidebar(Ui* ui) {
         y += 40;
     }
 
-    draw_sidebar_action(ui, 10, 520, SIDEBAR_WIDTH - 20, 36, "Sync catalog", true,
+    draw_sidebar_action(ui, 10, 520, SIDEBAR_WIDTH - 20, 36, "Transfer port", true,
                         SIDEBAR_NAV_SYNC, TCH_FOOTER_SYNC, 0);
     draw_sidebar_action(ui, 10, 562, SIDEBAR_WIDTH - 20, 34,
                         g_search[0] ? "Search *" : "Search", false,
@@ -2977,10 +2970,10 @@ static void draw_shop_content(Ui* ui) {
         draw_pill(ui, sync_x, 38, sync_width, 40,
                   sync_focused ? lighten_color(COLOR_ACCENT, 20) : COLOR_ACCENT,
                   sync_focused ? lighten_color(COLOR_ACCENT_ALT, 20) : COLOR_ACCENT_ALT,
-                  "Sync", 13, RGBA8(255, 255, 255, 255));
+                  "Transfer", 13, RGBA8(255, 255, 255, 255));
         if (sync_focused)
             ui_rect_rounded_outline(ui, sync_x - 2, 36, sync_width + 4, 44, 22, 2, COLOR_TEXT);
-        touch_add(sync_x, 38, sync_width, 40, TCH_FOOTER_SYNC, 0);
+        touch_add(sync_x, 38, sync_width, 40, TCH_TRANSFER_TOGGLE, 0);
         char search_label[96];
         if (g_search[0])
             snprintf(search_label, sizeof(search_label), "Search: %.56s", g_search);
@@ -7039,9 +7032,9 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_SYNC:
-            sidebar_set_focus(SIDEBAR_NAV_SYNC);
-            catalog_sync_request();
-            set_status("Background catalog sync started.");
+            /* Repurposed: Transfer port (keeps same button place). */
+            g_show_transfer_panel = !g_show_transfer_panel;
+            if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open.");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -7348,12 +7341,11 @@ int main(int argc, char** argv) {
     nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
-    /* Transfer server is off by default to avoid any performance impact.
-     * Enable from Settings > LAN Transfer / Web. */
+    /* Transfer server always on (port 7777) for LAN file transfer. */
     if (g_transfer_enabled) {
         char terr[128] = {0};
         if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
-            set_status("Transfer server: port 7777 (LAN)");
+            set_status("Transfer port ready: 7777");
         else
             set_status("Transfer server: %s", terr);
     }
