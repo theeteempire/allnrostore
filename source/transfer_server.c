@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <netinet/tcp.h>
+#include <sys/statvfs.h>
 
 #define TS_MAX_CLIENTS 4
 #define TS_RECV_BUF 262144
@@ -851,9 +852,13 @@ static void handle_client(TransferServer* s, int fd) {
     if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(s, fd, path, buf, hdr_len, body); return; }
     if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
         uint64_t free_bytes = 0;
+        struct statvfs vfs;
+        if (statvfs("sdmc:/", &vfs) == 0) {
+            free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        }
         char b[384];
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"3.1.0\"}",
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"3.5\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
