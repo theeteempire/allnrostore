@@ -24,6 +24,7 @@
 #include "catalog.h"
 #include "github.h"
 #include "http.h"
+#include "transfer_server.h"
 #include "json_util.h"
 #include "manifest.h"
 #include "release.h"
@@ -280,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.0.4"
+#define APP_VERSION "3.1.0"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -317,6 +318,9 @@ static bool g_ignore_b;
 static int g_repo_selected;
 static int g_repo_scroll;
 static bool g_network_ready;
+static TransferServer* g_transfer_server;
+static bool g_transfer_enabled = true;
+static uint64_t g_remote_buttons_down = 0;
 static float g_auto_sync_elapsed_ms = 0.0f;
 static char g_status[256];
 static char g_manifest_error[256];
@@ -3825,8 +3829,8 @@ static void draw_settings(Ui* ui) {
         return;
     touch_targets_clear();
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_SETTING_BACK, 0);
-    if (g_setting_row > 6)
-        g_setting_row = 6;
+    if (g_setting_row > 7)
+        g_setting_row = 7;
 
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -3889,6 +3893,29 @@ static void draw_settings(Ui* ui) {
             snprintf(version_line, sizeof(version_line), "Installed %s  (press A to check for updates)", APP_VERSION);
         ui_text_truncated(ui, 40, 532, version_line, 13,
                           g_self_update_available ? COLOR_ACCENT : COLOR_MUTED, UI_WIDTH - 80);
+    }
+
+    if (g_setting_row == 7)
+        ui_rect(ui, 24, 564, UI_WIDTH - 48, 72, COLOR_CARD_HOVER);
+    touch_add(24, 564, UI_WIDTH - 48, 72, TCH_SETTING, 7);
+    ui_text(ui, 40, 574, "LAN Transfer / Web (SW2Transfer-style)", 17, COLOR_TEXT);
+    {
+        char line[256];
+        if (g_transfer_server) {
+            TransferServerStatus st; transfer_server_get_status(g_transfer_server, &st);
+            uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
+            if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip) {
+                uint32_t v = ip; /* nifm returns host order on Switch; print safely */
+                unsigned char* b = (unsigned char*)&v;
+                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            }
+            double mbps = (double)st.bps / (1024.0 * 1024.0);
+            snprintf(line, sizeof(line), "ON  http://%s:%u  |  %.2f MB/s  |  active:%d", ipbuf, (unsigned)st.port, mbps, st.active_transfers);
+            ui_text_truncated(ui, 40, 600, line, 13, COLOR_ACCENT, UI_WIDTH - 80);
+        } else {
+            snprintf(line, sizeof(line), "OFF  (press A to start on port 7777, LAN only)");
+            ui_text_truncated(ui, 40, 600, line, 13, COLOR_MUTED, UI_WIDTH - 80);
+        }
     }
 
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
@@ -7054,6 +7081,16 @@ static bool handle_settings_touch(const TouchRegion* region) {
             case 4: toggle_animations(); break;
             case 5: clear_catalog_cache(); break;
             case 6: manual_self_update_check(); break;
+            case 7:
+                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
+                else {
+                    char terr[128]={0};
+                    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
+                        set_status("Transfer server started on port 7777.");
+                    else set_status("Transfer server failed: %s", terr);
+                }
+                draw_settings(g_ui);
+                break;
             default: break;
         }
     } else if (region->kind == TCH_SETTING_REPOS) {
@@ -7200,6 +7237,14 @@ int main(int argc, char** argv) {
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
     http_set_proxy_prefix(g_settings.download_proxy);
 
+    if (g_transfer_enabled) {
+        char terr[128] = {0};
+        if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
+            set_status("Transfer server: port 7777 (LAN)");
+        else
+            set_status("Transfer server: %s", terr);
+    }
+
     hidInitializeKeyboard();
     draw_loading(&ui, "Starting...", 40);
     refresh_catalogs(false);
@@ -7225,8 +7270,29 @@ int main(int argc, char** argv) {
     u64 self_update_check_at = armGetSystemTick() + armNsToTicks(1500000000ULL);
 
     while (!g_quit && appletMainLoop()) {
+        /* Keep a fresh frame available for the web file/transfer page snapshot
+         * (on-demand). Publishing is cheap and done only when server runs. */
+        static u64 last_frame_pub;
+        if (g_transfer_server) {
+            u64 nowp = armGetSystemTick();
+            if (!last_frame_pub || (nowp - last_frame_pub) > armNsToTicks(2000000000ULL)) {
+                transfer_server_publish_frame(g_transfer_server, &ui);
+                last_frame_pub = nowp;
+            }
+            /* remote button input (from web page) */
+            uint64_t rbtn = 0; int rtx=0,rty=0; bool rtap=false;
+            while (transfer_server_poll_input(g_transfer_server, &rbtn, &rtx, &rty, &rtap)) {
+                if (rbtn) {
+                    /* inject as a one-frame down event by synthesizing through a
+                     * small pending mask consumed below */
+                    g_remote_buttons_down |= rbtn;
+                }
+                (void)rtx; (void)rty; (void)rtap;
+            }
+        }
         padUpdate(&pad);
-        const u64 down = padGetButtonsDown(&pad);
+        u64 down = padGetButtonsDown(&pad);
+        if (g_remote_buttons_down) { down |= g_remote_buttons_down; g_remote_buttons_down = 0; }
         const u64 now_tick = armGetSystemTick();
         static u64 nav_held;
         static u64 nav_next_tick;
@@ -7518,7 +7584,7 @@ int main(int argc, char** argv) {
                 g_setting_row--;
                 changed = true;
             } else if (((down & HidNpadButton_Down) || key_down) &&
-                       g_setting_row < 6) {
+                       g_setting_row < 7) {
                 g_setting_row++;
                 changed = true;
             } else if (g_setting_row == 2 &&
@@ -7539,6 +7605,16 @@ int main(int argc, char** argv) {
             } else if (g_setting_row == 6 &&
                        ((down & HidNpadButton_A) || key_accept)) {
                 manual_self_update_check();
+            } else if (g_setting_row == 7 &&
+                       ((down & HidNpadButton_A) || key_accept)) {
+                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
+                else {
+                    char terr[128]={0};
+                    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
+                        set_status("Transfer server started on port 7777.");
+                    else set_status("Transfer server failed: %s", terr);
+                }
+                changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
                 if (g_setting_row == 0)
                     edit_default_path();
@@ -7912,6 +7988,7 @@ int main(int argc, char** argv) {
     catalog_sync_shutdown();
     icon_prefetch_shutdown();
     free_icons();
+    if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
     http_global_exit();
     log_event("STOP SW2 Store %s", APP_VERSION);
     log_close();

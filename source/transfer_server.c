@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: MIT
+#include "transfer_server.h"
+
+#include <switch.h>
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define TS_MAX_CLIENTS 4
+#define TS_RECV_BUF 16384
+#define TS_MAX_PATH 768
+#define TS_MAX_HDR 8192
+
+typedef struct {
+    uint64_t buttons;
+    int touch_x;
+    int touch_y;
+    bool touch_tap;
+    bool valid;
+} InputEvent;
+
+struct TransferServer {
+    volatile bool running;
+    volatile bool listening;
+    uint16_t port;
+    int listen_fd;
+    Thread thread;
+    bool thread_started;
+    Mutex lock;
+
+    char bind_ip[64];
+    char last_error[128];
+
+    volatile uint64_t bytes_sent;
+    volatile uint64_t bytes_recv;
+    volatile uint64_t speed_bps;
+    volatile int active_transfers;
+    uint64_t speed_window_bytes;
+    u64 speed_window_tick;
+
+    /* latest frame (BMP-ready RGBA copy) */
+    Mutex frame_lock;
+    u32* frame;
+    u32 frame_stride;
+    bool frame_valid;
+
+    /* remote input queue */
+    Mutex input_lock;
+    InputEvent input[32];
+    int input_head;
+    int input_tail;
+};
+
+static void set_err(char* err, size_t err_size, const char* fmt, ...) {
+    if (!err || !err_size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, err_size, fmt, ap);
+    va_end(ap);
+}
+
+static void ts_log(const char* fmt, ...) {
+    (void)fmt;
+}
+
+static void status_set_error(TransferServer* s, const char* fmt, ...) {
+    if (!s) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s->last_error, sizeof(s->last_error), fmt, ap);
+    va_end(ap);
+}
+
+static volatile uint64_t g_ts_bytes_total = 0;
+static volatile uint64_t g_ts_bytes_window = 0;
+static volatile uint64_t g_ts_bps = 0;
+static volatile uint64_t g_ts_last_tick = 0;
+
+static void ts_account(size_t n) {
+    g_ts_bytes_total += (uint64_t)n;
+    g_ts_bytes_window += (uint64_t)n;
+    u64 now = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
+    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
+    u64 dt = now - g_ts_last_tick;
+    if (dt >= freq) {
+        g_ts_bps = (g_ts_bytes_window * freq) / dt;
+        g_ts_bytes_window = 0;
+        g_ts_last_tick = now;
+    }
+}
+
+static int send_all(int fd, const void* buf, size_t len) {
+    const unsigned char* p = (const unsigned char*)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+        ts_account((size_t)n);
+    }
+    return 0;
+}
+
+static int send_fmt(int fd, const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    return send_all(fd, buf, (size_t)n);
+}
+
+static const char* guess_type(const char* path) {
+    const char* ext = strrchr(path, '.');
+    if (!ext) return "application/octet-stream";
+    if (strcasecmp(ext, ".html") == 0) return "text/html; charset=utf-8";
+    if (strcasecmp(ext, ".js") == 0) return "application/javascript";
+    if (strcasecmp(ext, ".css") == 0) return "text/css";
+    if (strcasecmp(ext, ".json") == 0) return "application/json";
+    if (strcasecmp(ext, ".png") == 0) return "image/png";
+    if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0) return "image/jpeg";
+    if (strcasecmp(ext, ".bmp") == 0) return "image/bmp";
+    if (strcasecmp(ext, ".txt") == 0) return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+static void url_decode(const char* in, char* out, size_t out_size) {
+    size_t oi = 0;
+    for (size_t i = 0; in[i] && oi + 1 < out_size; i++) {
+        if (in[i] == '%' && in[i + 1] && in[i + 2]) {
+            char hex[3] = {in[i + 1], in[i + 2], 0};
+            out[oi++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else if (in[i] == '+') {
+            out[oi++] = ' ';
+        } else {
+            out[oi++] = in[i];
+        }
+    }
+    out[oi] = '\0';
+}
+
+static const char* query_get(const char* query, const char* key, char* out, size_t out_size) {
+    if (!query || !key) { if (out_size) out[0] = 0; return NULL; }
+    size_t klen = strlen(key);
+    const char* p = query;
+    while (*p) {
+        const char* eq = strchr(p, '=');
+        const char* amp = strchr(p, '&');
+        size_t nlen = eq ? (size_t)(eq - p) : strlen(p);
+        if (nlen == klen && strncmp(p, key, klen) == 0) {
+            const char* v = eq ? eq + 1 : "";
+            size_t vlen = amp ? (size_t)(amp - v) : strlen(v);
+            char tmp[1024];
+            if (vlen >= sizeof(tmp)) vlen = sizeof(tmp) - 1;
+            memcpy(tmp, v, vlen);
+            tmp[vlen] = 0;
+            url_decode(tmp, out, out_size);
+            return out;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    if (out_size) out[0] = 0;
+    return NULL;
+}
+
+static void send_simple(int fd, int code, const char* status, const char* type, const char* body) {
+    size_t len = body ? strlen(body) : 0;
+    send_fmt(fd, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+             code, status, type, len);
+    if (len) send_all(fd, body, len);
+}
+
+static void send_json_error(int fd, int code, const char* msg) {
+    char body[512];
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", msg ? msg : "error");
+    send_simple(fd, code, code == 404 ? "Not Found" : "Error", "application/json", body);
+}
+
+static bool safe_path(const char* in, char* out, size_t out_size) {
+    if (!in || !in[0]) in = "/";
+    if (strstr(in, "..")) return false;
+    if (strncmp(in, "sdmc:/", 6) == 0) {
+        snprintf(out, out_size, "%s", in);
+    } else if (in[0] == '/') {
+        snprintf(out, out_size, "sdmc:%s", in);
+    } else {
+        snprintf(out, out_size, "sdmc:/%s", in);
+    }
+    size_t n = strlen(out);
+    while (n > 6 && out[n - 1] == '/') { out[n - 1] = 0; n--; }
+    return true;
+}
+
+static void json_escape(const char* in, char* out, size_t out_size) {
+    size_t o = 0;
+    for (size_t i = 0; in && in[i] && o + 6 < out_size; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c < 32) { o += (size_t)snprintf(out + o, out_size - o, "\\u%04x", c); }
+        else out[o++] = (char)c;
+    }
+    if (out_size) out[o < out_size ? o : out_size - 1] = 0;
+}
+
+static void handle_api_list(int fd, const char* query) {
+    char req_path[TS_MAX_PATH] = {0};
+    char fs_path[TS_MAX_PATH] = {0};
+    query_get(query, "path", req_path, sizeof(req_path));
+    if (!req_path[0]) strcpy(req_path, "/");
+    if (!safe_path(req_path, fs_path, sizeof(fs_path))) { send_json_error(fd, 400, "bad path"); return; }
+    DIR* dir = opendir(fs_path);
+    if (!dir) { send_json_error(fd, 404, "not found"); return; }
+
+    char* body = (char*)malloc(256 * 1024);
+    if (!body) { closedir(dir); send_json_error(fd, 500, "oom"); return; }
+    size_t cap = 256 * 1024;
+    size_t off = 0;
+    off += (size_t)snprintf(body + off, cap - off, "{\"ok\":true,\"path\":\"");
+    {
+        char esc[TS_MAX_PATH * 2];
+        json_escape(req_path, esc, sizeof(esc));
+        off += (size_t)snprintf(body + off, cap - off, "%s\",\"entries\":[", esc);
+    }
+    bool first = true;
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL && off + 1024 < cap) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[TS_MAX_PATH];
+        snprintf(child, sizeof(child), "%s/%s", fs_path, ent->d_name);
+        struct stat st;
+        if (stat(child, &st) != 0) continue;
+        char name_esc[512];
+        json_escape(ent->d_name, name_esc, sizeof(name_esc));
+        off += (size_t)snprintf(body + off, cap - off,
+            "%s{\"name\":\"%s\",\"dir\":%s,\"size\":%llu}",
+            first ? "" : ",", name_esc, S_ISDIR(st.st_mode) ? "true" : "false",
+            (unsigned long long)(S_ISDIR(st.st_mode) ? 0 : st.st_size));
+        first = false;
+    }
+    closedir(dir);
+    off += (size_t)snprintf(body + off, cap - off, "]}");
+    send_simple(fd, 200, "OK", "application/json", body);
+    free(body);
+}
+
+static void handle_api_mkdir(int fd, const char* query) {
+    char req[TS_MAX_PATH] = {0}, fs[TS_MAX_PATH] = {0};
+    query_get(query, "path", req, sizeof(req));
+    if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
+    /* mkdir -p style for single level */
+    char tmp[TS_MAX_PATH];
+    snprintf(tmp, sizeof(tmp), "%s", fs);
+    for (char* p = tmp + 6; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0777); *p = '/'; }
+    }
+    if (mkdir(fs, 0777) != 0 && errno != EEXIST) { send_json_error(fd, 500, "mkdir failed"); return; }
+    send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+static void handle_api_delete(int fd, const char* query) {
+    char req[TS_MAX_PATH] = {0}, fs[TS_MAX_PATH] = {0};
+    query_get(query, "path", req, sizeof(req));
+    if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
+    if (strcmp(fs, "sdmc:/") == 0 || strcmp(fs, "sdmc:/switch") == 0) { send_json_error(fd, 403, "refused"); return; }
+    struct stat st;
+    if (stat(fs, &st) != 0) { send_json_error(fd, 404, "not found"); return; }
+    int rc = 0;
+    if (S_ISDIR(st.st_mode)) {
+        /* shallow recursive delete */
+        DIR* d = opendir(fs);
+        if (d) {
+            struct dirent* e;
+            while ((e = readdir(d)) != NULL) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[TS_MAX_PATH]; snprintf(child, sizeof(child), "%s/%s", fs, e->d_name);
+                struct stat cs; if (stat(child, &cs) == 0 && S_ISDIR(cs.st_mode)) {
+                    /* one level deeper best-effort */
+                    DIR* d2 = opendir(child); if (d2) { struct dirent* e2; while ((e2 = readdir(d2))) { if (!strcmp(e2->d_name, ".")||!strcmp(e2->d_name,"..")) continue; char c2[TS_MAX_PATH]; snprintf(c2,sizeof(c2),"%s/%s",child,e2->d_name); remove(c2);} closedir(d2);} rmdir(child);
+                } else remove(child);
+            }
+            closedir(d);
+        }
+        rc = rmdir(fs);
+    } else {
+        rc = remove(fs);
+    }
+    if (rc != 0) { send_json_error(fd, 500, "delete failed"); return; }
+    send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+static void handle_api_rename(int fd, const char* query) {
+    char from[TS_MAX_PATH] = {0}, to[TS_MAX_PATH] = {0}, fs_from[TS_MAX_PATH] = {0}, fs_to[TS_MAX_PATH] = {0};
+    query_get(query, "from", from, sizeof(from));
+    query_get(query, "to", to, sizeof(to));
+    if (!from[0] || !to[0] || !safe_path(from, fs_from, sizeof(fs_from)) || !safe_path(to, fs_to, sizeof(fs_to))) {
+        send_json_error(fd, 400, "bad path"); return;
+    }
+    struct stat st;
+    if (stat(fs_to, &st) == 0) { send_json_error(fd, 409, "already exists"); return; }
+    if (rename(fs_from, fs_to) != 0) { send_json_error(fd, 500, "rename failed"); return; }
+    send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+static void handle_api_move(int fd, const char* query) { handle_api_rename(fd, query); }
+
+static void handle_api_create(int fd, const char* query) {
+    char req[TS_MAX_PATH] = {0}, fs[TS_MAX_PATH] = {0};
+    query_get(query, "path", req, sizeof(req));
+    if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
+    /* ensure parent */
+    char tmp[TS_MAX_PATH]; snprintf(tmp, sizeof(tmp), "%s", fs);
+    char* slash = strrchr(tmp, '/'); if (slash && slash > tmp + 5) { *slash = 0; for (char* p = tmp + 6; *p; p++) { if (*p=='/') { *p=0; mkdir(tmp,0777); *p='/'; } } mkdir(tmp,0777); }
+    FILE* f = fopen(fs, "wb");
+    if (!f) { send_json_error(fd, 500, "create failed"); return; }
+    fclose(f);
+    send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+static int recv_headers(int fd, char* buf, size_t buf_size, size_t* out_len, char** body_start) {
+    size_t len = 0;
+    while (len + 1 < buf_size) {
+        ssize_t n = recv(fd, buf + len, buf_size - 1 - len, 0);
+        if (n <= 0) return -1;
+        len += (size_t)n;
+        buf[len] = 0;
+        char* end = strstr(buf, "\r\n\r\n");
+        if (end) { *body_start = end + 4; *out_len = len; return 0; }
+    }
+    return -1;
+}
+
+static const char* ci_find(const char* hay, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (!nlen) return hay;
+    for (const char* p = hay; *p; p++) {
+        size_t i = 0;
+        while (needle[i] && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+
+static long header_content_length(const char* headers) {
+    const char* p = ci_find(headers, "\r\nContent-Length:");
+    if (!p) p = ci_find(headers, "Content-Length:");
+    if (!p) return -1;
+    p = strchr(p, ':'); if (!p) return -1;
+    return strtol(p + 1, NULL, 10);
+}
+
+static void handle_ul(int fd, const char* url_path, char* headers, size_t hdr_len, char* body_start) {
+    /* /ul/<path>?offset=N */
+    const char* p = url_path + 3; /* skip /ul */
+    char path_enc[TS_MAX_PATH] = {0};
+    const char* q = strchr(p, '?');
+    size_t plen = q ? (size_t)(q - p) : strlen(p);
+    if (plen >= sizeof(path_enc)) plen = sizeof(path_enc) - 1;
+    memcpy(path_enc, p, plen); path_enc[plen] = 0;
+    char path_dec[TS_MAX_PATH] = {0};
+    url_decode(path_enc, path_dec, sizeof(path_dec));
+    char fs[TS_MAX_PATH] = {0};
+    /* path_dec comes as /switch/... (no sdmc:) */
+    if (!safe_path(path_dec, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
+
+    long offset = 0;
+    if (q) { char off[32] = {0}; query_get(q + 1, "offset", off, sizeof(off)); if (off[0]) offset = strtol(off, NULL, 10); }
+    long clen = header_content_length(headers);
+    if (clen < 0) { send_json_error(fd, 400, "length required"); return; }
+
+    FILE* f = fopen(fs, offset > 0 ? "r+b" : "wb");
+    if (!f) f = fopen(fs, "wb");
+    if (!f) { send_json_error(fd, 500, "open failed"); return; }
+    if (offset > 0) fseek(f, offset, SEEK_SET);
+
+    size_t already = hdr_len - (size_t)(body_start - headers);
+    long remaining = clen;
+    if (already > 0) {
+        size_t take = already > (size_t)remaining ? (size_t)remaining : already;
+        fwrite(body_start, 1, take, f);
+        remaining -= (long)take;
+    }
+    char buf[TS_RECV_BUF];
+    while (remaining > 0) {
+        size_t want = remaining > (long)sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+        ssize_t n = recv(fd, buf, want, 0);
+        if (n <= 0) break;
+        fwrite(buf, 1, (size_t)n, f);
+        remaining -= (long)n;
+        ts_account((size_t)n);
+    }
+    fclose(f);
+    if (remaining != 0) { send_json_error(fd, 500, "incomplete"); return; }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"written\":%ld}", clen);
+    send_simple(fd, 200, "OK", "application/json", resp);
+}
+
+static void handle_dl(int fd, const char* url_path) {
+    const char* p = url_path + 3; /* /dl */
+    char path_enc[TS_MAX_PATH] = {0};
+    const char* q = strchr(p, '?');
+    size_t plen = q ? (size_t)(q - p) : strlen(p);
+    if (plen >= sizeof(path_enc)) plen = sizeof(path_enc) - 1;
+    memcpy(path_enc, p, plen); path_enc[plen] = 0;
+    char path_dec[TS_MAX_PATH] = {0};
+    url_decode(path_enc, path_dec, sizeof(path_dec));
+    char fs[TS_MAX_PATH] = {0};
+    if (!safe_path(path_dec, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
+    struct stat st;
+    if (stat(fs, &st) != 0 || S_ISDIR(st.st_mode)) { send_json_error(fd, 404, "not found"); return; }
+    FILE* f = fopen(fs, "rb");
+    if (!f) { send_json_error(fd, 500, "open failed"); return; }
+    const char* name = strrchr(fs, '/'); name = name ? name + 1 : fs;
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+             (unsigned long long)st.st_size, name);
+    char buf[TS_RECV_BUF];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (send_all(fd, buf, n) != 0) break;
+    }
+    fclose(f);
+}
+
+static void handle_screen(TransferServer* s, int fd) {
+    /* Serve current frame as a simple 32-bit BMP (BGRX, bottom-up). */
+    mutexLock(&s->frame_lock);
+    if (!s->frame_valid || !s->frame) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "no frame"); return; }
+    const uint32_t w = UI_WIDTH, h = UI_HEIGHT;
+    const uint32_t row_bytes = w * 4;
+    const uint32_t pixel_bytes = row_bytes * h;
+    const uint32_t file_size = 54 + pixel_bytes;
+    unsigned char hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0]='B'; hdr[1]='M';
+    memcpy(hdr+2, &file_size, 4);
+    uint32_t off = 54; memcpy(hdr+10, &off, 4);
+    uint32_t dib=40; memcpy(hdr+14, &dib, 4);
+    memcpy(hdr+18, &w, 4);
+    uint32_t hneg = h; /* top-down negative height not always loved; use bottom-up */
+    memcpy(hdr+22, &hneg, 4);
+    uint16_t planes=1; memcpy(hdr+26,&planes,2);
+    uint16_t bpp=32; memcpy(hdr+28,&bpp,2);
+    memcpy(hdr+34, &pixel_bytes, 4);
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %u\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", (unsigned)file_size);
+    send_all(fd, hdr, sizeof(hdr));
+    /* bottom-up rows, convert RGBA->BGRA */
+    unsigned char* row = (unsigned char*)malloc(row_bytes);
+    if (row) {
+        for (int y = (int)h - 1; y >= 0; y--) {
+            const u32* src = s->frame + (size_t)y * s->frame_stride / 4;
+            for (uint32_t x = 0; x < w; x++) {
+                u32 px = src[x];
+                row[x*4+0] = (unsigned char)(px & 0xFF);          /* B */
+                row[x*4+1] = (unsigned char)((px >> 8) & 0xFF);   /* G */
+                row[x*4+2] = (unsigned char)((px >> 16) & 0xFF);  /* R */
+                row[x*4+3] = 0xFF;
+            }
+            if (send_all(fd, row, row_bytes) != 0) break;
+        }
+        free(row);
+    }
+    mutexUnlock(&s->frame_lock);
+}
+
+static const char INDEX_HTML[] =
+"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>All NRO Store</title>"
+"<style>body{margin:0;font:14px system-ui;background:#111317;color:#e8eaee}"
+"header{display:flex;gap:12px;align-items:center;padding:12px 16px;background:#1a1d23;border-bottom:1px solid #2a2e36;position:sticky;top:0}"
+"h1{margin:0;font-size:18px}h1 span{color:#ff7a45}.sp{flex:1}.muted{color:#9aa1ad;font-size:12px}"
+"main{display:grid;grid-template-columns:1.2fr 1fr;gap:16px;padding:16px;max-width:1500px;margin:0 auto}"
+".card{background:#1a1d23;border:1px solid #2a2e36;border-radius:12px;overflow:hidden}"
+".bar{padding:10px 14px;border-bottom:1px solid #2a2e36;display:flex;gap:8px;align-items:center;flex-wrap:wrap}"
+".body{padding:12px}#screen{width:100%;background:#000;border-radius:8px;display:block}"
+".keys{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}"
+"button{background:#232833;color:#e8eaee;border:1px solid #2a2e36;border-radius:8px;padding:7px 10px;cursor:pointer}"
+"button:hover{background:#2a303c}table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid #2a2e36;text-align:left;font-size:13px}"
+"a{color:#8ab4ff;text-decoration:none}.path{font-weight:600;margin:8px 0}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}"
+"input[type=text]{background:#111317;color:#e8eaee;border:1px solid #2a2e36;border-radius:8px;padding:7px 10px;min-width:220px}"
+"#status{white-space:pre-wrap;font-size:12px;color:#9aa1ad;margin-top:8px}"
+"@media(max-width:1000px){main{grid-template-columns:1fr}}</style></head><body>"
+"<header><h1>All NRO <span>Store</span></h1><div class='sp'></div><div class='muted' id='top'>file transfer + remote view</div></header>"
+"<main><div class='card'><div class='bar'><b>Screen</b><span class='muted'>(manual snapshot)</span><div class='sp'></div><button onclick='tick()'>Refresh screen</button> <label class='muted'><input type='checkbox' id='auto'> auto (2s)</label></div>"
+"<div class='body'><img id='screen' src='/api/screen.bmp' alt='screen (press Refresh)'><div class='keys'>"
+"<button onclick=\"btn('Up')\">Up</button><button onclick=\"btn('Down')\">Down</button><button onclick=\"btn('Left')\">Left</button><button onclick=\"btn('Right')\">Right</button>"
+"<button onclick=\"btn('A')\">A</button><button onclick=\"btn('B')\">B</button><button onclick=\"btn('X')\">X</button><button onclick=\"btn('Y')\">Y</button>"
+"<button onclick=\"btn('L')\">L</button><button onclick=\"btn('R')\">R</button><button onclick=\"btn('ZL')\">ZL</button><button onclick=\"btn('ZR')\">ZR</button>"
+"<button onclick=\"btn('Plus')\">+</button><button onclick=\"btn('Minus')\">-</button>"
+"</div><div id='status'></div></div></div>"
+"<div class='card'><div class='bar'><b>Files</b><div class='sp'></div><button onclick='up()'>Up</button><button onclick='refresh()'>Refresh</button></div>"
+"<div class='body'><div class='path' id='cwd'>/</div>"
+"<div class='row'><input id='mkdirName' type='text' placeholder='new folder'><button onclick='mkdir()'>New folder</button></div>"
+"<div class='row'><input id='upFile' type='file'><button onclick='upload()'>Upload</button></div>"
+"<table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody id='list'></tbody></table></div></div></main>"
+"<script>let cwd='/switch';"
+"async function api(u,opts){const r=await fetch(u,opts);return r.json();}"
+"async function refresh(){document.getElementById('cwd').textContent=cwd;const j=await api('/api/list?path='+encodeURIComponent(cwd));const tb=document.getElementById('list');tb.innerHTML='';if(!j.ok){tb.innerHTML='<tr><td colspan=3>'+ (j.error||'error') +'</td></tr>';return;}"
+"(j.entries||[]).sort((a,b)=> (b.dir-a.dir)||a.name.localeCompare(b.name)).forEach(e=>{const tr=document.createElement('tr');const p=(cwd==='/'?'':cwd)+'/'+e.name;"
+"const name=document.createElement('td'); if(e.dir){const a=document.createElement('a');a.href='#';a.textContent='[D] '+e.name;a.onclick=(ev)=>{ev.preventDefault();cwd=p;refresh();};name.appendChild(a);} else {const a=document.createElement('a');a.href='/dl'+encodeURI(p)+'?dl=1';a.textContent=e.name;name.appendChild(a);} tr.appendChild(name);"
+"const sz=document.createElement('td'); sz.textContent=e.dir?'':e.size; tr.appendChild(sz);"
+"const act=document.createElement('td'); const rn=document.createElement('button'); rn.textContent='Rename'; rn.onclick=async()=>{const to=prompt('New name',e.name); if(!to||to===e.name) return; const base=cwd==='/'?'':cwd; await api('/api/rename?from='+encodeURIComponent(p)+'&to='+encodeURIComponent(base+'/'+to),{method:'POST'}); refresh();};"
+"const del=document.createElement('button'); del.textContent='Delete'; del.style.marginLeft='6px'; del.onclick=async()=>{if(!confirm('Delete '+e.name+'?')) return; await api('/api/delete?path='+encodeURIComponent(p),{method:'POST'}); refresh();}; act.appendChild(rn); act.appendChild(del); tr.appendChild(act); tb.appendChild(tr);}); }"
+"function up(){if(cwd==='/'||!cwd) return; const i=cwd.lastIndexOf('/'); cwd=i<=0?'/':cwd.slice(0,i); refresh();}"
+"async function mkdir(){const n=document.getElementById('mkdirName').value.trim(); if(!n) return; const p=(cwd==='/'?'':cwd)+'/'+n; await api('/api/mkdir?path='+encodeURIComponent(p),{method:'POST'}); document.getElementById('mkdirName').value=''; refresh();}"
+"async function upload(){const f=document.getElementById('upFile').files[0]; if(!f) return; const p=(cwd==='/'?'':cwd)+'/'+f.name; await api('/api/create?path='+encodeURIComponent(p)+'&size='+f.size,{method:'POST'}); const buf=await f.arrayBuffer(); const r=await fetch('/ul'+encodeURI(p)+'?offset=0',{method:'PUT',body:buf}); document.getElementById('status').textContent='upload '+f.name+': '+r.status; refresh();}"
+"async function btn(name){await fetch('/api/input?button='+encodeURIComponent(name),{method:'POST'}); setTimeout(tick,120); }"
+"function tick(){ if(document.getElementById('auto').checked){ const img=document.getElementById('screen'); img.src='/api/screen.bmp?t='+Date.now(); } }"
+"setInterval(tick,2000); refresh();"
+"</script></body></html>";
+
+static void handle_index(int fd) { send_simple(fd, 200, "OK", "text/html; charset=utf-8", INDEX_HTML); }
+
+static void handle_input(TransferServer* s, int fd, const char* query) {
+    char btn[64] = {0};
+    query_get(query, "button", btn, sizeof(btn));
+    uint64_t mask = 0;
+    if (strcasecmp(btn, "A")==0) mask = HidNpadButton_A;
+    else if (strcasecmp(btn, "B")==0) mask = HidNpadButton_B;
+    else if (strcasecmp(btn, "X")==0) mask = HidNpadButton_X;
+    else if (strcasecmp(btn, "Y")==0) mask = HidNpadButton_Y;
+    else if (strcasecmp(btn, "L")==0) mask = HidNpadButton_L;
+    else if (strcasecmp(btn, "R")==0) mask = HidNpadButton_R;
+    else if (strcasecmp(btn, "ZL")==0) mask = HidNpadButton_ZL;
+    else if (strcasecmp(btn, "ZR")==0) mask = HidNpadButton_ZR;
+    else if (strcasecmp(btn, "Plus")==0 || strcmp(btn,"+")==0) mask = HidNpadButton_Plus;
+    else if (strcasecmp(btn, "Minus")==0 || strcmp(btn,"-")==0) mask = HidNpadButton_Minus;
+    else if (strcasecmp(btn, "Up")==0) mask = HidNpadButton_Up;
+    else if (strcasecmp(btn, "Down")==0) mask = HidNpadButton_Down;
+    else if (strcasecmp(btn, "Left")==0) mask = HidNpadButton_Left;
+    else if (strcasecmp(btn, "Right")==0) mask = HidNpadButton_Right;
+    else { send_json_error(fd, 400, "unknown button"); return; }
+    transfer_server_push_button(s, mask);
+    send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+static void handle_client(TransferServer* s, int fd) {
+    char buf[TS_MAX_HDR];
+    size_t hdr_len = 0;
+    char* body = NULL;
+    if (recv_headers(fd, buf, sizeof(buf), &hdr_len, &body) != 0) return;
+    /* parse request line */
+    char method[16] = {0}, url[1024] = {0};
+    sscanf(buf, "%15s %1023s", method, url);
+    char* qmark = strchr(url, '?');
+    char path[1024] = {0};
+    char query[1024] = {0};
+    if (qmark) { size_t l=(size_t)(qmark-url); if(l>=sizeof(path))l=sizeof(path)-1; memcpy(path,url,l); path[l]=0; snprintf(query,sizeof(query),"%s",qmark+1); }
+    else snprintf(path,sizeof(path),"%s",url);
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_fmt(fd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,PUT,OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) { handle_index(fd); return; }
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/move") == 0) { handle_api_move(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/create") == 0) { handle_api_create(fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/input") == 0) { handle_input(s, fd, query); return; }
+    if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(fd, path); return; }
+    if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(fd, path, buf, hdr_len, body); return; }
+    if (strcmp(path, "/api/status") == 0) {
+        char b[320];
+        snprintf(b, sizeof(b),
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d}",
+                 (unsigned)s->port,
+                 (unsigned long long)g_ts_bytes_total,
+                 (unsigned long long)g_ts_bps,
+                 s->active_transfers);
+        send_simple(fd, 200, "OK", "application/json", b); return;
+    }
+
+    send_json_error(fd, 404, "no such endpoint");
+}
+
+static void server_thread(void* arg) {
+    TransferServer* s = (TransferServer*)arg;
+    while (s->running) {
+        struct sockaddr_in addr;
+        socklen_t alen = sizeof(addr);
+        int cfd = accept(s->listen_fd, (struct sockaddr*)&addr, &alen);
+        if (cfd < 0) {
+            if (!s->running) break;
+            svcSleepThread(10000000ULL);
+            continue;
+        }
+        struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        s->active_transfers++;
+        handle_client(s, cfd);
+        close(cfd);
+        s->active_transfers--;
+    }
+}
+
+int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t err_size) {
+    if (!out) return -1;
+    *out = NULL;
+    TransferServer* s = (TransferServer*)calloc(1, sizeof(TransferServer));
+    if (!s) { set_err(err, err_size, "oom"); return -1; }
+    mutexInit(&s->lock);
+    mutexInit(&s->frame_lock);
+    mutexInit(&s->input_lock);
+    s->port = port ? port : 8181;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { set_err(err, err_size, "socket failed"); free(s); return -1; }
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(s->port);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        set_err(err, err_size, "bind failed (port %u)", (unsigned)s->port);
+        close(fd); free(s); return -1;
+    }
+    if (listen(fd, 4) != 0) { set_err(err, err_size, "listen failed"); close(fd); free(s); return -1; }
+
+    s->listen_fd = fd;
+    s->running = true;
+    s->listening = true;
+    /* best-effort IP display */
+    /* nifmGetCurrentIpAddress gives IP on some setups; leave as 0.0.0.0 if unavailable */
+    snprintf(s->bind_ip, sizeof(s->bind_ip), "0.0.0.0");
+
+    Result rc = threadCreate(&s->thread, server_thread, s, NULL, 0x10000, 0x2B, -2);
+    if (R_FAILED(rc)) {
+        set_err(err, err_size, "threadCreate failed");
+        close(fd); free(s->frame); free(s); return -1;
+    }
+    rc = threadStart(&s->thread);
+    if (R_FAILED(rc)) {
+        set_err(err, err_size, "threadStart failed");
+        threadClose(&s->thread); close(fd); free(s->frame); free(s); return -1;
+    }
+    s->thread_started = true;
+    *out = s;
+    return 0;
+}
+
+void transfer_server_stop(TransferServer* s) {
+    if (!s) return;
+    s->running = false;
+    if (s->listen_fd >= 0) { shutdown(s->listen_fd, SHUT_RDWR); close(s->listen_fd); s->listen_fd = -1; }
+    if (s->thread_started) { threadWaitForExit(&s->thread); threadClose(&s->thread); s->thread_started = false; }
+    mutexLock(&s->frame_lock);
+    free(s->frame); s->frame = NULL; s->frame_valid = false;
+    mutexUnlock(&s->frame_lock);
+    free(s);
+}
+
+void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+    out->running = s->running;
+    out->listening = s->listening;
+    out->port = s->port;
+    snprintf(out->bind_ip, sizeof(out->bind_ip), "%s", s->bind_ip);
+    snprintf(out->last_error, sizeof(out->last_error), "%s", s->last_error);
+    out->bytes_sent = s->bytes_sent;
+    out->bytes_recv = s->bytes_recv;
+    out->speed_bps = s->speed_bps;
+    out->active_transfers = s->active_transfers;
+}
+
+void transfer_server_publish_frame(TransferServer* s, const Ui* ui) {
+    if (!s || !ui || !ui->pixels) return;
+    mutexLock(&s->frame_lock);
+    size_t needed = (size_t)ui->stride * UI_HEIGHT;
+    if (!s->frame) {
+        s->frame = (u32*)malloc(needed);
+        s->frame_stride = ui->stride;
+    }
+    if (s->frame) {
+        memcpy(s->frame, ui->pixels, needed);
+        s->frame_stride = ui->stride;
+        s->frame_valid = true;
+    }
+    mutexUnlock(&s->frame_lock);
+}
+
+void transfer_server_push_button(TransferServer* s, uint64_t buttons) {
+    if (!s) return;
+    mutexLock(&s->input_lock);
+    int next = (s->input_tail + 1) % 32;
+    if (next != s->input_head) {
+        s->input[s->input_tail].buttons = buttons;
+        s->input[s->input_tail].touch_tap = false;
+        s->input[s->input_tail].valid = true;
+        s->input_tail = next;
+    }
+    mutexUnlock(&s->input_lock);
+}
+
+void transfer_server_push_touch_tap(TransferServer* s, int x, int y) {
+    if (!s) return;
+    mutexLock(&s->input_lock);
+    int next = (s->input_tail + 1) % 32;
+    if (next != s->input_head) {
+        s->input[s->input_tail].buttons = 0;
+        s->input[s->input_tail].touch_x = x;
+        s->input[s->input_tail].touch_y = y;
+        s->input[s->input_tail].touch_tap = true;
+        s->input[s->input_tail].valid = true;
+        s->input_tail = next;
+    }
+    mutexUnlock(&s->input_lock);
+}
+
+bool transfer_server_poll_input(TransferServer* s, uint64_t* buttons_down,
+                                int* touch_x, int* touch_y, bool* touch_tap) {
+    if (!s) return false;
+    bool ok = false;
+    mutexLock(&s->input_lock);
+    if (s->input_head != s->input_tail) {
+        InputEvent* e = &s->input[s->input_head];
+        if (buttons_down) *buttons_down = e->buttons;
+        if (touch_x) *touch_x = e->touch_x;
+        if (touch_y) *touch_y = e->touch_y;
+        if (touch_tap) *touch_tap = e->touch_tap;
+        s->input_head = (s->input_head + 1) % 32;
+        ok = true;
+    }
+    mutexUnlock(&s->input_lock);
+    return ok;
+}
