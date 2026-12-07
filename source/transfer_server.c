@@ -175,6 +175,18 @@ static void job_update(Job* j, size_t n) {
 
 static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int direction) {
     mutexLock(&s->jobs_lock);
+    /* reuse existing job for same path+direction (chunked uploads create many requests) */
+    for (int i = 0; i < s->job_count; i++) {
+        if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
+            Job* j = &s->jobs[i];
+            j->active = 1;
+            j->failed = 0;
+            j->done = 0;
+            if (total > 0) j->bytes_total = total;
+            mutexUnlock(&s->jobs_lock);
+            return j;
+        }
+    }
     /* reuse slot: remove oldest done if full */
     if (s->job_count >= TS_MAX_JOBS) {
         int idx = -1;
@@ -510,7 +522,9 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (!f) f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     if (offset > 0) fseek(f, offset, SEEK_SET);
-    job_begin(s, fs, (uint64_t)clen, 1);
+    Job* job = job_begin(s, fs, (uint64_t)(offset + clen), 1);
+    if (offset == 0) { job->bytes_done = 0; job->bytes_total = (uint64_t)clen; job->done = 0; job->failed = 0; }
+    else { if ((uint64_t)(offset + clen) > job->bytes_total) job->bytes_total = (uint64_t)(offset + clen); job->bytes_done = (uint64_t)offset; }
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
