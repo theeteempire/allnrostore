@@ -514,7 +514,11 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (!safe_path(path_dec, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
 
     long offset = 0;
-    if (q) { char off[32] = {0}; query_get(q + 1, "offset", off, sizeof(off)); if (off[0]) offset = strtol(off, NULL, 10); }
+    long total_size = 0;
+    if (q) {
+        char off[32] = {0}; query_get(q + 1, "offset", off, sizeof(off)); if (off[0]) offset = strtol(off, NULL, 10);
+        char sz[32] = {0}; query_get(q + 1, "size", sz, sizeof(sz)); if (sz[0]) total_size = strtol(sz, NULL, 10);
+    }
     long clen = header_content_length(headers);
     if (clen < 0) { send_json_error(fd, 400, "length required"); return; }
 
@@ -522,9 +526,10 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (!f) f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     if (offset > 0) fseek(f, offset, SEEK_SET);
-    Job* job = job_begin(s, fs, (uint64_t)(offset + clen), 1);
-    if (offset == 0) { job->bytes_done = 0; job->bytes_total = (uint64_t)clen; job->done = 0; job->failed = 0; }
-    else { if ((uint64_t)(offset + clen) > job->bytes_total) job->bytes_total = (uint64_t)(offset + clen); job->bytes_done = (uint64_t)offset; }
+    uint64_t known_total = total_size > 0 ? (uint64_t)total_size : (uint64_t)(offset + clen);
+    Job* job = job_begin(s, fs, known_total, 1);
+    if (offset == 0) { job->bytes_done = 0; job->bytes_total = known_total; job->done = 0; job->failed = 0; }
+    else { if (known_total > job->bytes_total) job->bytes_total = known_total; job->bytes_done = (uint64_t)offset; job->done = 0; job->failed = 0; }
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
