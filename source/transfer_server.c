@@ -533,7 +533,7 @@ static void handle_screen(TransferServer* s, int fd) {
     /* Serve current frame as a simple 32-bit BMP (BGRX, bottom-up). */
     mutexLock(&s->frame_lock);
     if (!s->frame_valid || !s->frame) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "no frame"); return; }
-    const uint32_t w = UI_WIDTH, h = UI_HEIGHT;
+    const uint32_t w = UI_WIDTHIDTH, h = UI_HEIGHTEIGHT;
     const uint32_t row_bytes = w * 4;
     const uint32_t pixel_bytes = row_bytes * h;
     const uint32_t file_size = 54 + pixel_bytes;
@@ -808,13 +808,13 @@ void transfer_server_capture_frame(TransferServer* s, const unsigned int* pixels
     if (!s || !pixels) return;
     mutexLock(&s->frame_lock);
     if (!s->frame) {
-        s->frame = (u32*)malloc((size_t)UI_W * UI_H * 4);
+        s->frame = (u32*)malloc((size_t)UI_WIDTH * UI_HEIGHT * 4);
         if (!s->frame) { mutexUnlock(&s->frame_lock); return; }
     }
-    for (u32 y = 0; y < UI_H; y++) {
+    for (u32 y = 0; y < UI_HEIGHT; y++) {
         const u32* src = pixels + (size_t)y * stride_pixels;
-        u32* dst = s->frame + (size_t)y * UI_W;
-        for (u32 x = 0; x < UI_W; x++) {
+        u32* dst = s->frame + (size_t)y * UI_WIDTH;
+        for (u32 x = 0; x < UI_WIDTH; x++) {
             u32 p = src[x];
             u32 r = p & 0xFF;
             u32 g8 = (p >> 8) & 0xFF;
@@ -824,7 +824,7 @@ void transfer_server_capture_frame(TransferServer* s, const unsigned int* pixels
         }
     }
     s->frame_valid = true;
-    s->frame_stride = UI_W;
+    s->frame_stride = UI_WIDTH;
     mutexUnlock(&s->frame_lock);
 }
 
@@ -861,7 +861,7 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
 void transfer_server_publish_frame(TransferServer* s, const Ui* ui) {
     if (!s || !ui || !ui->pixels) return;
     mutexLock(&s->frame_lock);
-    size_t needed = (size_t)ui->stride * UI_HEIGHT;
+    size_t needed = (size_t)ui->stride * UI_HEIGHTEIGHT;
     if (!s->frame) {
         s->frame = (u32*)malloc(needed);
         s->frame_stride = ui->stride;
