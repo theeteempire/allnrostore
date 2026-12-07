@@ -16,9 +16,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <netinet/tcp.h>
 
 #define TS_MAX_CLIENTS 4
-#define TS_RECV_BUF 16384
+#define TS_RECV_BUF 131072
 #define TS_MAX_PATH 768
 #define TS_MAX_HDR 8192
 
@@ -512,23 +513,31 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
+    size_t pending = 0;
     if (already > 0) {
         size_t take = already > (size_t)remaining ? (size_t)remaining : already;
         fwrite(body_start, 1, take, f);
         remaining -= (long)take;
-        ts_account_up(take);
-        job_add_bytes(s, fs, take);
+        pending += take;
     }
-    char buf[TS_RECV_BUF];
+    char* buf = (char*)malloc(TS_RECV_BUF);
+    if (!buf) { fclose(f); job_finish(s, fs, 1); send_json_error(fd, 500, "oom"); return; }
+    setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
     while (remaining > 0) {
-        size_t want = remaining > (long)sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+        size_t want = remaining > (long)TS_RECV_BUF ? (size_t)TS_RECV_BUF : (size_t)remaining;
         ssize_t n = recv(fd, buf, want, 0);
         if (n <= 0) break;
         fwrite(buf, 1, (size_t)n, f);
         remaining -= (long)n;
-        ts_account_up((size_t)n);
-        job_add_bytes(s, fs, (size_t)n);
+        pending += (size_t)n;
+        if (pending >= 262144 || remaining == 0) {
+            ts_account_up(pending);
+            job_add_bytes(s, fs, pending);
+            pending = 0;
+        }
     }
+    if (pending > 0) { ts_account_up(pending); job_add_bytes(s, fs, pending); pending = 0; }
+    free(buf);
     fclose(f);
     if (remaining != 0) { job_finish(s, fs, 1); send_json_error(fd, 500, "incomplete"); return; }
     job_finish(s, fs, 0);
@@ -556,14 +565,20 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
              (unsigned long long)st.st_size, name);
     job_begin(s, fs, (uint64_t)st.st_size, 0);
-    char buf[TS_RECV_BUF];
+    char* buf = (char*)malloc(TS_RECV_BUF);
+    if (!buf) { fclose(f); job_finish(s, fs, 1); send_json_error(fd, 500, "oom"); return; }
+    setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
     size_t n;
+    size_t pending = 0;
     int failed = 0;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    while ((n = fread(buf, 1, TS_RECV_BUF, f)) > 0) {
         if (send_all(fd, buf, n) != 0) { failed = 1; break; }
-        job_add_bytes(s, fs, n);
+        pending += n;
+        if (pending >= 262144) { job_add_bytes(s, fs, pending); pending = 0; }
     }
+    if (pending > 0) job_add_bytes(s, fs, pending);
     job_finish(s, fs, failed);
+    free(buf);
     fclose(f);
 }
 
@@ -790,6 +805,10 @@ static void server_thread(void* arg) {
         struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        int sb = 256 * 1024;
+        setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+        setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
         s->active_transfers++;
         handle_client(s, cfd);
         close(cfd);
