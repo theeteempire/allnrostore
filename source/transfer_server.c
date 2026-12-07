@@ -254,9 +254,10 @@ static void handle_api_list(int fd, const char* query) {
         char name_esc[512];
         json_escape(ent->d_name, name_esc, sizeof(name_esc));
         off += (size_t)snprintf(body + off, cap - off,
-            "%s{\"name\":\"%s\",\"dir\":%s,\"size\":%llu}",
+            "%s{\"name\":\"%s\",\"dir\":%s,\"size\":%llu,\"created\":%llu,\"modified\":%llu}",
             first ? "" : ",", name_esc, S_ISDIR(st.st_mode) ? "true" : "false",
-            (unsigned long long)(S_ISDIR(st.st_mode) ? 0 : st.st_size));
+            (unsigned long long)(S_ISDIR(st.st_mode) ? 0 : st.st_size),
+            (unsigned long long)st.st_ctime, (unsigned long long)st.st_mtime);
         first = false;
     }
     closedir(dir);
@@ -484,53 +485,14 @@ static void handle_screen(TransferServer* s, int fd) {
     mutexUnlock(&s->frame_lock);
 }
 
-static const char INDEX_HTML[] =
-"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>All NRO Store</title>"
-"<style>body{margin:0;font:14px system-ui;background:#111317;color:#e8eaee}"
-"header{display:flex;gap:12px;align-items:center;padding:12px 16px;background:#1a1d23;border-bottom:1px solid #2a2e36;position:sticky;top:0}"
-"h1{margin:0;font-size:18px}h1 span{color:#ff7a45}.sp{flex:1}.muted{color:#9aa1ad;font-size:12px}"
-"main{display:grid;grid-template-columns:1.2fr 1fr;gap:16px;padding:16px;max-width:1500px;margin:0 auto}"
-".card{background:#1a1d23;border:1px solid #2a2e36;border-radius:12px;overflow:hidden}"
-".bar{padding:10px 14px;border-bottom:1px solid #2a2e36;display:flex;gap:8px;align-items:center;flex-wrap:wrap}"
-".body{padding:12px}#screen{width:100%;background:#000;border-radius:8px;display:block}"
-".keys{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}"
-"button{background:#232833;color:#e8eaee;border:1px solid #2a2e36;border-radius:8px;padding:7px 10px;cursor:pointer}"
-"button:hover{background:#2a303c}table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid #2a2e36;text-align:left;font-size:13px}"
-"a{color:#8ab4ff;text-decoration:none}.path{font-weight:600;margin:8px 0}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}"
-"input[type=text]{background:#111317;color:#e8eaee;border:1px solid #2a2e36;border-radius:8px;padding:7px 10px;min-width:220px}"
-"#status{white-space:pre-wrap;font-size:12px;color:#9aa1ad;margin-top:8px}"
-"@media(max-width:1000px){main{grid-template-columns:1fr}}</style></head><body>"
-"<header><h1>All NRO <span>Store</span></h1><div class='sp'></div><div class='muted' id='top'>file transfer + remote view</div></header>"
-"<main><div class='card'><div class='bar'><b>Screen</b><span class='muted'>(manual snapshot)</span><div class='sp'></div><button onclick='tick()'>Refresh screen</button> <label class='muted'><input type='checkbox' id='auto'> auto (2s)</label></div>"
-"<div class='body'><img id='screen' src='/api/screen.bmp' alt='screen (press Refresh)'><div class='keys'>"
-"<button onclick=\"btn('Up')\">Up</button><button onclick=\"btn('Down')\">Down</button><button onclick=\"btn('Left')\">Left</button><button onclick=\"btn('Right')\">Right</button>"
-"<button onclick=\"btn('A')\">A</button><button onclick=\"btn('B')\">B</button><button onclick=\"btn('X')\">X</button><button onclick=\"btn('Y')\">Y</button>"
-"<button onclick=\"btn('L')\">L</button><button onclick=\"btn('R')\">R</button><button onclick=\"btn('ZL')\">ZL</button><button onclick=\"btn('ZR')\">ZR</button>"
-"<button onclick=\"btn('Plus')\">+</button><button onclick=\"btn('Minus')\">-</button>"
-"</div><div id='status'></div></div></div>"
-"<div class='card'><div class='bar'><b>Files</b><div class='sp'></div><button onclick='up()'>Up</button><button onclick='refresh()'>Refresh</button></div>"
-"<div class='body'><div class='path' id='cwd'>/</div>"
-"<div class='row'><input id='mkdirName' type='text' placeholder='new folder'><button onclick='mkdir()'>New folder</button></div>"
-"<div class='row'><input id='upFile' type='file'><button onclick='upload()'>Upload</button></div>"
-"<table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody id='list'></tbody></table></div></div></main>"
-"<script>let cwd='/switch';"
-"async function api(u,opts){const r=await fetch(u,opts);return r.json();}"
-"async function refresh(){document.getElementById('cwd').textContent=cwd;const j=await api('/api/list?path='+encodeURIComponent(cwd));const tb=document.getElementById('list');tb.innerHTML='';if(!j.ok){tb.innerHTML='<tr><td colspan=3>'+ (j.error||'error') +'</td></tr>';return;}"
-"(j.entries||[]).sort((a,b)=> (b.dir-a.dir)||a.name.localeCompare(b.name)).forEach(e=>{const tr=document.createElement('tr');const p=(cwd==='/'?'':cwd)+'/'+e.name;"
-"const name=document.createElement('td'); if(e.dir){const a=document.createElement('a');a.href='#';a.textContent='[D] '+e.name;a.onclick=(ev)=>{ev.preventDefault();cwd=p;refresh();};name.appendChild(a);} else {const a=document.createElement('a');a.href='/dl'+encodeURI(p)+'?dl=1';a.textContent=e.name;name.appendChild(a);} tr.appendChild(name);"
-"const sz=document.createElement('td'); sz.textContent=e.dir?'':e.size; tr.appendChild(sz);"
-"const act=document.createElement('td'); const rn=document.createElement('button'); rn.textContent='Rename'; rn.onclick=async()=>{const to=prompt('New name',e.name); if(!to||to===e.name) return; const base=cwd==='/'?'':cwd; await api('/api/rename?from='+encodeURIComponent(p)+'&to='+encodeURIComponent(base+'/'+to),{method:'POST'}); refresh();};"
-"const del=document.createElement('button'); del.textContent='Delete'; del.style.marginLeft='6px'; del.onclick=async()=>{if(!confirm('Delete '+e.name+'?')) return; await api('/api/delete?path='+encodeURIComponent(p),{method:'POST'}); refresh();}; act.appendChild(rn); act.appendChild(del); tr.appendChild(act); tb.appendChild(tr);}); }"
-"function up(){if(cwd==='/'||!cwd) return; const i=cwd.lastIndexOf('/'); cwd=i<=0?'/':cwd.slice(0,i); refresh();}"
-"async function mkdir(){const n=document.getElementById('mkdirName').value.trim(); if(!n) return; const p=(cwd==='/'?'':cwd)+'/'+n; await api('/api/mkdir?path='+encodeURIComponent(p),{method:'POST'}); document.getElementById('mkdirName').value=''; refresh();}"
-"async function upload(){const f=document.getElementById('upFile').files[0]; if(!f) return; const p=(cwd==='/'?'':cwd)+'/'+f.name; await api('/api/create?path='+encodeURIComponent(p)+'&size='+f.size,{method:'POST'}); const buf=await f.arrayBuffer(); const r=await fetch('/ul'+encodeURI(p)+'?offset=0',{method:'PUT',body:buf}); document.getElementById('status').textContent='upload '+f.name+': '+r.status; refresh();}"
-"async function btn(name){await fetch('/api/input?button='+encodeURIComponent(name),{method:'POST'}); setTimeout(tick,120); }"
-"function tick(){ if(document.getElementById('auto').checked){ const img=document.getElementById('screen'); img.src='/api/screen.bmp?t='+Date.now(); } }"
-"setInterval(tick,2000); refresh();"
-"</script></body></html>";
+#include "transfer_page.h"
 
-static void handle_index(int fd) { send_simple(fd, 200, "OK", "text/html; charset=utf-8", INDEX_HTML); }
+static void handle_index(int fd) {
+    size_t len = transfer_page_html_size;
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", len);
+    send_all(fd, transfer_page_html, len);
+}
+
 
 static void handle_input(TransferServer* s, int fd, const char* query) {
     char btn[64] = {0};
@@ -585,15 +547,29 @@ static void handle_client(TransferServer* s, int fd) {
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/input") == 0) { handle_input(s, fd, query); return; }
     if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(fd, path); return; }
     if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(fd, path, buf, hdr_len, body); return; }
-    if (strcmp(path, "/api/status") == 0) {
-        char b[320];
+    if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
+        uint64_t free_bytes = 0;
+        char b[384];
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d}",
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"3.1.0\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
-                 s->active_transfers);
+                 s->active_transfers,
+                 (unsigned long long)free_bytes);
         send_simple(fd, 200, "OK", "application/json", b); return;
+    }
+    if (strcmp(path, "/api/login") == 0 || strcmp(path, "/api/logout") == 0) {
+        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
+    }
+    if (strcmp(path, "/api/jobs") == 0) {
+        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true,\"jobs\":[]}"); return;
+    }
+    if (strcmp(path, "/api/cancel") == 0) {
+        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
+    }
+    if (strcmp(path, "/api/copy") == 0) {
+        send_simple(fd, 200, "OK", "application/json", "{\"ok\":false,\"error\":\"copy not supported yet\"}"); return;
     }
 
     send_json_error(fd, 404, "no such endpoint");

@@ -3905,9 +3905,7 @@ static void draw_settings(Ui* ui) {
             TransferServerStatus st; transfer_server_get_status(g_transfer_server, &st);
             uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
             if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip) {
-                uint32_t v = ip; /* nifm returns host order on Switch; print safely */
-                unsigned char* b = (unsigned char*)&v;
-                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
             }
             double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
             snprintf(line, sizeof(line), "ON  http://%s:%u  |  %.2f MB/s  |  active:%d", ipbuf, (unsigned)st.port, mbps, st.active_transfers);
@@ -7235,6 +7233,7 @@ int main(int argc, char** argv) {
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
+    nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
     if (g_transfer_enabled) {
@@ -7989,6 +7988,7 @@ int main(int argc, char** argv) {
     icon_prefetch_shutdown();
     free_icons();
     if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
+    nifmExit();
     http_global_exit();
     log_event("STOP SW2 Store %s", APP_VERSION);
     log_close();
