@@ -159,6 +159,25 @@ static void ts_account_up(size_t n) {
     }
 }
 
+static void ts_account_down(size_t n) {
+    g_ts_bytes_total += (uint64_t)n;
+    g_ts_bytes_window += (uint64_t)n;
+    g_ts_down_window += (uint64_t)n;
+    u64 now = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
+    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
+    u64 dt = now - g_ts_last_tick;
+    if (dt >= freq) {
+        g_ts_bps = (g_ts_bytes_window * freq) / dt;
+        g_ts_down_bps = (g_ts_down_window * freq) / dt;
+        g_ts_up_bps = (g_ts_up_window * freq) / dt;
+        g_ts_bytes_window = 0;
+        g_ts_down_window = 0;
+        g_ts_up_window = 0;
+        g_ts_last_tick = now;
+    }
+}
+
 static void job_update(Job* j, size_t n) {
     j->bytes_done += (uint64_t)n;
     j->window_bytes += (uint64_t)n;
@@ -221,10 +240,18 @@ static void job_finish(TransferServer* s, const char* path, int failed) {
     mutexUnlock(&s->jobs_lock);
 }
 
-static void job_add_bytes(TransferServer* s, const char* path, size_t n) {
+static void job_add_bytes(TransferServer* s, const char* path, size_t n, int direction) {
     mutexLock(&s->jobs_lock);
     for (int i = s->job_count - 1; i >= 0; i--) {
-        if (s->jobs[i].active && strcmp(s->jobs[i].path, path) == 0) { job_update(&s->jobs[i], n); break; }
+        if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
+            uint64_t add = (uint64_t)n;
+            if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done + add > s->jobs[i].bytes_total)
+                add = s->jobs[i].bytes_total - s->jobs[i].bytes_done;
+            job_update(&s->jobs[i], (size_t)add);
+            /* keep bps moving even when capped (retry) */
+            if (add == 0 && n > 0) { s->jobs[i].window_bytes += (uint64_t)n; }
+            break;
+        }
     }
     mutexUnlock(&s->jobs_lock);
 }
@@ -454,9 +481,11 @@ static void handle_api_rename(int fd, const char* query) {
 
 static void handle_api_move(int fd, const char* query) { handle_api_rename(fd, query); }
 
-static void handle_api_create(int fd, const char* query) {
+static void handle_api_create(TransferServer* s, int fd, const char* query) {
     char req[TS_MAX_PATH] = {0}, fs[TS_MAX_PATH] = {0};
+    char sz[32] = {0};
     query_get(query, "path", req, sizeof(req));
+    query_get(query, "size", sz, sizeof(sz));
     if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd, 400, "bad path"); return; }
     /* ensure parent */
     char tmp[TS_MAX_PATH]; snprintf(tmp, sizeof(tmp), "%s", fs);
@@ -464,6 +493,18 @@ static void handle_api_create(int fd, const char* query) {
     FILE* f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "create failed"); return; }
     fclose(f);
+    /* reset job so progress starts clean for a new upload */
+    mutexLock(&s->jobs_lock);
+    for (int i = 0; i < s->job_count; i++) {
+        if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 1) {
+            s->jobs[i].bytes_done = 0;
+            s->jobs[i].bytes_total = sz[0] ? (uint64_t)strtoull(sz,NULL,10) : s->jobs[i].bytes_total;
+            s->jobs[i].done = 0; s->jobs[i].failed = 0; s->jobs[i].active = 1;
+            s->jobs[i].bps = 0; s->jobs[i].window_bytes = 0; s->jobs[i].window_tick = 0;
+            break;
+        }
+    }
+    mutexUnlock(&s->jobs_lock);
     send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
 }
 
@@ -561,13 +602,13 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         fwrite(buf, 1, (size_t)n, f);
         remaining -= (long)n;
         pending += (size_t)n;
-        if (pending >= 524288 || remaining == 0) {
+        if (pending >= 524288) {
             ts_account_up(pending);
-            job_add_bytes(s, fs, pending);
+            job_add_bytes(s, fs, pending, 1);
             pending = 0;
         }
     }
-    if (pending > 0) { ts_account_up(pending); job_add_bytes(s, fs, pending); pending = 0; }
+    if (pending > 0) { ts_account_up(pending); job_add_bytes(s, fs, pending, 1); pending = 0; }
     free(buf);
     fclose(f);
     if (remaining != 0) { job_finish(s, fs, 1); send_json_error(fd, 500, "incomplete"); return; }
@@ -617,9 +658,9 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     while ((n = fread(buf, 1, TS_RECV_BUF, f)) > 0) {
         if (send_all(fd, buf, n) != 0) { failed = 1; break; }
         pending += n;
-        if (pending >= 524288) { job_add_bytes(s, fs, pending); pending = 0; }
+        if (pending >= 524288) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
     }
-    if (pending > 0) job_add_bytes(s, fs, pending);
+    if (pending > 0) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); }
     job_finish(s, fs, failed);
     free(buf);
     fclose(f);
@@ -796,7 +837,7 @@ static void handle_client(TransferServer* s, int fd) {
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/move") == 0) { handle_api_move(fd, query); return; }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/create") == 0) { handle_api_create(fd, query); return; }
+    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/create") == 0) { handle_api_create(s, fd, query); return; }
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/input") == 0) { handle_input(s, fd, query); return; }
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/touch") == 0) {
         char xs[16]={0}, ys[16]={0}; query_get(query, "x", xs, sizeof(xs)); query_get(query, "y", ys, sizeof(ys));
