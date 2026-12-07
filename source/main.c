@@ -6896,8 +6896,8 @@ static void activate_sidebar_index(int index) {
         return;
     }
     if (index == SIDEBAR_NAV_SYNC) {
-        catalog_sync_request();
-        set_status("Background catalog sync started.");
+        g_show_transfer_panel = !g_show_transfer_panel;
+        if (g_show_transfer_panel) set_status("Transfer panel. Port 7777 is open.");
         draw_shop(g_ui);
         return;
     }
