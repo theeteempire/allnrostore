@@ -578,10 +578,16 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (job) {
         if (known_total > 0 && known_total >= job->bytes_total) job->bytes_total = known_total;
         else if (known_total == 0 && chunk_end > job->bytes_total) job->bytes_total = chunk_end; /* unknown total, grow */
-        /* reset only for a true fresh start */
-        if (offset == 0 && (job->bytes_done == 0 || job->done || (job->bytes_total > 0 && job->bytes_done >= job->bytes_total && known_total > 0))) {
-            job->bytes_done = 0;
-            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+        /* reset only for a true fresh single-stream upload (whole file in one request).
+         * Do NOT reset for parallel chunked uploads where offset 0 is just one chunk. */
+        int whole_file = (offset == 0 && known_total > 0 && (uint64_t)clen == known_total);
+        int fresh_start = (offset == 0 && job->bytes_done == 0);
+        if (whole_file || fresh_start) {
+            /* but don't reset if this offset 0 chunk arrived late in an active parallel upload */
+            if (!(whole_file && job->bytes_done > 0 && job->bytes_done < known_total)) {
+                job->bytes_done = 0;
+                job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+            }
         }
         job->done = 0; job->failed = 0; job->active = 1;
     }
