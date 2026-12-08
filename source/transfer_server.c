@@ -186,6 +186,7 @@ static void job_update(Job* j, size_t n) {
 
 static void job_reset(Job* j) {
     j->bytes_done = 0;
+    j->bytes_total = 0;
     j->bps = 0;
     j->window_bytes = 0;
     j->window_tick = 0;
@@ -217,6 +218,7 @@ static void job_begin(TransferServer* s, const char* path, int direction, const 
                 snprintf(j->session, sizeof(j->session), "%s", have_session ? session : "");
             }
             j->active = 1;
+            j->failed = 0; /* a request for this job means it is alive again */
             mutexUnlock(&s->jobs_lock);
             return;
         }
