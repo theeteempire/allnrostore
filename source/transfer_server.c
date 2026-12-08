@@ -44,6 +44,7 @@ typedef struct {
     int active;
     int done;
     int failed;
+    u64 completed_tick;
 } Job;
 
 struct TransferServer {
@@ -578,15 +579,30 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (job) {
         if (known_total > 0 && known_total >= job->bytes_total) job->bytes_total = known_total;
         else if (known_total == 0 && chunk_end > job->bytes_total) job->bytes_total = chunk_end; /* unknown total, grow */
-        /* reset only for a true fresh single-stream upload (whole file in one request).
-         * Do NOT reset for parallel chunked uploads where offset 0 is just one chunk. */
+        /* reset only for a true fresh start.
+         * - whole single-stream upload (one request) => reset
+         * - /api/create already reset for chunked uploads
+         * - do NOT reset for parallel chunks/stragglers */
         int whole_file = (offset == 0 && known_total > 0 && (uint64_t)clen == known_total);
-        int fresh_start = (offset == 0 && job->bytes_done == 0);
-        if (whole_file || fresh_start) {
-            /* but don't reset if this offset 0 chunk arrived late in an active parallel upload */
-            if (!(whole_file && job->bytes_done > 0 && job->bytes_done < known_total)) {
+        int completed_prev = (job->done && job->bytes_total > 0 && job->bytes_done >= job->bytes_total);
+        if (whole_file) {
+            /* new single-stream upload */
+            job->bytes_done = 0;
+            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+            job->done = 0; job->failed = 0;
+        } else if (offset == 0 && job->bytes_done == 0) {
+            /* first chunk of a new chunked upload (after create reset) */
+            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+        } else if (completed_prev) {
+            u64 nowt = armGetSystemTick();
+            u64 age = nowt - job->completed_tick;
+            /* if completed very recently, likely a straggler chunk; otherwise new upload */
+            if (job->completed_tick != 0 && age < armNsToTicks(3000000000ULL)) {
+                /* straggler - keep done */
+            } else {
                 job->bytes_done = 0;
                 job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
+                job->done = 0; job->failed = 0; job->completed_tick = 0;
             }
         }
         job->done = 0; job->failed = 0; job->active = 1;
@@ -626,7 +642,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     for (int i = s->job_count - 1; i >= 0; i--) {
         if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 1) {
             if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done >= s->jobs[i].bytes_total) {
-                s->jobs[i].active = 0; s->jobs[i].done = 1; s->jobs[i].failed = 0;
+                s->jobs[i].active = 0; s->jobs[i].done = 1; s->jobs[i].failed = 0; s->jobs[i].completed_tick = armGetSystemTick();
             } else {
                 s->jobs[i].active = 1; s->jobs[i].done = 0;
             }
