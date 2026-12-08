@@ -199,14 +199,10 @@ static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int d
     for (int i = 0; i < s->job_count; i++) {
         if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
             Job* j = &s->jobs[i];
-            /* reset if previous run finished or this is a fresh start */
-            if (j->done || j->failed || (j->bytes_total > 0 && j->bytes_done >= j->bytes_total) || j->bytes_done == 0) {
-                j->bytes_done = 0;
-                j->bps = 0; j->window_bytes = 0; j->window_tick = 0;
-            }
+            /* Do not reset here; caller decides (create/offset logic handles fresh starts).
+             * This avoids oscillation when parallel chunks/stragglers arrive. */
+            if (j->failed) { j->bytes_done = 0; j->bps = 0; j->window_bytes = 0; j->window_tick = 0; j->failed = 0; j->done = 0; }
             j->active = 1;
-            j->failed = 0;
-            j->done = 0;
             if (total > 0) j->bytes_total = total;
             mutexUnlock(&s->jobs_lock);
             return j;
@@ -656,6 +652,17 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
              (unsigned long long)st.st_size, name);
     job_begin(s, fs, (uint64_t)st.st_size, 0);
+    /* fresh download: reset progress */
+    mutexLock(&s->jobs_lock);
+    for (int i = s->job_count - 1; i >= 0; i--) {
+        if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 0) {
+            s->jobs[i].bytes_done = 0; s->jobs[i].bytes_total = (uint64_t)st.st_size;
+            s->jobs[i].done = 0; s->jobs[i].failed = 0; s->jobs[i].active = 1;
+            s->jobs[i].bps = 0; s->jobs[i].window_bytes = 0; s->jobs[i].window_tick = 0;
+            break;
+        }
+    }
+    mutexUnlock(&s->jobs_lock);
     char* buf = (char*)malloc(TS_RECV_BUF);
     if (!buf) { fclose(f); job_finish(s, fs, 1); send_json_error(fd, 500, "oom"); return; }
     setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
