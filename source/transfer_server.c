@@ -199,6 +199,11 @@ static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int d
     for (int i = 0; i < s->job_count; i++) {
         if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
             Job* j = &s->jobs[i];
+            /* reset if previous run finished or this is a fresh start */
+            if (j->done || j->failed || (j->bytes_total > 0 && j->bytes_done >= j->bytes_total) || j->bytes_done == 0) {
+                j->bytes_done = 0;
+                j->bps = 0; j->window_bytes = 0; j->window_tick = 0;
+            }
             j->active = 1;
             j->failed = 0;
             j->done = 0;
