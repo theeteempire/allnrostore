@@ -20,7 +20,8 @@
 #include <sys/statvfs.h>
 
 #define TS_MAX_CLIENTS 4
-#define TS_MAX_CONN 8
+#define TS_MAX_CONN 16
+#define TS_MAX_UPLOADS 8
 #define TS_RECV_BUF 262144
 #define TS_MAX_PATH 768
 #define TS_MAX_HDR 8192
@@ -48,6 +49,22 @@ typedef struct {
     int failed;
     u64 completed_tick;
 } Job;
+
+/* One open file shared by every chunk request of the same upload.
+ * sdmc/FAT does not grow a file when a chunk is written past its end
+ * (fseek+fwrite silently stays at the old position), so the file must be
+ * sized once up front and all chunks written inside that size. Sharing the
+ * handle also avoids concurrent fopen() of the same path, which failed on
+ * the device, and keeps the many chunk requests of one upload cheap. */
+typedef struct {
+    int used;
+    char path[TS_MAX_PATH];
+    FILE* f;
+    int refs;
+    uint64_t total;
+    uint64_t pos;   /* current stream position (skip needless seeks) */
+    Mutex lock;     /* serialises fseek+fwrite on this file */
+} UlFile;
 
 struct TransferServer {
     volatile bool running;
@@ -101,6 +118,10 @@ struct TransferServer {
     int conn_fd[TS_MAX_CONN];
     int conn_started[TS_MAX_CONN];
     volatile int conn_busy[TS_MAX_CONN];
+
+    /* shared upload file handles (see UlFile) */
+    Mutex ul_lock;
+    UlFile uls[TS_MAX_UPLOADS];
 };
 
 static void set_err(char* err, size_t err_size, const char* fmt, ...) {
@@ -294,6 +315,138 @@ static void job_add_bytes(TransferServer* s, const char* path, size_t n, int dir
         }
     }
     mutexUnlock(&s->jobs_lock);
+}
+
+/* ---- shared upload file handles -------------------------------------- */
+
+static uint64_t ul_file_size(FILE* f) {
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0) return (uint64_t)st.st_size;
+    return 0;
+}
+
+static void ul_close(UlFile* e) {
+    if (!e->used) return;
+    mutexLock(&e->lock);
+    if (e->f) fclose(e->f);
+    e->f = NULL;
+    e->pos = 0;
+    e->total = 0;
+    e->path[0] = 0;
+    e->used = 0;
+    e->refs = 0;
+    mutexUnlock(&e->lock);
+}
+
+/* Size the file to the final length. Returns 0 when the size is right. */
+static int ul_size_to(UlFile* e, uint64_t total) {
+    if (!e || total == 0) return -1;
+    int rc = 0;
+    mutexLock(&e->lock);
+    if (!e->used || !e->f) rc = -1;
+    else if (ul_file_size(e->f) != total) {
+        fflush(e->f);
+        if (ftruncate(fileno(e->f), (off_t)total) != 0) rc = -1;
+        else e->pos = (uint64_t)-1; /* stream position is undefined after truncate */
+    }
+    if (rc == 0) e->total = total;
+    mutexUnlock(&e->lock);
+    return rc;
+}
+
+/* Returns a handle for this path (refs incremented) or NULL if none is free. */
+static UlFile* ul_acquire(TransferServer* s, const char* fs, uint64_t total) {
+    UlFile* e = NULL;
+    mutexLock(&s->ul_lock);
+    for (int i = 0; i < TS_MAX_UPLOADS; i++) {
+        if (s->uls[i].used && strcmp(s->uls[i].path, fs) == 0) { e = &s->uls[i]; break; }
+    }
+    if (!e) {
+        for (int i = 0; i < TS_MAX_UPLOADS; i++) {
+            if (!s->uls[i].used) { e = &s->uls[i]; break; }
+        }
+        if (!e) {
+            for (int i = 0; i < TS_MAX_UPLOADS; i++) {
+                if (s->uls[i].refs == 0) { ul_close(&s->uls[i]); e = &s->uls[i]; break; }
+            }
+        }
+        if (!e) { mutexUnlock(&s->ul_lock); return NULL; }
+        memset(e, 0, sizeof(*e));
+        mutexInit(&e->lock);
+        FILE* f = fopen(fs, "r+b");
+        if (!f) {
+            struct stat st;
+            if (stat(fs, &st) != 0) f = fopen(fs, "wb");
+        }
+        if (!f) { e->used = 0; mutexUnlock(&s->ul_lock); return NULL; }
+        e->used = 1;
+        e->f = f;
+        snprintf(e->path, sizeof(e->path), "%s", fs);
+        e->pos = (uint64_t)-1;
+        e->total = total;
+        if (total > 0) {
+            /* a chunk request that arrives without /api/create still size it */
+            ul_size_to(e, total);
+        }
+    } else if (total > e->total) {
+        ul_size_to(e, total);
+    }
+    e->refs++;
+    mutexUnlock(&s->ul_lock);
+    return e;
+}
+
+/* Writes len bytes at an absolute offset. Returns 0 on success. Never writes
+ * at a wrong position: if the seek does not land exactly there it fails. */
+static int ul_write(UlFile* e, uint64_t off, const void* buf, size_t len) {
+    if (!e || len == 0) return len == 0 ? 0 : -1;
+    int rc = 0;
+    mutexLock(&e->lock);
+    if (!e->used || !e->f) rc = -1;
+    else if (e->total > 0 && off + len > e->total) rc = -1;
+    if (rc == 0 && e->pos != off) {
+        if (fseek(e->f, (long)off, SEEK_SET) != 0) rc = -1;
+        else if ((uint64_t)ftell(e->f) != off) rc = -1;
+        e->pos = rc == 0 ? off : (uint64_t)-1;
+    }
+    if (rc == 0) {
+        size_t n = fwrite(buf, 1, len, e->f);
+        e->pos = off + n;
+        if (n != len) rc = -1;
+    }
+    mutexUnlock(&e->lock);
+    return rc;
+}
+
+static void ul_release(TransferServer* s, UlFile* e) {
+    if (!e) return;
+    mutexLock(&s->ul_lock);
+    if (e->used && e->refs > 0) {
+        e->refs--;
+        /* keep it open while other chunks are in flight, then let go so a
+         * finished upload does not keep a file handle on the SD card */
+        if (e->refs == 0) ul_close(e);
+    }
+    mutexUnlock(&s->ul_lock);
+}
+
+/* Drops a cached handle (used before truncating the file). In-flight chunk
+ * requests then fail cleanly instead of writing into the recreated file. */
+static void ul_forget(TransferServer* s, const char* fs) {
+    mutexLock(&s->ul_lock);
+    for (int i = 0; i < TS_MAX_UPLOADS; i++) {
+        if (s->uls[i].used && strcmp(s->uls[i].path, fs) == 0)
+            ul_close(&s->uls[i]);
+    }
+    mutexUnlock(&s->ul_lock);
+}
+
+static void ul_close_all(TransferServer* s) {
+    mutexLock(&s->ul_lock);
+    for (int i = 0; i < TS_MAX_UPLOADS; i++) {
+        if (s->uls[i].used) ul_close(&s->uls[i]);
+    }
+    mutexUnlock(&s->ul_lock);
 }
 
 static int send_all(int fd, const void* buf, size_t len) {
@@ -531,9 +684,16 @@ static void handle_api_create(TransferServer* s, int fd, const char* query) {
     /* ensure parent */
     char tmp[TS_MAX_PATH]; snprintf(tmp, sizeof(tmp), "%s", fs);
     char* slash = strrchr(tmp, '/'); if (slash && slash > tmp + 5) { *slash = 0; for (char* p = tmp + 6; *p; p++) { if (*p=='/') { *p=0; mkdir(tmp,0777); *p='/'; } } mkdir(tmp,0777); }
+    uint64_t want = sz[0] ? (uint64_t)strtoull(sz, NULL, 10) : 0;
+    ul_forget(s, fs);
     FILE* f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "create failed"); return; }
+    /* Give the file its final size now: chunks are written at arbitrary
+     * offsets and this filesystem cannot extend a file by seeking past EOF. */
+    int sized = 1;
+    if (want > 0) sized = (ftruncate(fileno(f), (off_t)want) == 0);
     fclose(f);
+    if (!sized) { send_json_error(fd, 507, "cannot size file"); return; }
     /* reset job so progress starts clean for a new upload session */
     char xsess[48] = {0};
     query_get(query, "x", xsess, sizeof(xsess));
@@ -609,37 +769,45 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     }
     long clen = header_content_length(headers);
     if (clen < 0) { send_json_error(fd, 400, "length required"); return; }
-
-    FILE* f = fopen(fs, "r+b");
-    if (!f) f = fopen(fs, "wb");
-    if (!f) { send_json_error(fd, 500, "open failed"); return; }
-    if (offset > 0) fseek(f, offset, SEEK_SET);
-    else fseek(f, 0, SEEK_SET);
+    if (offset < 0) offset = 0;
     uint64_t known_total = total_size > 0 ? (uint64_t)total_size : 0;
     uint64_t chunk_end = (uint64_t)offset + (uint64_t)clen;
+    /* Writing past a file's end does not extend it on this filesystem, so a
+     * chunked upload needs the final size up front (sent as total=). */
+    if (known_total == 0) known_total = chunk_end;
+    if (chunk_end > known_total) { send_json_error(fd, 400, "chunk past end"); return; }
+
     char xsess[48] = {0};
     if (q) query_get(q + 1, "x", xsess, sizeof(xsess));
+
+    UlFile* uf = ul_acquire(s, fs, known_total);
+    if (!uf) { send_json_error(fd, 503, "upload busy"); return; }
     job_begin(s, fs, 1, xsess);
-    job_set_total(s, fs, 1, known_total ? known_total : chunk_end);
+    job_set_total(s, fs, 1, known_total);
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
+    uint64_t woff = (uint64_t)offset;
     size_t pending = 0;
+    int failed = 0;
+    char* buf = (char*)malloc(TS_RECV_BUF);
+    if (!buf) { ul_release(s, uf); job_finish(s, fs, 1, 1); send_json_error(fd, 500, "oom"); return; }
     if (already > 0) {
         size_t take = already > (size_t)remaining ? (size_t)remaining : already;
-        fwrite(body_start, 1, take, f);
-        remaining -= (long)take;
-        pending += take;
+        if (ul_write(uf, woff, body_start, take) != 0) failed = 1;
+        else { remaining -= (long)take; woff += take; pending += take; }
     }
-    char* buf = (char*)malloc(TS_RECV_BUF);
-    if (!buf) { fclose(f); job_finish(s, fs, 1, 1); send_json_error(fd, 500, "oom"); return; }
-    setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
+    /* Keep reading the body even after a write error: answering while the
+     * client is still sending makes the browser report "Failed to fetch"
+     * instead of showing the real error. */
     while (remaining > 0) {
         size_t want = remaining > (long)TS_RECV_BUF ? (size_t)TS_RECV_BUF : (size_t)remaining;
         ssize_t n = recv(fd, buf, want, 0);
-        if (n <= 0) break;
-        fwrite(buf, 1, (size_t)n, f);
+        if (n <= 0) { failed = 1; break; }
         remaining -= (long)n;
+        if (failed) continue;
+        if (ul_write(uf, woff, buf, (size_t)n) != 0) { failed = 1; continue; }
+        woff += (uint64_t)n;
         pending += (size_t)n;
         if (pending >= 524288) {
             ts_account_up(pending);
@@ -649,8 +817,12 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     }
     if (pending > 0) { ts_account_up(pending); job_add_bytes(s, fs, pending, 1); pending = 0; }
     free(buf);
-    fclose(f);
-    if (remaining != 0) { job_finish(s, fs, 1, 1); send_json_error(fd, 500, "incomplete"); return; }
+    ul_release(s, uf);
+    if (failed || remaining != 0) {
+        job_finish(s, fs, 1, 1);
+        send_json_error(fd, 500, failed ? "write failed" : "incomplete");
+        return;
+    }
     /* Complete only when every byte of the file arrived (chunked uploads send many requests). */
     job_finish(s, fs, 1, 0);
     char resp[128];
@@ -1013,10 +1185,16 @@ static void server_thread(void* arg) {
             slot = i;
             break;
         }
-        if (slot < 0) { close(cfd); continue; } /* connection cap reached */
+        if (slot < 0) {
+            /* too many simultaneous connections: answer instead of dropping the
+             * connection, so the browser can retry instead of "Failed to fetch" */
+            send_json_error(cfd, 503, "busy");
+            close(cfd);
+            continue;
+        }
 
         ConnArg* a = (ConnArg*)malloc(sizeof(*a));
-        if (!a) { close(cfd); continue; }
+        if (!a) { send_json_error(cfd, 503, "busy"); close(cfd); continue; }
         a->s = s; a->fd = cfd; a->slot = slot;
         s->conn_fd[slot] = cfd;
         s->conn_busy[slot] = 1;
@@ -1050,6 +1228,7 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
     mutexInit(&s->frame_lock);
     mutexInit(&s->input_lock);
     mutexInit(&s->jobs_lock);
+    mutexInit(&s->ul_lock);
     ts_lock_init();
     for (int i = 0; i < TS_MAX_CONN; i++) { s->conn_fd[i] = -1; s->conn_busy[i] = 0; s->conn_started[i] = 0; }
     s->port = port ? port : 8181;
@@ -1108,6 +1287,7 @@ void transfer_server_stop(TransferServer* s) {
             s->conn_busy[i] = 0;
         }
     }
+    ul_close_all(s);
     mutexLock(&s->frame_lock);
     free(s->frame); s->frame = NULL; s->frame_valid = false;
     mutexUnlock(&s->frame_lock);
