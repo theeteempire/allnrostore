@@ -8250,6 +8250,7 @@ int main(int argc, char** argv) {
             /* L toggles Transfer Port panel; press again returns to All */
             g_show_transfer_panel = !g_show_transfer_panel;
             if (g_show_transfer_panel) {
+                g_transfer_scroll = 0; /* show the newest transfer first */
                 set_status("Transfer Port (L/B to return, R to close)");
             } else {
                 g_filter = FILTER_ALL;

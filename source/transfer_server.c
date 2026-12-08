@@ -20,6 +20,7 @@
 #include <sys/statvfs.h>
 
 #define TS_MAX_CLIENTS 4
+#define TS_MAX_CONN 8
 #define TS_RECV_BUF 262144
 #define TS_MAX_PATH 768
 #define TS_MAX_HDR 8192
@@ -35,6 +36,7 @@ typedef struct {
 typedef struct {
     char name[128];
     char path[512];
+    char session[48]; /* client transfer id (x=...); a new id = new transfer */
     uint64_t bytes_done;
     uint64_t bytes_total;
     uint64_t bps;
@@ -92,6 +94,13 @@ struct TransferServer {
     Mutex jobs_lock;
     Job jobs[TS_MAX_JOBS];
     int job_count;
+
+    /* one worker thread per client connection so parallel chunked transfers
+     * (and several files at once) really run in parallel */
+    Thread conn_threads[TS_MAX_CONN];
+    int conn_fd[TS_MAX_CONN];
+    int conn_started[TS_MAX_CONN];
+    volatile int conn_busy[TS_MAX_CONN];
 };
 
 static void set_err(char* err, size_t err_size, const char* fmt, ...) {
@@ -123,62 +132,43 @@ static volatile uint64_t g_ts_up_window = 0;
 static volatile uint64_t g_ts_down_bps = 0;
 static volatile uint64_t g_ts_up_bps = 0;
 
-static void ts_account(size_t n) {
-    g_ts_bytes_total += (uint64_t)n;
-    g_ts_bytes_window += (uint64_t)n;
-    g_ts_down_window += (uint64_t)n;
-    u64 now = armGetSystemTick();
-    u64 freq = armGetSystemTickFreq();
-    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
-    u64 dt = now - g_ts_last_tick;
-    if (dt >= freq) {
-        g_ts_bps = (g_ts_bytes_window * freq) / dt;
-        g_ts_down_bps = (g_ts_down_window * freq) / dt;
-        g_ts_up_bps = (g_ts_up_window * freq) / dt;
-        g_ts_bytes_window = 0;
-        g_ts_down_window = 0;
-        g_ts_up_window = 0;
-        g_ts_last_tick = now;
-    }
+/* Connections are handled by several threads now, so the counters need a lock. */
+static Mutex g_ts_lock;
+static bool g_ts_lock_ready = false;
+
+static void ts_lock_init(void) {
+    if (!g_ts_lock_ready) { mutexInit(&g_ts_lock); g_ts_lock_ready = true; }
 }
 
-static void ts_account_up(size_t n) {
+/* dir: 0 = both/other, 1 = upload (client -> Switch), 2 = download (Switch -> client) */
+static void ts_bump(size_t n, int dir) {
+    mutexLock(&g_ts_lock);
     g_ts_bytes_total += (uint64_t)n;
     g_ts_bytes_window += (uint64_t)n;
-    g_ts_up_window += (uint64_t)n;
+    if (dir == 1) g_ts_up_window += (uint64_t)n;
+    else if (dir == 2) g_ts_down_window += (uint64_t)n;
+    else { g_ts_down_window += (uint64_t)n; g_ts_up_window += (uint64_t)n; }
     u64 now = armGetSystemTick();
     u64 freq = armGetSystemTickFreq();
-    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
-    u64 dt = now - g_ts_last_tick;
-    if (dt >= freq) {
-        g_ts_bps = (g_ts_bytes_window * freq) / dt;
-        g_ts_down_bps = (g_ts_down_window * freq) / dt;
-        g_ts_up_bps = (g_ts_up_window * freq) / dt;
-        g_ts_bytes_window = 0;
-        g_ts_down_window = 0;
-        g_ts_up_window = 0;
+    if (!g_ts_last_tick) {
         g_ts_last_tick = now;
+    } else {
+        u64 dt = now - g_ts_last_tick;
+        if (dt >= freq) {
+            g_ts_bps = (g_ts_bytes_window * freq) / dt;
+            g_ts_down_bps = (g_ts_down_window * freq) / dt;
+            g_ts_up_bps = (g_ts_up_window * freq) / dt;
+            g_ts_bytes_window = 0;
+            g_ts_down_window = 0;
+            g_ts_up_window = 0;
+            g_ts_last_tick = now;
+        }
     }
+    mutexUnlock(&g_ts_lock);
 }
 
-static void ts_account_down(size_t n) {
-    g_ts_bytes_total += (uint64_t)n;
-    g_ts_bytes_window += (uint64_t)n;
-    g_ts_down_window += (uint64_t)n;
-    u64 now = armGetSystemTick();
-    u64 freq = armGetSystemTickFreq();
-    if (!g_ts_last_tick) { g_ts_last_tick = now; return; }
-    u64 dt = now - g_ts_last_tick;
-    if (dt >= freq) {
-        g_ts_bps = (g_ts_bytes_window * freq) / dt;
-        g_ts_down_bps = (g_ts_down_window * freq) / dt;
-        g_ts_up_bps = (g_ts_up_window * freq) / dt;
-        g_ts_bytes_window = 0;
-        g_ts_down_window = 0;
-        g_ts_up_window = 0;
-        g_ts_last_tick = now;
-    }
-}
+static void ts_account_up(size_t n) { ts_bump(n, 1); }
+static void ts_account_down(size_t n) { ts_bump(n, 2); }
 
 static void job_update(Job* j, size_t n) {
     j->bytes_done += (uint64_t)n;
@@ -194,19 +184,41 @@ static void job_update(Job* j, size_t n) {
     }
 }
 
-static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int direction) {
+static void job_reset(Job* j) {
+    j->bytes_done = 0;
+    j->bps = 0;
+    j->window_bytes = 0;
+    j->window_tick = 0;
+    j->done = 0;
+    j->failed = 0;
+    j->completed_tick = 0;
+}
+
+/* Starts (or joins) a transfer job. A job is identified by path+direction and
+ * belongs to one client transfer "session" (the x= id the web page sends).
+ * A different session means a genuinely new transfer, so progress restarts.
+ * Parallel chunks of the same transfer share the session and are summed.
+ * Without a session id each request is treated as a whole transfer. */
+static void job_begin(TransferServer* s, const char* path, int direction, const char* session) {
+    int have_session = (session && session[0] != 0);
     mutexLock(&s->jobs_lock);
-    /* reuse existing job for same path+direction (chunked uploads create many requests) */
+    /* reuse existing job for same path+direction (chunked transfers create many requests) */
     for (int i = 0; i < s->job_count; i++) {
         if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
             Job* j = &s->jobs[i];
-            /* Do not reset here; caller decides (create/offset logic handles fresh starts).
-             * This avoids oscillation when parallel chunks/stragglers arrive. */
-            if (j->failed) { j->bytes_done = 0; j->bps = 0; j->window_bytes = 0; j->window_tick = 0; j->failed = 0; j->done = 0; }
+            int new_run = 0;
+            if (have_session) {
+                if (strcmp(j->session, session) != 0) new_run = 1;
+            } else if (j->done || j->failed) {
+                new_run = 1;
+            }
+            if (new_run) {
+                job_reset(j);
+                snprintf(j->session, sizeof(j->session), "%s", have_session ? session : "");
+            }
             j->active = 1;
-            if (total > 0) j->bytes_total = total;
             mutexUnlock(&s->jobs_lock);
-            return j;
+            return;
         }
     }
     /* reuse slot: remove oldest done if full */
@@ -222,20 +234,43 @@ static Job* job_begin(TransferServer* s, const char* path, uint64_t total, int d
     const char* name = strrchr(path, '/'); name = name ? name + 1 : path;
     snprintf(j->name, sizeof(j->name), "%s", name);
     snprintf(j->path, sizeof(j->path), "%s", path);
-    j->bytes_total = total;
+    snprintf(j->session, sizeof(j->session), "%s", have_session ? session : "");
     j->direction = direction;
     j->active = 1;
     mutexUnlock(&s->jobs_lock);
-    return j;
 }
 
-static void job_finish(TransferServer* s, const char* path, int failed) {
+/* Sets/raises the total size of a job (file size or growing chunk end). */
+static void job_set_total(TransferServer* s, const char* path, int direction, uint64_t total) {
+    if (total == 0) return;
     mutexLock(&s->jobs_lock);
     for (int i = s->job_count - 1; i >= 0; i--) {
-        if (s->jobs[i].active && strcmp(s->jobs[i].path, path) == 0) {
-            s->jobs[i].active = 0;
-            s->jobs[i].done = !failed;
-            s->jobs[i].failed = failed ? 1 : 0;
+        if (strcmp(s->jobs[i].path, path) == 0 && s->jobs[i].direction == direction) {
+            if (total > s->jobs[i].bytes_total) s->jobs[i].bytes_total = total;
+            break;
+        }
+    }
+    mutexUnlock(&s->jobs_lock);
+}
+
+static void job_finish(TransferServer* s, const char* path, int direction, int failed) {
+    mutexLock(&s->jobs_lock);
+    for (int i = s->job_count - 1; i >= 0; i--) {
+        if (s->jobs[i].active && s->jobs[i].direction == direction && strcmp(s->jobs[i].path, path) == 0) {
+            if (failed) {
+                s->jobs[i].failed = 1;
+                s->jobs[i].done = 0;
+                s->jobs[i].active = 0;
+            } else if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done >= s->jobs[i].bytes_total) {
+                /* all bytes of the file arrived */
+                s->jobs[i].active = 0;
+                s->jobs[i].done = 1;
+                s->jobs[i].failed = 0;
+                s->jobs[i].completed_tick = armGetSystemTick();
+            } else {
+                /* a chunk finished, more requests for this transfer are coming */
+                s->jobs[i].active = 1;
+            }
             if (s->jobs[i].bps == 0 && s->jobs[i].bytes_done > 0) s->jobs[i].bps = g_ts_bps;
             break;
         }
@@ -270,7 +305,8 @@ static int send_all(int fd, const void* buf, size_t len) {
         if (n == 0) return -1;
         p += (size_t)n;
         len -= (size_t)n;
-        ts_account((size_t)n);
+        /* Speed/bytes are accounted by the transfer handlers themselves
+         * (headers, thumbnails and the remote view must not inflate them). */
     }
     return 0;
 }
@@ -496,7 +532,9 @@ static void handle_api_create(TransferServer* s, int fd, const char* query) {
     FILE* f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "create failed"); return; }
     fclose(f);
-    /* reset job so progress starts clean for a new upload */
+    /* reset job so progress starts clean for a new upload session */
+    char xsess[48] = {0};
+    query_get(query, "x", xsess, sizeof(xsess));
     mutexLock(&s->jobs_lock);
     for (int i = 0; i < s->job_count; i++) {
         if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 1) {
@@ -504,6 +542,8 @@ static void handle_api_create(TransferServer* s, int fd, const char* query) {
             s->jobs[i].bytes_total = sz[0] ? (uint64_t)strtoull(sz,NULL,10) : s->jobs[i].bytes_total;
             s->jobs[i].done = 0; s->jobs[i].failed = 0; s->jobs[i].active = 1;
             s->jobs[i].bps = 0; s->jobs[i].window_bytes = 0; s->jobs[i].window_tick = 0;
+            s->jobs[i].completed_tick = 0;
+            snprintf(s->jobs[i].session, sizeof(s->jobs[i].session), "%s", xsess);
             break;
         }
     }
@@ -575,38 +615,10 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     else fseek(f, 0, SEEK_SET);
     uint64_t known_total = total_size > 0 ? (uint64_t)total_size : 0;
     uint64_t chunk_end = (uint64_t)offset + (uint64_t)clen;
-    Job* job = job_begin(s, fs, known_total ? known_total : chunk_end, 1);
-    if (job) {
-        if (known_total > 0 && known_total >= job->bytes_total) job->bytes_total = known_total;
-        else if (known_total == 0 && chunk_end > job->bytes_total) job->bytes_total = chunk_end; /* unknown total, grow */
-        /* reset only for a true fresh start.
-         * - whole single-stream upload (one request) => reset
-         * - /api/create already reset for chunked uploads
-         * - do NOT reset for parallel chunks/stragglers */
-        int whole_file = (offset == 0 && known_total > 0 && (uint64_t)clen == known_total);
-        int completed_prev = (job->done && job->bytes_total > 0 && job->bytes_done >= job->bytes_total);
-        if (whole_file) {
-            /* new single-stream upload */
-            job->bytes_done = 0;
-            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
-            job->done = 0; job->failed = 0;
-        } else if (offset == 0 && job->bytes_done == 0) {
-            /* first chunk of a new chunked upload (after create reset) */
-            job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
-        } else if (completed_prev) {
-            u64 nowt = armGetSystemTick();
-            u64 age = nowt - job->completed_tick;
-            /* if completed very recently, likely a straggler chunk; otherwise new upload */
-            if (job->completed_tick != 0 && age < armNsToTicks(3000000000ULL)) {
-                /* straggler - keep done */
-            } else {
-                job->bytes_done = 0;
-                job->window_bytes = 0; job->window_tick = 0; job->bps = 0;
-                job->done = 0; job->failed = 0; job->completed_tick = 0;
-            }
-        }
-        job->done = 0; job->failed = 0; job->active = 1;
-    }
+    char xsess[48] = {0};
+    if (q) query_get(q + 1, "x", xsess, sizeof(xsess));
+    job_begin(s, fs, 1, xsess);
+    job_set_total(s, fs, 1, known_total ? known_total : chunk_end);
 
     size_t already = hdr_len - (size_t)(body_start - headers);
     long remaining = clen;
@@ -618,7 +630,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         pending += take;
     }
     char* buf = (char*)malloc(TS_RECV_BUF);
-    if (!buf) { fclose(f); job_finish(s, fs, 1); send_json_error(fd, 500, "oom"); return; }
+    if (!buf) { fclose(f); job_finish(s, fs, 1, 1); send_json_error(fd, 500, "oom"); return; }
     setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
     while (remaining > 0) {
         size_t want = remaining > (long)TS_RECV_BUF ? (size_t)TS_RECV_BUF : (size_t)remaining;
@@ -636,26 +648,15 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (pending > 0) { ts_account_up(pending); job_add_bytes(s, fs, pending, 1); pending = 0; }
     free(buf);
     fclose(f);
-    if (remaining != 0) { job_finish(s, fs, 1); send_json_error(fd, 500, "incomplete"); return; }
-    /* Mark complete only when total file received (chunked uploads send many requests). */
-    mutexLock(&s->jobs_lock);
-    for (int i = s->job_count - 1; i >= 0; i--) {
-        if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 1) {
-            if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done >= s->jobs[i].bytes_total) {
-                s->jobs[i].active = 0; s->jobs[i].done = 1; s->jobs[i].failed = 0; s->jobs[i].completed_tick = armGetSystemTick();
-            } else {
-                s->jobs[i].active = 1; s->jobs[i].done = 0;
-            }
-            break;
-        }
-    }
-    mutexUnlock(&s->jobs_lock);
+    if (remaining != 0) { job_finish(s, fs, 1, 1); send_json_error(fd, 500, "incomplete"); return; }
+    /* Complete only when every byte of the file arrived (chunked uploads send many requests). */
+    job_finish(s, fs, 1, 0);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"written\":%ld}", clen);
     send_simple(fd, 200, "OK", "application/json", resp);
 }
 
-static void handle_dl(TransferServer* s, int fd, const char* url_path) {
+static void handle_dl(TransferServer* s, int fd, const char* url_path, const char* headers, int head_only) {
     const char* p = url_path + 3; /* /dl */
     char path_enc[TS_MAX_PATH] = {0};
     const char* q = strchr(p, '?');
@@ -671,33 +672,64 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path) {
     FILE* f = fopen(fs, "rb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     const char* name = strrchr(fs, '/'); name = name ? name + 1 : fs;
-    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-             (unsigned long long)st.st_size, name);
-    job_begin(s, fs, (uint64_t)st.st_size, 0);
-    /* fresh download: reset progress */
-    mutexLock(&s->jobs_lock);
-    for (int i = s->job_count - 1; i >= 0; i--) {
-        if (strcmp(s->jobs[i].path, fs) == 0 && s->jobs[i].direction == 0) {
-            s->jobs[i].bytes_done = 0; s->jobs[i].bytes_total = (uint64_t)st.st_size;
-            s->jobs[i].done = 0; s->jobs[i].failed = 0; s->jobs[i].active = 1;
-            s->jobs[i].bps = 0; s->jobs[i].window_bytes = 0; s->jobs[i].window_tick = 0;
-            break;
+
+    /* HTTP Range: the web page downloads big files in parallel chunks
+     * (one request per chunk). Without this the whole file was sent for
+     * every chunk request, which duplicated traffic and broke progress. */
+    uint64_t file_size = (uint64_t)st.st_size;
+    uint64_t start = 0, len = file_size;
+    int partial = 0;
+    const char* rng = ci_find(headers, "\r\nRange:");
+    if (rng) {
+        const char* eq = strchr(rng, '=');
+        unsigned long long a = 0, b = 0;
+        if (eq && sscanf(eq + 1, "%llu-%llu", &a, &b) == 2 &&
+            b >= a && a < file_size) {
+            if (b >= file_size) b = file_size - 1;
+            start = (uint64_t)a;
+            len = (uint64_t)(b - a + 1);
+            partial = 1;
         }
     }
-    mutexUnlock(&s->jobs_lock);
+    if (head_only) {
+        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                 (unsigned long long)file_size);
+        fclose(f);
+        return;
+    }
+    if (partial) {
+        send_fmt(fd, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Range: bytes %llu-%llu/%llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                 (unsigned long long)len,
+                 (unsigned long long)start, (unsigned long long)(start + len - 1),
+                 (unsigned long long)file_size, name);
+    } else {
+        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                 (unsigned long long)file_size, name);
+    }
+
+    char xsess[48] = {0};
+    if (q) query_get(q + 1, "x", xsess, sizeof(xsess));
+    job_begin(s, fs, 0, xsess);
+    job_set_total(s, fs, 0, file_size);
+    if (start > 0) fseek(f, (long)start, SEEK_SET);
+
     char* buf = (char*)malloc(TS_RECV_BUF);
-    if (!buf) { fclose(f); job_finish(s, fs, 1); send_json_error(fd, 500, "oom"); return; }
+    if (!buf) { fclose(f); job_finish(s, fs, 0, 1); send_json_error(fd, 500, "oom"); return; }
     setvbuf(f, NULL, _IOFBF, TS_RECV_BUF);
-    size_t n;
+    uint64_t left = len;
     size_t pending = 0;
     int failed = 0;
-    while ((n = fread(buf, 1, TS_RECV_BUF, f)) > 0) {
+    while (left > 0) {
+        size_t want = left > TS_RECV_BUF ? TS_RECV_BUF : (size_t)left;
+        size_t n = fread(buf, 1, want, f);
+        if (n == 0) { failed = 1; break; }
         if (send_all(fd, buf, n) != 0) { failed = 1; break; }
+        left -= (uint64_t)n;
         pending += n;
         if (pending >= 524288) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
     }
     if (pending > 0) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); }
-    job_finish(s, fs, failed);
+    job_finish(s, fs, 0, failed);
     free(buf);
     fclose(f);
 }
@@ -890,7 +922,10 @@ static void handle_client(TransferServer* s, int fd) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
         return;
     }
-    if (strncmp(path, "/dl/", 4) == 0 && strcmp(method, "GET") == 0) { handle_dl(s, fd, path); return; }
+    if (strncmp(path, "/dl/", 4) == 0 && (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0)) {
+        handle_dl(s, fd, path, buf, strcmp(method, "HEAD") == 0);
+        return;
+    }
     if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(s, fd, path, buf, hdr_len, body); return; }
     if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
         uint64_t free_bytes = 0;
@@ -924,6 +959,26 @@ static void handle_client(TransferServer* s, int fd) {
     send_json_error(fd, 404, "no such endpoint");
 }
 
+typedef struct {
+    TransferServer* s;
+    int fd;
+    int slot;
+} ConnArg;
+
+static void conn_worker(void* arg) {
+    ConnArg* a = (ConnArg*)arg;
+    TransferServer* s = a->s;
+    int fd = a->fd;
+    int slot = a->slot;
+    free(a);
+    s->active_transfers++;
+    handle_client(s, fd);
+    close(fd);
+    s->active_transfers--;
+    s->conn_fd[slot] = -1;
+    s->conn_busy[slot] = 0;
+}
+
 static void server_thread(void* arg) {
     TransferServer* s = (TransferServer*)arg;
     while (s->running) {
@@ -942,10 +997,45 @@ static void server_thread(void* arg) {
         int sb = 512 * 1024;
         setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
         setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
-        s->active_transfers++;
-        handle_client(s, cfd);
-        close(cfd);
-        s->active_transfers--;
+
+        /* Give the connection its own thread so parallel chunked transfers
+         * actually run at the same time instead of being handled one by one. */
+        int slot = -1;
+        for (int i = 0; i < TS_MAX_CONN; i++) {
+            if (s->conn_busy[i]) continue;
+            if (s->conn_started[i]) {
+                threadWaitForExit(&s->conn_threads[i]);
+                threadClose(&s->conn_threads[i]);
+                s->conn_started[i] = 0;
+            }
+            slot = i;
+            break;
+        }
+        if (slot < 0) { close(cfd); continue; } /* connection cap reached */
+
+        ConnArg* a = (ConnArg*)malloc(sizeof(*a));
+        if (!a) { close(cfd); continue; }
+        a->s = s; a->fd = cfd; a->slot = slot;
+        s->conn_fd[slot] = cfd;
+        s->conn_busy[slot] = 1;
+        Result rc = threadCreate(&s->conn_threads[slot], conn_worker, a, NULL, 0x10000, 0x2B, -2);
+        if (R_FAILED(rc)) {
+            s->conn_fd[slot] = -1;
+            s->conn_busy[slot] = 0;
+            free(a);
+            close(cfd);
+            continue;
+        }
+        s->conn_started[slot] = 1;
+        rc = threadStart(&s->conn_threads[slot]);
+        if (R_FAILED(rc)) {
+            threadClose(&s->conn_threads[slot]);
+            s->conn_started[slot] = 0;
+            s->conn_fd[slot] = -1;
+            s->conn_busy[slot] = 0;
+            free(a);
+            close(cfd);
+        }
     }
 }
 
@@ -958,6 +1048,8 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
     mutexInit(&s->frame_lock);
     mutexInit(&s->input_lock);
     mutexInit(&s->jobs_lock);
+    ts_lock_init();
+    for (int i = 0; i < TS_MAX_CONN; i++) { s->conn_fd[i] = -1; s->conn_busy[i] = 0; s->conn_started[i] = 0; }
     s->port = port ? port : 8181;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -973,7 +1065,7 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
         set_err(err, err_size, "bind failed (port %u)", (unsigned)s->port);
         close(fd); free(s); return -1;
     }
-    if (listen(fd, 4) != 0) { set_err(err, err_size, "listen failed"); close(fd); free(s); return -1; }
+    if (listen(fd, 32) != 0) { set_err(err, err_size, "listen failed"); close(fd); free(s); return -1; }
 
     s->listen_fd = fd;
     s->running = true;
@@ -1002,6 +1094,18 @@ void transfer_server_stop(TransferServer* s) {
     s->running = false;
     if (s->listen_fd >= 0) { shutdown(s->listen_fd, SHUT_RDWR); close(s->listen_fd); s->listen_fd = -1; }
     if (s->thread_started) { threadWaitForExit(&s->thread); threadClose(&s->thread); s->thread_started = false; }
+    /* stop any connection workers still running */
+    for (int i = 0; i < TS_MAX_CONN; i++) {
+        if (s->conn_fd[i] >= 0) { shutdown(s->conn_fd[i], SHUT_RDWR); }
+    }
+    for (int i = 0; i < TS_MAX_CONN; i++) {
+        if (s->conn_started[i]) {
+            threadWaitForExit(&s->conn_threads[i]);
+            threadClose(&s->conn_threads[i]);
+            s->conn_started[i] = 0;
+            s->conn_busy[i] = 0;
+        }
+    }
     mutexLock(&s->frame_lock);
     free(s->frame); s->frame = NULL; s->frame_valid = false;
     mutexUnlock(&s->frame_lock);
@@ -1080,19 +1184,26 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
         out->hist_up[i] = s->hist_up[i];
     }
     mutexLock(&s->jobs_lock);
-    out->job_count = s->job_count;
-    if (out->job_count > TS_MAX_JOBS) out->job_count = TS_MAX_JOBS;
-    for (int i = 0; i < out->job_count; i++) {
-        snprintf(out->jobs[i].name, sizeof(out->jobs[i].name), "%s", s->jobs[i].name);
-        snprintf(out->jobs[i].path, sizeof(out->jobs[i].path), "%s", s->jobs[i].path);
-        out->jobs[i].bytes_done = s->jobs[i].bytes_done;
-        out->jobs[i].bytes_total = s->jobs[i].bytes_total;
-        out->jobs[i].bps = s->jobs[i].bps;
-        out->jobs[i].direction = s->jobs[i].direction;
-        out->jobs[i].active = s->jobs[i].active;
-        out->jobs[i].done = s->jobs[i].done;
-        out->jobs[i].failed = s->jobs[i].failed;
+    /* Newest first, and transfers still running before finished history,
+     * so the live progress the user cares about is the top row. */
+    int out_n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = s->job_count - 1; i >= 0 && out_n < TS_MAX_JOBS; i--) {
+            int want_active = (pass == 0);
+            if ((s->jobs[i].active != 0) != want_active) continue;
+            snprintf(out->jobs[out_n].name, sizeof(out->jobs[out_n].name), "%s", s->jobs[i].name);
+            snprintf(out->jobs[out_n].path, sizeof(out->jobs[out_n].path), "%s", s->jobs[i].path);
+            out->jobs[out_n].bytes_done = s->jobs[i].bytes_done;
+            out->jobs[out_n].bytes_total = s->jobs[i].bytes_total;
+            out->jobs[out_n].bps = s->jobs[i].bps;
+            out->jobs[out_n].direction = s->jobs[i].direction;
+            out->jobs[out_n].active = s->jobs[i].active;
+            out->jobs[out_n].done = s->jobs[i].done;
+            out->jobs[out_n].failed = s->jobs[i].failed;
+            out_n++;
+        }
     }
+    out->job_count = out_n;
     mutexUnlock(&s->jobs_lock);
 }
 
