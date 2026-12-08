@@ -566,10 +566,11 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     long clen = header_content_length(headers);
     if (clen < 0) { send_json_error(fd, 400, "length required"); return; }
 
-    FILE* f = fopen(fs, offset > 0 ? "r+b" : "wb");
+    FILE* f = fopen(fs, "r+b");
     if (!f) f = fopen(fs, "wb");
     if (!f) { send_json_error(fd, 500, "open failed"); return; }
     if (offset > 0) fseek(f, offset, SEEK_SET);
+    else fseek(f, 0, SEEK_SET);
     uint64_t known_total = total_size > 0 ? (uint64_t)total_size : 0;
     uint64_t chunk_end = (uint64_t)offset + (uint64_t)clen;
     Job* job = job_begin(s, fs, known_total ? known_total : chunk_end, 1);
