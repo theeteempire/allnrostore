@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0.2"
+#define APP_VERSION "4.0.3"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -2863,8 +2863,8 @@ static void draw_footer_chips(Ui* ui) {
         {"RS Ver", TCH_FOOTER_VERSIONS},
         {"Cat", TCH_FOOTER_CATEGORY},
         {"Icons", TCH_FOOTER_ICONS},
-        {"+Update all", TCH_FOOTER_UPDATE_ALL},
-        {"B Exit", TCH_FOOTER_EXIT},
+        {"R Update all", TCH_FOOTER_UPDATE_ALL},
+        {"+ Exit", TCH_FOOTER_EXIT},
     };
     const int bar_x = SIDEBAR_WIDTH;
     ui_rect(ui, bar_x, 660, UI_WIDTH - bar_x, 60, COLOR_PANEL);
@@ -3210,7 +3210,7 @@ static void draw_shop_content(Ui* ui) {
         } else {
             ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
             ui_text(ui, CONTENT_X + 24, 198,
-                    "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
+                    "Press R to update all, or ZR for repo actions.", 16, COLOR_MUTED);
             ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
             touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
         }
@@ -3418,7 +3418,7 @@ static void draw_repo_manager(Ui* ui) {
     const int entries = repo_entry_count();
     if (!entries) {
         ui_text(ui, 24, 100, "No repositories.", 20, COLOR_TEXT);
-        ui_text(ui, 24, 132, "Press R on the shop screen to add one.", 15, COLOR_MUTED);
+        ui_text(ui, 24, 132, "Press + on this screen to add one.", 15, COLOR_MUTED);
     } else {
         for (int row = 0; row < REPO_VISIBLE_ROWS; row++) {
             const int i = g_repo_scroll + row;
@@ -7948,11 +7948,11 @@ int main(int argc, char** argv) {
                 draw_log_screen(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
-            } else if ((down & HidNpadButton_R) || key_test) {
+            } else if ((down & HidNpadButton_Plus) || key_test) {
                 g_return_to_repos = true;
                 add_test_repo();
                 g_return_to_repos = false;
-            } else if ((down & HidNpadButton_R) || key_add) {
+            } else if ((down & HidNpadButton_Plus) || key_add) {
                 g_return_to_repos = true;
                 add_repository();
                 g_return_to_repos = false;
@@ -8099,7 +8099,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        if (down & HidNpadButton_R) {
+        if (down & HidNpadButton_Plus) {
             break; /* close program */
         }
 
@@ -8297,7 +8297,7 @@ int main(int argc, char** argv) {
                 clamp_selection();
             }
             changed = true;
-        } else if (down & HidNpadButton_Plus) {
+        } else if (down & HidNpadButton_R) {
             update_all_apps(&pad);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
