@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0.1"
+#define APP_VERSION "4.0.2"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -2989,8 +2989,7 @@ static void draw_shop_content(Ui* ui) {
         int px = panel_x + 18;
         int py = panel_y + 16;
         ui_text(ui, px, py, "Transfer Port", 28, COLOR_TEXT);
-        ui_text(ui, px + 210, py + 8, "All NRO Store", 12, COLOR_MUTED);
-        ui_fill_gradient(ui, px, py + 38, 54, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        ui_text(ui, px + 210, py + 10, "All NRO Store v" APP_VERSION "  ·  +/B close", 12, COLOR_MUTED);
 
         TransferServerStatus st;
         memset(&st, 0, sizeof(st));
@@ -3000,37 +2999,23 @@ static void draw_shop_content(Ui* ui) {
         if (g_transfer_server) transfer_server_get_status(g_transfer_server, &st);
 
         char line[320];
-        /* URL pill */
+        /* URL + status on the right side of the title row (saves vertical space). */
         snprintf(line, sizeof(line), "http://%s:%u", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
-        int urlw = ui_text_width(ui, line, 15) + 28;
-        if (urlw < 260) urlw = 260;
-        ui_rect_rounded(ui, px, py + 54, urlw, 34, 10, RGBA8(36, 44, 72, 255));
-        ui_rect_rounded_outline(ui, px, py + 54, urlw, 34, 10, 1, RGBA8(90, 110, 170, 180));
-        ui_text(ui, px + 12, py + 62, line, 15, RGBA8(138, 180, 255, 255));
-
-        /* status pill */
+        int urlw = ui_text_width(ui, line, 14) + 26;
+        if (urlw < 230) urlw = 230;
         const char* sttxt = g_transfer_server ? "OPEN" : "OFF";
         u32 stc = g_transfer_server ? COLOR_GREEN : COLOR_RED;
-        ui_rect_rounded(ui, px + urlw + 12, py + 56, 72, 30, 15, RGBA8(34, 50, 44, 255));
-        ui_text(ui, px + urlw + 30, py + 63, sttxt, 12, stc);
+        int stw = 66;
+        int urlx = panel_x + panel_w - 18 - stw - 10 - urlw;
+        if (urlx < px + 470) urlx = px + 470;
+        int urly = py - 2;
+        ui_rect_rounded(ui, urlx, urly, urlw, 32, 10, RGBA8(36, 44, 72, 255));
+        ui_rect_rounded_outline(ui, urlx, urly, urlw, 32, 10, 1, RGBA8(90, 110, 170, 180));
+        ui_text(ui, urlx + 12, urly + 8, line, 14, RGBA8(138, 180, 255, 255));
+        ui_rect_rounded(ui, urlx + urlw + 10, urly + 1, stw, 30, 15, RGBA8(34, 50, 44, 255));
+        ui_text(ui, urlx + urlw + 28, urly + 8, sttxt, 12, stc);
 
-        /* stats */
-        double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
-        int up_count = 0, down_count = 0, done_count = 0;
-        for (int i = 0; i < st.job_count; i++) { if (st.jobs[i].direction == 1) up_count++; else down_count++; if (st.jobs[i].done) done_count++; }
-        snprintf(line, sizeof(line), "%.2f MB/s", mbps);
-        ui_text(ui, px, py + 100, "Speed", 10, COLOR_MUTED);
-        ui_text(ui, px, py + 114, line, 16, COLOR_TEXT);
-        snprintf(line, sizeof(line), "%d", st.active_transfers);
-        ui_text(ui, px + 140, py + 100, "Active", 10, COLOR_MUTED);
-        ui_text(ui, px + 140, py + 114, line, 16, COLOR_TEXT);
-        snprintf(line, sizeof(line), "%d / %d", down_count, up_count);
-        ui_text(ui, px + 240, py + 100, "Down / Up", 10, COLOR_MUTED);
-        ui_text(ui, px + 240, py + 114, line, 16, COLOR_TEXT);
-        snprintf(line, sizeof(line), "%.1f MB", (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
-        ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
-        ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
-        ui_text(ui, px + 420, py + 114, "Stick / D-pad / touch: scroll   R/B: close", 11, COLOR_MUTED);
+        ui_fill_gradient(ui, px, py + 34, 54, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
 
         /* Speed panel, same design as SW2Transfer: total speed on the left,
          * stacked upload/download bars on the right, peak label over them. */
@@ -3039,9 +3024,9 @@ static void draw_shop_content(Ui* ui) {
         const u32 G_BG = RGBA8(0x12, 0x15, 0x1c, 255);
         const u32 G_LINE = RGBA8(0x2a, 0x2e, 0x36, 255);
         int graph_x = px;
-        int graph_y = py + 150;
+        int graph_y = py + 44;
         int graph_w = panel_w - 36;
-        int graph_h = 118; /* SW2Transfer-style graph, leaves 4 transfer rows visible */
+        int graph_h = 118; /* SW2Transfer-style graph; room below for transfer rows */
         ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 14, RGBA8(27, 30, 37, 255));
         ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 14, 1, G_LINE);
 
@@ -7036,7 +7021,7 @@ static void activate_sidebar_index(int index) {
     if (index == SIDEBAR_NAV_SYNC) {
         g_show_transfer_panel = true;
         g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
-        set_status("Transfer panel. Port 7777 is open. (R/B to close)");
+        set_status("Transfer panel. Port 7777 is open. (+/B to close)");
         draw_shop(g_ui);
         return;
     }
@@ -7168,13 +7153,13 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         case TCH_TRANSFER_TOGGLE:
             g_show_transfer_panel = true;
             g_transfer_scroll = 0x3fffffff;
-            set_status("Transfer panel. Port 7777 is open. (R/B to close)");
+            set_status("Transfer panel. Port 7777 is open. (+/B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_SYNC:
             /* Repurposed: Transfer port (keeps same button place). */
             g_show_transfer_panel = true;
-            set_status("Transfer panel. Port 7777 is open. (R/B to close)");
+            set_status("Transfer panel. Port 7777 is open. (+/B to close)");
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -8015,7 +8000,7 @@ int main(int argc, char** argv) {
         }
         if (g_show_transfer_panel) {
             bool tchanged = false;
-            if (down & HidNpadButton_R) {
+            if (down & HidNpadButton_Plus) {
                 break; /* close program */
             }
             if ((b_down && !swallow_b) || key_exit || (down & HidNpadButton_L)) {
@@ -8304,7 +8289,7 @@ int main(int argc, char** argv) {
             g_show_transfer_panel = !g_show_transfer_panel;
             if (g_show_transfer_panel) {
                 g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
-                set_status("Transfer Port (L/B to return, R to close)");
+                set_status("Transfer Port (L/B to return, + to close)");
             } else {
                 g_filter = FILTER_ALL;
                 g_category = CAT_ALL;
