@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0"
+#define APP_VERSION "4.0.1"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -3030,7 +3030,7 @@ static void draw_shop_content(Ui* ui) {
         snprintf(line, sizeof(line), "%.1f MB", (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
         ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
-        ui_text(ui, px + 470, py + 114, "UP/DOWN: scroll   R/B: close", 11, COLOR_MUTED);
+        ui_text(ui, px + 420, py + 114, "Stick / D-pad / touch: scroll   R/B: close", 11, COLOR_MUTED);
 
         /* Speed panel, same design as SW2Transfer: total speed on the left,
          * stacked upload/download bars on the right, peak label over them. */
@@ -3045,19 +3045,20 @@ static void draw_shop_content(Ui* ui) {
         ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 14, RGBA8(27, 30, 37, 255));
         ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 14, 1, G_LINE);
 
-        /* left column: total, upload, download, connection count */
-        ui_text(ui, graph_x + 24, graph_y + 16, "Total", 11, COLOR_MUTED);
+        /* left column: total, upload, download, connection count.
+         * Compact spacing so nothing overlaps the graph border or the list below. */
+        ui_text(ui, graph_x + 24, graph_y + 10, "Total", 10, COLOR_MUTED);
         snprintf(line, sizeof(line), "%.1f MB/s", (double)st.speed_bps / 1048576.0);
-        ui_text(ui, graph_x + 24, graph_y + 32, line, 34, COLOR_TEXT);
+        ui_text(ui, graph_x + 24, graph_y + 24, line, 28, COLOR_TEXT);
         unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
         unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
         /* hist_* is stored in KB/s by the server. */
         snprintf(line, sizeof(line), "Upload  %.1f MB/s", (double)curu / 1024.0);
-        ui_text(ui, graph_x + 24, graph_y + 78, line, 15, G_UP);
+        ui_text(ui, graph_x + 24, graph_y + 60, line, 13, G_UP);
         snprintf(line, sizeof(line), "Download  %.1f MB/s", (double)curd / 1024.0);
-        ui_text(ui, graph_x + 24, graph_y + 100, line, 15, G_DOWN);
+        ui_text(ui, graph_x + 24, graph_y + 78, line, 13, G_DOWN);
         snprintf(line, sizeof(line), "%d connection%s", st.active_transfers, st.active_transfers == 1 ? "" : "s");
-        ui_text(ui, graph_x + 24, graph_y + 126, line, 11, COLOR_MUTED);
+        ui_text(ui, graph_x + 24, graph_y + 98, line, 10, COLOR_MUTED);
 
         /* bars: download at the bottom, upload stacked on top (1 sample/s) */
         int bars_x = graph_x + 300, bars_y = graph_y + 14;

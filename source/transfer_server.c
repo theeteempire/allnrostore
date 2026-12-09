@@ -1143,7 +1143,7 @@ static void handle_client(TransferServer* s, int fd) {
         }
         char b[384];
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"4.0\"}",
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"4.0.1\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
@@ -1369,17 +1369,41 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     snprintf(out->last_error, sizeof(out->last_error), "%s", s->last_error);
     out->bytes_sent = s->bytes_sent;
     out->bytes_recv = s->bytes_recv;
-    out->speed_bps = (uint64_t)g_ts_bps;
     out->active_transfers = s->active_transfers;
 
-    /* sample speed history (1 sample per second) */
+    /* sample speed history (1 sample per second). Also decay the global speed
+     * to 0 when no bytes arrived for a full second, otherwise the last measured
+     * speed stays frozen after a transfer completes. */
     u64 now = armGetSystemTick();
     u64 freq = armGetSystemTickFreq();
+    ts_lock_init();
+    mutexLock(&g_ts_lock);
+    if (g_ts_last_tick && freq > 0) {
+        u64 dt = now - g_ts_last_tick;
+        if (dt >= freq) {
+            g_ts_bps = (g_ts_bytes_window * freq) / dt;
+            g_ts_down_bps = (g_ts_down_window * freq) / dt;
+            g_ts_up_bps = (g_ts_up_window * freq) / dt;
+            g_ts_bytes_window = 0;
+            g_ts_down_window = 0;
+            g_ts_up_window = 0;
+            g_ts_last_tick = now;
+        }
+    } else if (!g_ts_last_tick) {
+        g_ts_last_tick = now;
+    }
+    uint64_t cur_bps = g_ts_bps;
+    uint64_t cur_down_bps = g_ts_down_bps;
+    uint64_t cur_up_bps = g_ts_up_bps;
+    mutexUnlock(&g_ts_lock);
+
+    out->speed_bps = cur_bps;
+
     if (!s->hist_last_tick) s->hist_last_tick = now;
-    if (now - s->hist_last_tick >= freq) {
-        /* push sample */
-        unsigned int down = (unsigned int)(g_ts_down_bps / 1000ULL); /* KB/s */
-        unsigned int up = (unsigned int)(g_ts_up_bps / 1000ULL);
+    if (now - s->hist_last_tick >= freq && freq > 0) {
+        /* push sample (KB/s). Use decayed values so the graph returns to 0. */
+        unsigned int down = (unsigned int)(cur_down_bps / 1000ULL);
+        unsigned int up = (unsigned int)(cur_up_bps / 1000ULL);
         if (s->hist_count < TS_HIST) {
             s->hist_down[s->hist_count] = down;
             s->hist_up[s->hist_count] = up;
@@ -1391,7 +1415,6 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
             s->hist_up[TS_HIST - 1] = up;
         }
         s->hist_last_tick = now;
-        /* reset bps windows if no traffic? they are reset in ts_account on tick */
     }
 
     out->hist_count = s->hist_count;
