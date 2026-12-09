@@ -3030,13 +3030,13 @@ static void draw_shop_content(Ui* ui) {
         snprintf(line, sizeof(line), "%.1f MB", (double)(st.bytes_sent + st.bytes_recv) / (1024.0*1024.0));
         ui_text(ui, px + 360, py + 100, "Total", 10, COLOR_MUTED);
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
-        ui_text(ui, px + 470, py + 114, "R/B: close", 11, COLOR_MUTED);
+        ui_text(ui, px + 470, py + 114, "UP/DOWN: scroll   R/B: close", 11, COLOR_MUTED);
 
         /* Speed graph (SW2Transfer style): download blue, upload orange. */
         int graph_x = px;
         int graph_y = py + 150;
         int graph_w = panel_w - 36;
-        int graph_h = 110;
+        int graph_h = 80; /* leaves room for 5 transfer rows */
         ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 8, RGBA8(30, 36, 56, 255));
         ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 8, 1, RGBA8(58, 68, 96, 160));
         /* legend */
@@ -3096,13 +3096,9 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, graph_x + 210, graph_y - 4, curdl, 9, RGBA8(140, 180, 255, 255));
         ui_text(ui, graph_x + 310, graph_y - 4, curup, 9, RGBA8(255, 180, 140, 255));
 
-        /* Performance factors list */
-        int perf_y = graph_y + graph_h + 2;
-        ui_text(ui, px, perf_y, "Perf:", 9, COLOR_MUTED);
-        ui_text_truncated(ui, px + 34, perf_y, "MAX PERF: Remote=on-demand | Buffer=256KB | TCP_NODELAY=on | Socket=512KB | Batch=512KB | SD/WiFi limit", 9, RGBA8(150,160,185,255), panel_w - 60);
-
         /* Transfers section (acts as live list + history/log) */
-        int ly = graph_y + graph_h + 18;
+        int ly = graph_y + graph_h + 10;
+        int title_y = ly;
         ui_text(ui, px, ly, "Transfers / Log", 16, COLOR_TEXT);
         ui_text(ui, px + 150, ly + 3, "(uploads + downloads)", 10, COLOR_MUTED);
         ly += 24;
@@ -3120,6 +3116,28 @@ static void draw_shop_content(Ui* ui) {
         int tstart = g_transfer_scroll;
         if (tstart > st.job_count - max_rows) tstart = st.job_count - max_rows;
         if (tstart < 0) tstart = 0;
+        g_transfer_scroll = tstart; /* keep the view inside the list */
+
+        /* Scroll hint (only when there is something to scroll). */
+        if (st.job_count > max_rows) {
+            int shown_end = tstart + max_rows;
+            if (shown_end > st.job_count) shown_end = st.job_count;
+            snprintf(line, sizeof(line), "UP/DOWN or left stick: scroll   %d-%d of %d",
+                     tstart + 1, shown_end, st.job_count);
+            ui_text(ui, px + panel_w - 420, title_y + 3, line, 10, COLOR_MUTED);
+            /* Scrollbar */
+            int track_x = px + panel_w - 30;
+            int track_y = ly + 2;
+            int track_h = max_rows * row_h - 10;
+            ui_rect_rounded(ui, track_x, track_y, 6, track_h, 3, RGBA8(40, 46, 70, 255));
+            int thumb_h = track_h * max_rows / st.job_count;
+            if (thumb_h < 24) thumb_h = 24;
+            if (thumb_h > track_h) thumb_h = track_h;
+            int thumb_y = track_y;
+            if (st.job_count > max_rows)
+                thumb_y = track_y + (track_h - thumb_h) * tstart / (st.job_count - max_rows);
+            ui_rect_rounded(ui, track_x, thumb_y, 6, thumb_h, 3, RGBA8(120, 160, 255, 230));
+        }
 
         if (st.job_count == 0) {
             ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 80, 10, RGBA8(34, 40, 62, 255));
@@ -7021,6 +7039,7 @@ static void activate_sidebar_index(int index) {
     }
     if (index == SIDEBAR_NAV_SYNC) {
         g_show_transfer_panel = true;
+        g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
         set_status("Transfer panel. Port 7777 is open. (R/B to close)");
         draw_shop(g_ui);
         return;
@@ -7152,6 +7171,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         }
         case TCH_TRANSFER_TOGGLE:
             g_show_transfer_panel = true;
+            g_transfer_scroll = 0x3fffffff;
             set_status("Transfer panel. Port 7777 is open. (R/B to close)");
             draw_shop(g_ui);
             return true;
@@ -8018,8 +8038,25 @@ int main(int argc, char** argv) {
             if ((down & HidNpadButton_A) || key_accept || (down & HidNpadButton_X) || key_refresh) {
                 tchanged = true;
             }
-            if ((down & HidNpadButton_Up) || key_up) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
-            if ((down & HidNpadButton_Down) || key_down) { g_transfer_scroll++; tchanged = true; }
+            /* Left stick also scrolls the transfer list (edge + hold repeat). */
+            static u64 tls_next_tick = 0;
+            static int tls_prev_dy = 0;
+            int tls_dy = 0;
+            {
+                const HidAnalogStickState ls = padGetStickPos(&pad, 0);
+                if (ls.y > 26000) tls_dy = -1;
+                else if (ls.y < -26000) tls_dy = 1;
+            }
+            bool tls_fire = false;
+            if (tls_dy != tls_prev_dy) {
+                tls_prev_dy = tls_dy;
+                if (tls_dy) { tls_fire = true; tls_next_tick = now_tick + armNsToTicks(300000000ULL); }
+            } else if (tls_dy != 0 && now_tick >= tls_next_tick) {
+                tls_fire = true;
+                tls_next_tick = now_tick + armNsToTicks(110000000ULL);
+            }
+            if ((nav & HidNpadButton_Up) || key_up || (tls_fire && tls_dy < 0)) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
+            if ((nav & HidNpadButton_Down) || key_down || (tls_fire && tls_dy > 0)) { g_transfer_scroll++; tchanged = true; }
             if (tchanged) {
                 draw_shop(&ui);
                 if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server))
@@ -8250,7 +8287,7 @@ int main(int argc, char** argv) {
             /* L toggles Transfer Port panel; press again returns to All */
             g_show_transfer_panel = !g_show_transfer_panel;
             if (g_show_transfer_panel) {
-                g_transfer_scroll = 0; /* show the newest transfer first */
+                g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
                 set_status("Transfer Port (L/B to return, R to close)");
             } else {
                 g_filter = FILTER_ALL;
