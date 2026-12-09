@@ -21,7 +21,7 @@ typedef struct {
     int failed;
 } TransferJobInfo;
 
-#define TS_HIST 48
+#define TS_HIST 60  /* 60 seconds, like SW2Transfer */
 
 typedef struct {
     bool running;

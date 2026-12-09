@@ -281,7 +281,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "3.5"
+#define APP_VERSION "4.0"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -3032,69 +3032,64 @@ static void draw_shop_content(Ui* ui) {
         ui_text(ui, px + 360, py + 114, line, 16, COLOR_TEXT);
         ui_text(ui, px + 470, py + 114, "UP/DOWN: scroll   R/B: close", 11, COLOR_MUTED);
 
-        /* Speed graph (SW2Transfer style): download blue, upload orange. */
+        /* Speed panel, same design as SW2Transfer: total speed on the left,
+         * stacked upload/download bars on the right, peak label over them. */
+        const u32 G_UP = RGBA8(0x4f, 0xa3, 0xff, 255);   /* upload: blue */
+        const u32 G_DOWN = RGBA8(0x5b, 0xd1, 0x7a, 255); /* download: green */
+        const u32 G_BG = RGBA8(0x12, 0x15, 0x1c, 255);
+        const u32 G_LINE = RGBA8(0x2a, 0x2e, 0x36, 255);
         int graph_x = px;
         int graph_y = py + 150;
         int graph_w = panel_w - 36;
-        int graph_h = 80; /* leaves room for 5 transfer rows */
-        ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 8, RGBA8(30, 36, 56, 255));
-        ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 8, 1, RGBA8(58, 68, 96, 160));
-        /* legend */
-        ui_rect_rounded(ui, graph_x + 10, graph_y - 2, 10, 10, 2, RGBA8(80, 150, 255, 255));
-        ui_text(ui, graph_x + 24, graph_y - 4, "Download", 9, RGBA8(140, 180, 255, 255));
-        ui_rect_rounded(ui, graph_x + 100, graph_y - 2, 10, 10, 2, RGBA8(255, 140, 90, 255));
-        ui_text(ui, graph_x + 114, graph_y - 4, "Upload (MB/s)", 9, RGBA8(255, 180, 140, 255));
+        int graph_h = 118; /* SW2Transfer-style graph, leaves 4 transfer rows visible */
+        ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 14, RGBA8(27, 30, 37, 255));
+        ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 14, 1, G_LINE);
 
-        /* find max for scaling */
-        unsigned int maxv = 1024; /* at least 1 MB/s in KB units */
-        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
-            if (st.hist_down[i] > maxv) maxv = st.hist_down[i];
-            if (st.hist_up[i] > maxv) maxv = st.hist_up[i];
-        }
-        /* round up to nice MB */
-        unsigned int maxmb = (maxv + 1023) / 1024;
-        if (maxmb < 1) maxmb = 1;
-        maxv = maxmb * 1024;
-        char maxlabel[32]; snprintf(maxlabel, sizeof(maxlabel), "%u MB/s", maxmb);
-        ui_text(ui, graph_x + graph_w - 58, graph_y + 4, maxlabel, 8, COLOR_MUTED);
-
-        int npts = st.hist_count < TS_HIST ? st.hist_count : TS_HIST;
-        if (npts < 2) npts = 2;
-        int plot_x = graph_x + 8;
-        int plot_y = graph_y + 14;
-        int plot_w = graph_w - 16;
-        int plot_h = graph_h - 20;
-        /* grid line */
-        ui_rect(ui, plot_x, plot_y + plot_h/2, plot_w, 1, RGBA8(60, 70, 96, 120));
-
-        for (int i = 1; i < TS_HIST && i < st.hist_count; i++) {
-            int i0 = i - 1;
-            int x0 = plot_x + (i0 * plot_w) / (TS_HIST - 1);
-            int x1 = plot_x + (i * plot_w) / (TS_HIST - 1);
-            /* down */
-            int v0 = (int)st.hist_down[i0]; int v1 = (int)st.hist_down[i];
-            int y0 = plot_y + plot_h - (v0 * plot_h) / (int)maxv;
-            int y1p = plot_y + plot_h - (v1 * plot_h) / (int)maxv;
-            /* draw line as thin rects */
-            int ymin = y0 < y1p ? y0 : y1p;
-            int hline = (y0-y1p); if (hline < 0) hline = -hline; if (hline < 2) hline = 2;
-            ui_rect(ui, x0, ymin, (x1-x0)+1, hline, RGBA8(80, 150, 255, 220));
-            /* up */
-            v0 = (int)st.hist_up[i0]; v1 = (int)st.hist_up[i];
-            y0 = plot_y + plot_h - (v0 * plot_h) / (int)maxv;
-            y1p = plot_y + plot_h - (v1 * plot_h) / (int)maxv;
-            ymin = y0 < y1p ? y0 : y1p;
-            hline = (y0-y1p); if (hline < 0) hline = -hline; if (hline < 2) hline = 2;
-            ui_rect(ui, x0, ymin, (x1-x0)+1, hline, RGBA8(255, 140, 90, 220));
-        }
-        /* current values */
-        char curdl[64], curup[64];
+        /* left column: total, upload, download, connection count */
+        ui_text(ui, graph_x + 24, graph_y + 16, "Total", 11, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%.1f MB/s", (double)st.speed_bps / 1048576.0);
+        ui_text(ui, graph_x + 24, graph_y + 32, line, 34, COLOR_TEXT);
         unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
         unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
-        snprintf(curdl, sizeof(curdl), "D %.2f MB/s", (double)curd / 1024.0);
-        snprintf(curup, sizeof(curup), "U %.2f MB/s", (double)curu / 1024.0);
-        ui_text(ui, graph_x + 210, graph_y - 4, curdl, 9, RGBA8(140, 180, 255, 255));
-        ui_text(ui, graph_x + 310, graph_y - 4, curup, 9, RGBA8(255, 180, 140, 255));
+        /* hist_* is stored in KB/s by the server. */
+        snprintf(line, sizeof(line), "Upload  %.1f MB/s", (double)curu / 1024.0);
+        ui_text(ui, graph_x + 24, graph_y + 78, line, 15, G_UP);
+        snprintf(line, sizeof(line), "Download  %.1f MB/s", (double)curd / 1024.0);
+        ui_text(ui, graph_x + 24, graph_y + 100, line, 15, G_DOWN);
+        snprintf(line, sizeof(line), "%d connection%s", st.active_transfers, st.active_transfers == 1 ? "" : "s");
+        ui_text(ui, graph_x + 24, graph_y + 126, line, 11, COLOR_MUTED);
+
+        /* bars: download at the bottom, upload stacked on top (1 sample/s) */
+        int bars_x = graph_x + 300, bars_y = graph_y + 14;
+        int bars_w = graph_w - 300 - 24, bars_h = graph_h - 28;
+        ui_rect_rounded(ui, bars_x, bars_y, bars_w, bars_h, 8, G_BG);
+        unsigned int peak = 5u * 1024u; /* KB/s: at least 5 MB/s so flat bars stay small */
+        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
+            unsigned int v = st.hist_down[i] + st.hist_up[i];
+            if (v > peak) peak = v;
+        }
+        int slot_w = bars_w / TS_HIST;
+        if (slot_w < 3) slot_w = 3;
+        int first_slot = TS_HIST - (st.hist_count < TS_HIST ? st.hist_count : TS_HIST);
+        bool anybars = false;
+        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
+            int sx = bars_x + (first_slot + i) * slot_w + 1;
+            int hd = (int)((unsigned long long)st.hist_down[i] * (unsigned)(bars_h - 8) / peak);
+            int hu = (int)((unsigned long long)st.hist_up[i] * (unsigned)(bars_h - 8) / peak);
+            if (hd > 1) ui_rect(ui, sx, bars_y + bars_h - 4 - hd, slot_w - 1, hd, G_DOWN);
+            if (hu > 1) ui_rect(ui, sx, bars_y + bars_h - 4 - hd - hu, slot_w - 1, hu, G_UP);
+            if (hd > 1 || hu > 1) anybars = true;
+        }
+        /* peak label over the bars, on a dark backing so it stays readable */
+        char plabel[96];
+        if (anybars)
+            snprintf(plabel, sizeof(plabel), "peak %.1f MB/s  (%d s)",
+                     (double)peak / 1024.0, TS_HIST);
+        else
+            snprintf(plabel, sizeof(plabel), "The graph moves while files are transferring");
+        int pw = ui_text_width(ui, plabel, 10) + 14;
+        ui_rect_rounded(ui, bars_x + 8, bars_y + 6, pw, 20, 5, RGBA8(17, 19, 23, 220));
+        ui_text(ui, bars_x + 15, bars_y + 9, plabel, 10, COLOR_MUTED);
 
         /* Transfers section (acts as live list + history/log) */
         int ly = graph_y + graph_h + 10;
@@ -7989,7 +7984,7 @@ int main(int argc, char** argv) {
         {
             const int drag_dy = touch_take_drag_dy();
             const TouchKind drag_kind = touch_gesture_kind();
-            if (drag_dy && (touch_started_in_list() ||
+            if (!g_show_transfer_panel && drag_dy && (touch_started_in_list() ||
                             drag_kind == TCH_ITEM || drag_kind == TCH_ITEM_ACTION ||
                             drag_kind == TCH_SCROLLBAR || drag_kind == TCH_DETAIL_INFO)) {
                 scroll_by_touch(drag_dy);
@@ -8057,6 +8052,26 @@ int main(int argc, char** argv) {
             }
             if ((nav & HidNpadButton_Up) || key_up || (tls_fire && tls_dy < 0)) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
             if ((nav & HidNpadButton_Down) || key_down || (tls_fire && tls_dy > 0)) { g_transfer_scroll++; tchanged = true; }
+            /* Touch drag scrolls the list as well: the list follows the finger,
+             * one 40 px row at a time. */
+            {
+                static int touch_accum = 0;
+                if (g_touch_down) {
+                    touch_accum += touch_take_drag_dy();
+                    while (touch_accum >= 40) {
+                        if (g_transfer_scroll > 0) g_transfer_scroll--;
+                        touch_accum -= 40;
+                        tchanged = true;
+                    }
+                    while (touch_accum <= -40) {
+                        g_transfer_scroll++;
+                        touch_accum += 40;
+                        tchanged = true;
+                    }
+                } else {
+                    touch_accum = 0;
+                }
+            }
             if (tchanged) {
                 draw_shop(&ui);
                 if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server))

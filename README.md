@@ -1,6 +1,6 @@
-﻿# sw2store
+﻿# All NRO Store (v4.0)
 
-SW2 Store is a homebrew store app for **Nintendo Switch 2 + kaiHEN**.
+All NRO Store is a homebrew store app for **Nintendo Switch 2 + kaiHEN**.
 
 It reads the catalog from [theeteempire/sw2store-catalog](https://github.com/theeteempire/sw2store-catalog), shows install/update status, and verifies SHA-256 before installing `.nro` packages.
 

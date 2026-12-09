@@ -20,9 +20,9 @@
 #include <sys/statvfs.h>
 
 #define TS_MAX_CLIENTS 4
-#define TS_MAX_CONN 16
+#define TS_MAX_CONN 24
 #define TS_MAX_UPLOADS 8
-#define TS_RECV_BUF 262144
+#define TS_RECV_BUF 524288  /* 512KB: fewer syscalls, better SD/WiFi throughput */
 #define TS_MAX_PATH 768
 #define TS_MAX_HDR 8192
 
@@ -832,7 +832,7 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
         if (ul_write(uf, woff, buf, (size_t)n) != 0) { failed = 1; continue; }
         woff += (uint64_t)n;
         pending += (size_t)n;
-        if (pending >= 524288) {
+        if (pending >= 1048576) {
             ts_account_up(pending);
             job_add_bytes(s, fs, pending, 1);
             pending = 0;
@@ -923,7 +923,7 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path, const cha
         if (send_all(fd, buf, n) != 0) { failed = 1; break; }
         left -= (uint64_t)n;
         pending += n;
-        if (pending >= 524288) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
+        if (pending >= 1048576) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); pending = 0; }
     }
     if (pending > 0) { ts_account_down(pending); job_add_bytes(s, fs, pending, 0); }
     job_finish(s, fs, 0, failed);
@@ -1143,7 +1143,7 @@ static void handle_client(TransferServer* s, int fd) {
         }
         char b[384];
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"3.5\"}",
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"4.0\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
@@ -1202,7 +1202,7 @@ static void server_thread(void* arg) {
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        int sb = 512 * 1024;
+        int sb = 1024 * 1024;
         setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
         setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
 
