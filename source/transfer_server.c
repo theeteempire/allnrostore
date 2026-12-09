@@ -1120,10 +1120,21 @@ static void handle_client(TransferServer* s, int fd) {
         return;
     }
     if (strncmp(path, "/dl/", 4) == 0 && (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0)) {
-        handle_dl(s, fd, path, buf, strcmp(method, "HEAD") == 0);
+        /* path above has the query stripped; handle_dl and handle_ul parse their
+         * own options (?offset=, ?total=, ?x=) from the URL, so hand them a copy
+         * that still has it. Without this every upload chunk was written at
+         * offset 0 and sized to the chunk length, corrupting the file. */
+        char with_q[2048];
+        snprintf(with_q, sizeof(with_q), "%s%s%s", path, query[0] ? "?" : "", query);
+        handle_dl(s, fd, with_q, buf, strcmp(method, "HEAD") == 0);
         return;
     }
-    if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) { handle_ul(s, fd, path, buf, hdr_len, body); return; }
+    if (strncmp(path, "/ul/", 4) == 0 && strcmp(method, "PUT") == 0) {
+        char with_q[2048];
+        snprintf(with_q, sizeof(with_q), "%s%s%s", path, query[0] ? "?" : "", query);
+        handle_ul(s, fd, with_q, buf, hdr_len, body);
+        return;
+    }
     if (strcmp(path, "/api/status") == 0 || strcmp(path, "/api/info") == 0) {
         uint64_t free_bytes = 0;
         struct statvfs vfs;
