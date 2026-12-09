@@ -47,6 +47,7 @@ typedef struct {
     int active;
     int done;
     int failed;
+    int inflight; /* concurrent HTTP requests currently serving this job */
     u64 completed_tick;
 } Job;
 
@@ -213,6 +214,7 @@ static void job_reset(Job* j) {
     j->window_tick = 0;
     j->done = 0;
     j->failed = 0;
+    j->inflight = 0;
     j->completed_tick = 0;
 }
 
@@ -220,7 +222,9 @@ static void job_reset(Job* j) {
  * belongs to one client transfer "session" (the x= id the web page sends).
  * A different session means a genuinely new transfer, so progress restarts.
  * Parallel chunks of the same transfer share the session and are summed.
- * Without a session id each request is treated as a whole transfer. */
+ * Without a session id we still join an in-flight job (same transfer), but a
+ * stale job with no in-flight requests starts fresh so progress never resumes
+ * from an old interrupted run. */
 static void job_begin(TransferServer* s, const char* path, int direction, const char* session) {
     int have_session = (session && session[0] != 0);
     mutexLock(&s->jobs_lock);
@@ -231,7 +235,8 @@ static void job_begin(TransferServer* s, const char* path, int direction, const 
             int new_run = 0;
             if (have_session) {
                 if (strcmp(j->session, session) != 0) new_run = 1;
-            } else if (j->done || j->failed) {
+            } else if (j->done || j->failed || j->inflight <= 0) {
+                /* no session id: only continue a job that is still actively serving */
                 new_run = 1;
             }
             if (new_run) {
@@ -240,6 +245,7 @@ static void job_begin(TransferServer* s, const char* path, int direction, const 
             }
             j->active = 1;
             j->failed = 0; /* a request for this job means it is alive again */
+            j->inflight++;
             mutexUnlock(&s->jobs_lock);
             return;
         }
@@ -247,7 +253,7 @@ static void job_begin(TransferServer* s, const char* path, int direction, const 
     /* reuse slot: remove oldest done if full */
     if (s->job_count >= TS_MAX_JOBS) {
         int idx = -1;
-        for (int i = 0; i < s->job_count; i++) { if (!s->jobs[i].active) { idx = i; break; } }
+        for (int i = 0; i < s->job_count; i++) { if (!s->jobs[i].active && s->jobs[i].inflight <= 0) { idx = i; break; } }
         if (idx < 0) idx = 0;
         memmove(&s->jobs[idx], &s->jobs[idx+1], (size_t)(s->job_count - idx - 1) * sizeof(Job));
         s->job_count--;
@@ -260,6 +266,7 @@ static void job_begin(TransferServer* s, const char* path, int direction, const 
     snprintf(j->session, sizeof(j->session), "%s", have_session ? session : "");
     j->direction = direction;
     j->active = 1;
+    j->inflight = 1;
     mutexUnlock(&s->jobs_lock);
 }
 
@@ -279,22 +286,38 @@ static void job_set_total(TransferServer* s, const char* path, int direction, ui
 static void job_finish(TransferServer* s, const char* path, int direction, int failed) {
     mutexLock(&s->jobs_lock);
     for (int i = s->job_count - 1; i >= 0; i--) {
-        if (s->jobs[i].active && s->jobs[i].direction == direction && strcmp(s->jobs[i].path, path) == 0) {
+        if (s->jobs[i].direction == direction && strcmp(s->jobs[i].path, path) == 0) {
+            Job* j = &s->jobs[i];
+            if (j->inflight > 0) j->inflight--;
             if (failed) {
-                s->jobs[i].failed = 1;
-                s->jobs[i].done = 0;
-                s->jobs[i].active = 0;
-            } else if (s->jobs[i].bytes_total > 0 && s->jobs[i].bytes_done >= s->jobs[i].bytes_total) {
+                /* one chunk failed; keep the job alive while other chunks still run.
+                 * mark failed only when this was the last in-flight request, so a
+                 * parallel transfer isn't declared failed/dead prematurely. */
+                if (j->inflight <= 0) {
+                    j->failed = 1;
+                    j->done = 0;
+                    j->active = 0;
+                } else {
+                    j->failed = 0;
+                    j->active = 1;
+                }
+            } else if (j->bytes_total > 0 && j->bytes_done >= j->bytes_total) {
                 /* all bytes of the file arrived */
-                s->jobs[i].active = 0;
-                s->jobs[i].done = 1;
-                s->jobs[i].failed = 0;
-                s->jobs[i].completed_tick = armGetSystemTick();
+                j->active = 0;
+                j->done = 1;
+                j->failed = 0;
+                j->inflight = 0;
+                j->completed_tick = armGetSystemTick();
+            } else if (j->inflight <= 0) {
+                /* no more requests and bytes are incomplete => interrupted */
+                j->active = 0;
+                j->done = 0;
+                j->failed = 1;
             } else {
                 /* a chunk finished, more requests for this transfer are coming */
-                s->jobs[i].active = 1;
+                j->active = 1;
             }
-            if (s->jobs[i].bps == 0 && s->jobs[i].bytes_done > 0) s->jobs[i].bps = g_ts_bps;
+            if (j->bps == 0 && j->bytes_done > 0) j->bps = g_ts_bps;
             break;
         }
     }
