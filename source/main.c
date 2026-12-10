@@ -7948,7 +7948,7 @@ int main(int argc, char** argv) {
                 draw_log_screen(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
-            } else if ((down & HidNpadButton_Plus) || key_test) {
+            } else if (key_test) {
                 g_return_to_repos = true;
                 add_test_repo();
                 g_return_to_repos = false;
