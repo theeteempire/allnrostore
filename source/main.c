@@ -25,6 +25,7 @@
 #include "github.h"
 #include "http.h"
 #include "transfer_server.h"
+#include "mtp_server.h"
 #include "json_util.h"
 #include "manifest.h"
 #include "release.h"
@@ -154,7 +155,7 @@ typedef struct {
 } UiThemePreset;
 
 static const UiThemePreset kUiThemes[] = {
-    {"Aurora",      RGBA8(10,12,28,255),  RGBA8(28,18,52,255),  RGBA8(16,20,38,255), RGBA8(26,28,52,255), RGBA8(24,28,48,255), RGBA8(42,44,78,255), RGBA8(70,72,120,255), RGBA8(112,140,255,255), RGBA8(255,120,200,255), RGBA8(48,44,96,255),  RGBA8(156,160,196,255)},
+    {"Glass",       RGBA8(8,11,20,255),    RGBA8(26,22,48,255),  RGBA8(16,20,34,214), RGBA8(30,34,58,206), RGBA8(24,29,47,196), RGBA8(52,64,104,232), RGBA8(124,152,220,120),RGBA8(130,170,255,255), RGBA8(196,140,255,255), RGBA8(52,46,110,200), RGBA8(168,180,208,255)},
     {"Ocean",       RGBA8(6,14,26,255),   RGBA8(10,34,56,255),  RGBA8(10,22,38,255), RGBA8(14,34,56,255), RGBA8(14,30,50,255), RGBA8(22,52,82,255), RGBA8(40,90,130,255), RGBA8(80,200,255,255),  RGBA8(120,255,220,255), RGBA8(20,70,100,255), RGBA8(140,180,200,255)},
     {"Sunset",      RGBA8(30,10,18,255),  RGBA8(60,20,28,255),  RGBA8(40,16,24,255), RGBA8(58,24,34,255), RGBA8(52,22,32,255), RGBA8(82,34,46,255), RGBA8(120,60,70,255), RGBA8(255,140,100,255), RGBA8(255,210,120,255), RGBA8(100,44,40,255), RGBA8(210,160,150,255)},
     {"Forest",      RGBA8(8,18,12,255),   RGBA8(14,40,28,255),  RGBA8(12,26,20,255), RGBA8(18,38,30,255), RGBA8(18,36,28,255), RGBA8(30,60,46,255), RGBA8(50,96,74,255),  RGBA8(120,230,150,255), RGBA8(220,230,120,255), RGBA8(30,80,54,255),  RGBA8(150,185,160,255)},
@@ -321,6 +322,7 @@ static bool g_network_ready;
 static TransferServer* g_transfer_server;
 static bool g_transfer_enabled = true;
 static bool g_show_transfer_panel = false;
+static MtpServerStatus g_mtp_status;
 static int g_transfer_scroll = 0;
 static uint64_t g_remote_buttons_down = 0;
 static bool g_remote_touch_pending = false;
@@ -2989,7 +2991,20 @@ static void draw_shop_content(Ui* ui) {
         int px = panel_x + 18;
         int py = panel_y + 16;
         ui_text(ui, px, py, "Transfer Port", 28, COLOR_TEXT);
-        ui_text(ui, px + 210, py + 10, "All NRO Store v" APP_VERSION "  ·  +/B close", 12, COLOR_MUTED);
+        {
+            mtp_server_get_status(&g_mtp_status);
+            char subtitle[192];
+            if (g_mtp_status.running) {
+                snprintf(subtitle, sizeof(subtitle),
+                         "v" APP_VERSION "  ·  USB %s %s  ·  Y stops  ·  +/B close",
+                         mtp_server_link_label(g_mtp_status.link_mps),
+                         g_mtp_status.configured ? "connected" : "waiting");
+            } else {
+                snprintf(subtitle, sizeof(subtitle),
+                         "v" APP_VERSION "  ·  Y = USB transfer  ·  +/B close");
+            }
+            ui_text(ui, px + 210, py + 10, subtitle, 12, COLOR_MUTED);
+        }
 
         TransferServerStatus st;
         memset(&st, 0, sizeof(st));
@@ -3124,7 +3139,16 @@ static void draw_shop_content(Ui* ui) {
             ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 80, 10, RGBA8(34, 40, 62, 255));
             ui_rect_rounded_outline(ui, px - 4, ly, panel_w - 28, 80, 10, 1, RGBA8(62, 72, 100, 160));
             ui_text(ui, px + 14, ly + 12, "No transfers yet", 16, COLOR_TEXT);
-            ui_text(ui, px + 14, ly + 36, "Open the web page from your computer on the same network.", 11, COLOR_MUTED);
+            if (g_mtp_status.running) {
+                snprintf(line, sizeof(line), "USB %s: %s",
+                         mtp_server_link_label(g_mtp_status.link_mps),
+                         g_mtp_status.configured
+                             ? "connected - browse the SD card on your PC"
+                             : "plug the bottom USB-C cable into your PC");
+                ui_text_truncated(ui, px + 14, ly + 36, line, 11, COLOR_GREEN, panel_w - 60);
+            } else {
+                ui_text(ui, px + 14, ly + 36, "Open the web page from your computer on the same network.", 11, COLOR_MUTED);
+            }
             snprintf(line, sizeof(line), "Files: http://%s:%u/    Remote: http://%s:%u/remote", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u, ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
             ui_text_truncated(ui, px + 14, ly + 56, line, 11, RGBA8(138, 180, 255, 255), panel_w - 60);
         }
@@ -8003,6 +8027,17 @@ int main(int argc, char** argv) {
             if (down & HidNpadButton_Plus) {
                 break; /* close program */
             }
+            if (down & HidNpadButton_Y) {
+                if (mtp_server_running()) {
+                    mtp_server_stop();
+                } else {
+                    char mtp_error[160] = "";
+                    if (mtp_server_start("sdmc:/", mtp_error, sizeof(mtp_error)) != 0)
+                        set_status("%s", mtp_error[0] ? mtp_error : "USB could not start.");
+                }
+                mtp_server_get_status(&g_mtp_status);
+                tchanged = true;
+            }
             if ((b_down && !swallow_b) || key_exit || (down & HidNpadButton_L)) {
                 g_show_transfer_panel = false;
                 g_ignore_b = (b_down && !swallow_b);
@@ -8326,6 +8361,7 @@ int main(int argc, char** argv) {
     icon_prefetch_shutdown();
     free_icons();
     if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
+    mtp_server_stop();
     nifmExit();
     http_global_exit();
     log_event("STOP SW2 Store %s", APP_VERSION);

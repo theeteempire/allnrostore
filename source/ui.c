@@ -312,45 +312,92 @@ void ui_fill_gradient(Ui* ui, int x, int y, int width, int height, int radius,
     fill_rounded(ui, x, y, width, height, radius, top, bottom);
 }
 
-void ui_shadow(Ui* ui, int x, int y, int width, int height, int radius,
-               int spread, int alpha) {
-    if (width <= 0 || height <= 0 || spread <= 0 || alpha <= 0)
+typedef struct {
+    int width, height, radius, spread;
+    int mask_w, mask_h;
+    unsigned char* mask;
+    bool built;
+} ShadowMask;
+
+static ShadowMask g_shadow_mask;
+
+/* The mask depends only on the card geometry, so it is built once and reused
+ * for every card of the same size instead of running sqrtf per pixel per frame. */
+static void shadow_mask_prepare(ShadowMask* c, int width, int height, int radius,
+                                int spread) {
+    if (c->built && c->width == width && c->height == height &&
+        c->radius == radius && c->spread == spread)
         return;
-    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    free(c->mask);
+    memset(c, 0, sizeof(*c));
+    c->width = width;
+    c->height = height;
+    c->radius = radius;
+    c->spread = spread;
+    c->mask_w = width + spread * 2;
+    c->mask_h = height + spread * 2;
+    c->built = true;
+    const size_t bytes = (size_t)c->mask_w * (size_t)c->mask_h;
+    c->mask = malloc(bytes);
+    if (!c->mask) {
+        c->mask_w = c->mask_h = 0;
+        return;
+    }
     const float r = (float)radius;
     const float half_w = (float)width * 0.5f;
     const float half_h = (float)height * 0.5f;
-    const float center_x = (float)x + half_w;
-    const float center_y = (float)y + half_h;
     const float spread_f = (float)spread;
-    for (int py = y - spread; py < y + height + spread; py++) {
-        if (py < 0 || py >= UI_HEIGHT)
-            continue;
-        const float dy = fabsf((float)py + 0.5f - center_y) - (half_h - r);
-        for (int px = x - spread; px < x + width + spread; px++) {
-            if (px < 0 || px >= UI_WIDTH)
-                continue;
-            const float dx = fabsf((float)px + 0.5f - center_x) - (half_w - r);
+    for (int my = 0; my < c->mask_h; my++) {
+        const float dy = fabsf((float)my + 0.5f - half_h) - (half_h - r);
+        for (int mx = 0; mx < c->mask_w; mx++) {
+            const float dx = fabsf((float)mx + 0.5f - half_w) - (half_w - r);
             const float outside_x = dx > 0.0f ? dx : 0.0f;
             const float outside_y = dy > 0.0f ? dy : 0.0f;
             const float inside_x = dx < 0.0f ? dx : 0.0f;
             const float inside_y = dy < 0.0f ? dy : 0.0f;
             const float inside = inside_x > inside_y ? inside_x : inside_y;
-            const float distance = outside_x * outside_x + outside_y * outside_y > 0.0f
-                                       ? sqrtf(outside_x * outside_x +
-                                               outside_y * outside_y) + inside - r
-                                       : inside - r;
-            if (distance <= 0.0f || distance >= spread_f)
+            const float distance =
+                outside_x * outside_x + outside_y * outside_y > 0.0f
+                    ? sqrtf(outside_x * outside_x + outside_y * outside_y) + inside - r
+                    : inside - r;
+            unsigned char value = 0;
+            if (distance > 0.0f && distance < spread_f) {
+                float falloff = 1.0f - distance / spread_f;
+                falloff *= falloff;
+                const int a = clamp_int((int)(falloff * 255.0f + 0.5f), 0, 255);
+                value = (unsigned char)a;
+            }
+            c->mask[(size_t)my * (size_t)c->mask_w + (size_t)mx] = value;
+        }
+    }
+}
+
+void ui_shadow(Ui* ui, int x, int y, int width, int height, int radius,
+               int spread, int alpha) {
+    if (width <= 0 || height <= 0 || spread <= 0 || alpha <= 0)
+        return;
+    radius = clamp_int(radius, 0, (width < height ? width : height) / 2);
+    shadow_mask_prepare(&g_shadow_mask, width, height, radius, spread);
+    if (!g_shadow_mask.mask || g_shadow_mask.mask_w <= 0)
+        return;
+    for (int my = 0; my < g_shadow_mask.mask_h; my++) {
+        const int py = y - spread + my;
+        if (py < 0 || py >= UI_HEIGHT)
+            continue;
+        const unsigned char* row =
+            g_shadow_mask.mask + (size_t)my * (size_t)g_shadow_mask.mask_w;
+        for (int mx = 0; mx < g_shadow_mask.mask_w; mx++) {
+            if (!row[mx])
                 continue;
-            float falloff = 1.0f - distance / spread_f;
-            falloff *= falloff;
-            const int a = clamp_int((int)((float)alpha * falloff + 0.5f), 0, 255);
+            const int px = x - spread + mx;
+            if (px < 0 || px >= UI_WIDTH)
+                continue;
+            const int a = (int)row[mx] * alpha / 255;
             if (a > 0)
                 put_pixel(ui, px, py, RGBA8(0, 0, 0, (u32)a));
         }
     }
 }
-
 void ui_line(Ui* ui, int x0, int y0, int x1, int y1, int thickness, u32 color) {
     if (thickness <= 0)
         return;
