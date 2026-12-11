@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.2
+APP_VERSION	:=	4.4.3
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -37,7 +37,7 @@ LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:=	$(LIBNX) $(PORTLIBS)
+LIBDIRS	:=	$(PORTLIBS) $(LIBNX)
 
 #---------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
