@@ -120,7 +120,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.8";
+    g_cfg.version = "4.4.9";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;

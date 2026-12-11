@@ -583,6 +583,12 @@ int tp_init(void)
     status_log("USB: retry with cmd %u %s%s%s, usb1 %s, usb3 %s", (unsigned)found.cmd, buf_name(found.buf),
                found.pre11 ? "+pre11" : "", found.blob ? " one-call" : "",
                found.full ? "on" : "off", found.super ? "on" : "off");
+    /* Host-compatibility test: present USB 2.0 High-Speed only. If Windows
+     * enumerates this, the rejection comes from the SuperSpeed/BOS or
+     * Full-Speed descriptor presentation, not from the core MTP setup. */
+    status_log("USB: forcing High-Speed only for this setup");
+    found.full = false;
+    found.super = false;
     TRY("open usb:ds", usbDsInitialize());
     int r = setup_device(&found, true);
     if (r == TP_OK) {
