@@ -32,12 +32,13 @@ ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
 LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
-# NS2xUSBDirect links OunceVK EGL and initializes it before USB bring-up;
-# do the same when the EGL archive is present (mirror install path).
-ifneq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
+# NS2xUSBDirect links OunceVK EGL and initializes it before USB bring-up.
+# Require it: a binary built without EGL silently loses that bring-up step.
+ifeq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
+$(error OunceVK libEGL.a not found under $(DEVKITPRO)/portlibs/switch2/lib - install ounce-devkit via the mirror first)
+endif
 LIBS := -lEGL $(LIBS)
 CFLAGS += -DALLNRO_HAVE_EGL=1
-endif
 CFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include
 
 #---------------------------------------------------------------------------------
