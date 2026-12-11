@@ -16,28 +16,28 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.4
+APP_VERSION	:=	4.4.5
 
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
-LD	:=	$(PREFIX)g++
+LD	:=	$(PREFIX)gcc
 
-CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+CFLAGS	:=	-Wall -Wextra -O2 -std=gnu11 \
 			$(ARCH) $(DEFINES) -D_GNU_SOURCE
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -DNS2USB_BUFFER_MIB=1 -DAPP_VERSION=\"$(APP_VERSION)\"
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
+LIBS	:=	-lEGL -lminizip -lz -llzma -lounce_core -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:=	$(PORTLIBS) $(LIBNX)
+LIBDIRS	:=	$(LIBNX) $(PORTLIBS)
 
 #---------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
