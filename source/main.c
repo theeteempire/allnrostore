@@ -8123,44 +8123,66 @@ static bool egl_try_open(NWindow *window, EGLDisplay *out_dpy,
     return true;
 }
 
+static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
+static EGLSurface g_egl_surf = EGL_NO_SURFACE;
+static EGLContext g_egl_ctx = EGL_NO_CONTEXT;
+static NWindow *g_egl_window;
+static uint32_t g_egl_prev_w, g_egl_prev_h;
+static bool g_egl_changed;
+
 static bool egl_probe_init(void) {
     /* Mirror NS2xUSBDirect dashboard_open(): try mode dimensions first,
-     * fall back to plain open on failure. Unlike NS2x we then terminate
-     * EGL and restore window dimensions, because our shop UI uses the
-     * legacy framebuffer on the same default window. */
+     * fall back to plain open on failure. EGL stays alive through tp_init
+     * (egl_probe_shutdown runs right after mtp_server_start in main). */
     NWindow *window = nwindowGetDefault();
     if (!window)
         return false;
-    uint32_t prev_w = 0, prev_h = 0;
-    bool changed = false;
-    if (R_SUCCEEDED(nwindowGetDimensions(window, &prev_w, &prev_h)) &&
-        prev_w && prev_h &&
+    g_egl_window = window;
+    g_egl_changed = false;
+    if (R_SUCCEEDED(nwindowGetDimensions(window, &g_egl_prev_w, &g_egl_prev_h)) &&
+        g_egl_prev_w && g_egl_prev_h &&
         R_SUCCEEDED(nwindowSetModeDimensions(window, 0, 0, 0, 0)))
-        changed = true;
+        g_egl_changed = true;
 
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLSurface surf = EGL_NO_SURFACE;
     EGLContext ctx = EGL_NO_CONTEXT;
     bool ok = egl_try_open(window, &dpy, &surf, &ctx);
-    if (!ok && changed) {
-        (void)nwindowSetDimensions(window, prev_w, prev_h);
-        changed = false;
+    if (!ok && g_egl_changed) {
+        (void)nwindowSetDimensions(window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
         ok = egl_try_open(window, &dpy, &surf, &ctx);
     }
     if (!ok)
         return false;
-
-    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(dpy, ctx);
-    eglDestroySurface(dpy, surf);
-    eglTerminate(dpy);
-    if (changed)
-        (void)nwindowSetDimensions(window, prev_w, prev_h);
-    log_event("EGL probe init+terminate OK (NS2x dashboard sequence)");
+    g_egl_dpy = dpy;
+    g_egl_surf = surf;
+    g_egl_ctx = ctx;
+    log_event("EGL init OK before USB (NS2x dashboard sequence, kept alive through tp_init)");
     return true;
+}
+
+static void egl_probe_shutdown(void) {
+    if (g_egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_ctx != EGL_NO_CONTEXT)
+            eglDestroyContext(g_egl_dpy, g_egl_ctx);
+        if (g_egl_surf != EGL_NO_SURFACE)
+            eglDestroySurface(g_egl_dpy, g_egl_surf);
+        eglTerminate(g_egl_dpy);
+        g_egl_dpy = EGL_NO_DISPLAY;
+        g_egl_surf = EGL_NO_SURFACE;
+        g_egl_ctx = EGL_NO_CONTEXT;
+    }
+    if (g_egl_changed && g_egl_window) {
+        (void)nwindowSetDimensions(g_egl_window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
+    }
+    log_event("EGL terminated after tp_init, window restored");
 }
 #else
 static bool egl_probe_init(void) { return false; }
+static void egl_probe_shutdown(void) {}
 #endif
 
 int main(int argc, char** argv) {
@@ -8181,6 +8203,9 @@ int main(int argc, char** argv) {
             set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
         }
     }
+    /* EGL stayed alive through tp_init (NS2x order); now release the
+     * window for our legacy framebuffer UI. */
+    egl_probe_shutdown();
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;
