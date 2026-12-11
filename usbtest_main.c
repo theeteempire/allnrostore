@@ -7,7 +7,6 @@
 #include "usbmtp/status.h"
 #include "usbmtp/transport.h"
 
-#define APP_VERSION "usbtest-1"
 
 static volatile int g_stop;
 static Thread g_worker;
@@ -39,7 +38,7 @@ int main(int argc, char **argv)
     tp_set_serial(serial);
     tp_set_stop_flag(&g_stop);
 
-    static const char version[] = "AllNROStore USBTest " APP_VERSION;
+    static const char version[] = "AllNROStore USBTest 1.0.0";
     mtp_config_t cfg = {
         .root_path="sdmc:/", .storage_desc="SD Card",
         .manufacturer="Nintendo", .model="Switch 2",
