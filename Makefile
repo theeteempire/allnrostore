@@ -9,14 +9,14 @@ endif
 include $(DEVKITPRO)/libounce/switch2_rules
 
 #---------------------------------------------------------------------------------
-TARGET		:=	allnrostore
+TARGET		:=	NS2xUSBDirect
 BUILD		:=	build
 SOURCES		:=	source source/usbmtp
 DATA		:=	assets
 INCLUDES	:=	include
-APP_TITLE	:=	All NRO Store
-APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.15
+APP_TITLE	:=	NS2xUSBDirect
+APP_AUTHOR	:=	SwitchNest
+APP_VERSION	:=	4.4.16
 
 #---------------------------------------------------------------------------------
 # options for code generation
