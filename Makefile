@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.3
+APP_VERSION	:=	4.4.4
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -24,7 +24,7 @@ APP_VERSION	:=	4.4.3
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 LD	:=	$(PREFIX)g++
 
-CFLAGS	:=	-g -Wall -Wextra -O2 -std=gnu11 \
+CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
 			$(ARCH) $(DEFINES) -D_GNU_SOURCE
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -DNS2USB_BUFFER_MIB=1 -DAPP_VERSION=\"$(APP_VERSION)\"
 
