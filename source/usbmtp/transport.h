@@ -19,6 +19,7 @@
 #ifndef OUNCEMTP_TRANSPORT_H
 #define OUNCEMTP_TRANSPORT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
