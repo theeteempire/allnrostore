@@ -125,3 +125,21 @@ jobs:
         with:
           name: kaimtp-test-nro
           path: /tmp/kaimtp-out/*
+      - name: Clone NS2xUSBDirect (pinned)
+        run: |
+          git clone --filter=blob:none https://github.com/blueshockz47/NS2xUSBDirect.git /tmp/ns2x
+          cd /tmp/ns2x
+          git checkout v0.6.1-RC1
+      - name: Build NS2xUSBDirect (Switch 2 / libounce)
+        run: |
+          export DEVKITPRO=/opt/devkitpro
+          cd /tmp/ns2x
+          make -j4 2>&1 | tail -n 120
+          test -f build/NS2xUSBDirect.nro
+          mkdir -p /tmp/ns2x-out
+          cp build/NS2xUSBDirect.nro build/NS2xUSBDirect.elf build/NS2xUSBDirect.nacp /tmp/ns2x-out/
+      - name: Upload NS2xUSBDirect test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ns2xusb-test-nro
+          path: /tmp/ns2x-out/*
