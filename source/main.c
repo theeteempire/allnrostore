@@ -3077,9 +3077,21 @@ static void toggle_usb_mode(void) {
         mtp_server_stop();
         set_status("USB transfer stopped.");
     } else {
+        /* Pause Wi-Fi transfer serving while USB negotiates for maximum
+         * USB speed (USB itself stays independent; server resumes on stop). */
+        bool paused = false;
+        if (g_transfer_server) {
+            transfer_server_stop(g_transfer_server);
+            g_transfer_server = NULL;
+            paused = true;
+            log_event("USB start: Wi-Fi transfer server paused for USB speed");
+        }
+        (void)paused;
         char usb_error[160] = "";
         if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
             set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
+            /* Resume Wi-Fi server if USB failed to start. */
+            ensure_transfer_server();
         } else {
             usb_meter_reset();
             set_status("USB mode on. Connect the bottom USB-C port to your PC.");
@@ -8120,7 +8132,9 @@ int main(int argc, char** argv) {
 
     /* USB is off by default; start it manually from the USB tab (Y / Start).
      * When started, mtp_server_start() runs usb:ds init on the main thread
-     * (NS2xUSBDirect sequence) and the worker only serves MTP. */
+     * (NS2xUSBDirect sequence) and the worker only serves MTP. NS2x runs
+     * USB immediately at boot before any network init; we also pause a
+     * running Wi-Fi transfer server while USB is starting for max speed. */
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
