@@ -223,7 +223,7 @@ static const struct usb_ss_endpoint_companion_descriptor k_comp_bulk = {
 static const struct usb_ss_endpoint_companion_descriptor k_comp_irq = {
     .bLength = sizeof(struct usb_ss_endpoint_companion_descriptor),
     .bDescriptorType = USB_DT_SS_ENDPOINT_COMPANION,
-    .wBytesPerInterval = 0x18,
+    .wBytesPerInterval = 0x1C,
 };
 
 /* BOS: USB 2.0 LPM + SuperSpeed capability, required for USB 3 hosts. */
@@ -259,7 +259,7 @@ static void fill_descs(mtp_descs_t *d, u8 slot, u8 iInterface)
         .irq = {
             .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
             .bEndpointAddress = USB_ENDPOINT_IN + slot + 2,
-            .bmAttributes = USB_TRANSFER_TYPE_INTERRUPT, .wMaxPacketSize = 0x18, .bInterval = 0x06,
+            .bmAttributes = USB_TRANSFER_TYPE_INTERRUPT, .wMaxPacketSize = 0x1C, .bInterval = 0x06,
         },
     };
 }
@@ -392,6 +392,106 @@ static int setup_device(usb_plan_t *p, bool quiet)
     g_ep_irq = &g_ep_obj[2];
     g_active_plan = *p;
     g_setup_slot = g_intf->interface_index;
+    g_setup_mfr = iManufacturer;
+    g_setup_prod = iProduct;
+    g_setup_serial = iSerial;
+    g_setup_iface = iInterface;
+    g_setup_valid = true;
+    TRY("enable device", usbDsEnable());
+    return TP_OK;
+}
+
+/* Kai-MTP bring-up (Sank-kab/Kai-MTP init_inner): libounce library calls
+ * throughout, FS->HS->SS descriptor order with BOS last, interface string
+ * registered before the device descriptors, and -- documented as required
+ * for clean Windows enumeration -- usbDsInterface_EnableInterface() plus
+ * SetZlt(false) before usbDsEnable(). The working NS2xUSBDirect binary
+ * contains this step-string set alongside the OunceMTP probe transport;
+ * our probe-only builds (raw dispatch, no EnableInterface) left the host
+ * at WAITING_CABLE with empty string descriptors (Windows Code 10). */
+static Result append_speed_config_kai(UsbDeviceSpeed speed,
+                                      const struct usb_interface_descriptor *intf,
+                                      const struct usb_endpoint_descriptor *eps,
+                                      const struct usb_ss_endpoint_companion_descriptor *comp)
+{
+    Result rc = usbDsInterface_AppendConfigurationData(g_intf, speed, intf, USB_DT_INTERFACE_SIZE);
+    if (R_FAILED(rc)) return rc;
+    for (int i = 0; i < 3; i++) {
+        rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &eps[i], USB_DT_ENDPOINT_SIZE);
+        if (R_FAILED(rc)) return rc;
+        if (comp) {
+            rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &comp[i], USB_DT_SS_ENDPOINT_COMPANION_SIZE);
+            if (R_FAILED(rc)) return rc;
+        }
+    }
+    return 0;
+}
+
+static int setup_device_kai(void)
+{
+    static const u16 langs[] = { 0x0409 };
+    u8 iManufacturer, iProduct, iSerial, iInterface;
+
+    TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
+    TRY("manufacturer str", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
+    TRY("product str", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
+    TRY("serial str", usbDsAddUsbStringDescriptor(&iSerial, g_serial));
+    TRY("interface str", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));
+
+    struct usb_device_descriptor dev;
+    fill_device_descriptor(&dev, iManufacturer, iProduct, iSerial);
+    dev.bcdUSB = 0x0110;
+    TRY("USB 1 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
+    dev.bcdUSB = 0x0200;
+    TRY("USB 2 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
+    dev.bcdUSB = 0x0300;
+    dev.bMaxPacketSize0 = 0x09;
+    TRY("USB 3 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev));
+    TRY("USB 3 BOS desc", usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos)));
+
+    TRY("register interface", usbDsRegisterInterface(&g_intf));
+    const u8 num = g_intf->interface_index;
+
+    struct usb_interface_descriptor intf = {
+        .bLength = USB_DT_INTERFACE_SIZE,
+        .bDescriptorType = USB_DT_INTERFACE,
+        .bInterfaceNumber = num,
+        .bNumEndpoints = 3,
+        .bInterfaceClass = 0x06,
+        .bInterfaceSubClass = 0x01,
+        .bInterfaceProtocol = 0x01,
+        .iInterface = iInterface,
+    };
+    const u8 addr_in = (u8)(USB_ENDPOINT_IN | (num + 1));
+    const u8 addr_out = (u8)(USB_ENDPOINT_OUT | (num + 1));
+    const u8 addr_intr = (u8)(USB_ENDPOINT_IN | (num + 2));
+
+    struct usb_endpoint_descriptor eps[3] = {
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_in, USB_TRANSFER_TYPE_BULK, 0x0040, 0 },
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_out, USB_TRANSFER_TYPE_BULK, 0x0040, 0 },
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_intr, USB_TRANSFER_TYPE_INTERRUPT, 0x001C, 6 },
+    };
+    TRY("USB 1 config", append_speed_config_kai(UsbDeviceSpeed_Full, &intf, eps, NULL));
+
+    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0200;
+    TRY("USB 2 config", append_speed_config_kai(UsbDeviceSpeed_High, &intf, eps, NULL));
+
+    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0400;
+    struct usb_ss_endpoint_companion_descriptor comp[3] = {
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x00, 0, 0x1C },
+    };
+    TRY("USB 3 config", append_speed_config_kai(UsbDeviceSpeed_Super, &intf, eps, comp));
+
+    TRY("register EP IN", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_in, addr_in));
+    TRY("register EP OUT", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_out, addr_out));
+    TRY("register EP IRQ", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_irq, addr_intr));
+    TRY("enable interface", usbDsInterface_EnableInterface(g_intf));
+    (void)usbDsEndpoint_SetZlt(g_ep_in, false);
+
+    g_active_plan = (usb_plan_t){ 6, BUF_MAP, false, false, true, true };
+    g_setup_slot = num;
     g_setup_mfr = iManufacturer;
     g_setup_prod = iProduct;
     g_setup_serial = iSerial;
@@ -567,10 +667,24 @@ int tp_init(void)
     char s[16];
     g_fail_step = "";
 
-    /* 1. Probe first: find the configuration form this console/host
-     *    combination actually presents correctly. The fast Switch-2-form
-     *    attempt is skipped on purpose: usb:ds accepted it locally, but the
-     *    Windows host rejected the resulting descriptors (Code 10). */
+    /* 1. Kai-MTP bring-up first (EnableInterface before Enable), as in the
+     *    working NS2xUSBDirect binary. Fall back to the probe below. */
+    status_log("USB: Kai-MTP bring-up (EnableInterface) first");
+    TRY("open usb:ds", usbDsInitialize());
+    {
+        int kr = setup_device_kai();
+        if (kr == TP_OK) {
+            status_log("USB: Kai-MTP setup OK");
+            return TP_OK;
+        }
+        release_objects();
+        usbDsExit();
+        rc_short(s, sizeof(s), g_last_rc);
+        status_log("!! USB, Kai-MTP form: %s %s (falling back to probe)", g_fail_step, s);
+    }
+
+    /* 2. Probe: find the configuration form this console/host combination
+     *    actually presents correctly. */
     (void)s;
     status_log("USB: probing configuration forms");
 
