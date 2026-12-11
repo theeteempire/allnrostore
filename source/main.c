@@ -8084,22 +8084,39 @@ static void start_state_scan_async(void) {
 /* NS2xUSBDirect initializes its EGL dashboard before USB bring-up. Mirror
  * that order: initialize EGL (and keep the context) before tp_init. */
 static bool egl_probe_init(void) {
+    /* Mirror NS2xUSBDirect dashboard_open()/open_egl() exactly (minus the
+     * GL drawing setup): default native window, mode dimensions, BindAPI,
+     * ES3 config, window surface, ES3 context, MakeCurrent. Kept alive for
+     * the process lifetime, like the NS2x dashboard. */
+    NWindow *window = nwindowGetDefault();
+    if (!window)
+        return false;
+    uint32_t prev_w = 0, prev_h = 0;
+    if (R_SUCCEEDED(nwindowGetDimensions(window, &prev_w, &prev_h)) &&
+        prev_w && prev_h)
+        (void)nwindowSetModeDimensions(window, 0, 0, 0, 0);
+
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (dpy == EGL_NO_DISPLAY)
+    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, NULL, NULL) ||
+        !eglBindAPI(EGL_OPENGL_ES_API))
         return false;
-    EGLint major = 0, minor = 0;
-    if (!eglInitialize(dpy, &major, &minor))
-        return false;
-    static const EGLint cfg_attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                                       EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                                       EGL_NONE};
+    static const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                       EGL_BLUE_SIZE, 8, EGL_NONE};
     EGLConfig cfg;
     EGLint num = 0;
-    if (eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) && num > 0) {
-        static const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-        (void)eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
-    }
-    log_event("EGL probe init OK (version %d.%d)", (int)major, (int)minor);
+    if (!eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) || !num)
+        return false;
+    EGLSurface surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
+    if (surf == EGL_NO_SURFACE)
+        return false;
+    static const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
+    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
+    if (ctx == EGL_NO_CONTEXT)
+        return false;
+    if (!eglMakeCurrent(dpy, surf, surf, ctx))
+        return false;
+    log_event("EGL probe init OK (NS2x dashboard sequence)");
     return true;
 }
 #else
