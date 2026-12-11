@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Kai-MTP - usb:ds transport (Switch 2 SuperSpeed USB 3.0 + High-Speed USB 2.0).
  * SPDX-License-Identifier: ISC
  *
@@ -362,4 +362,3 @@ int tp_read_begin(void *buf, uint32_t size)        { return post(g_ep_out, buf, 
 int tp_write_begin(const void *buf, uint32_t size) { return post(g_ep_in,  buf, size, &g_wr_urb, &g_wr_posted); }
 int tp_read_end(uint32_t *n, uint32_t timeout_ms)  { return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
 int tp_write_end(uint32_t *n, uint32_t timeout_ms) { return complete(g_ep_in,  g_wr_urb, &g_wr_posted, n, timeout_ms); }
-

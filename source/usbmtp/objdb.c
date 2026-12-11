@@ -15,21 +15,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <strings.h>
-#include <errno.h>
-static bool allowed_name(uint32_t parent, const char *name) {
-    size_t n = strlen(name);
-    if (!n || name[n-1] == '.' || name[n-1] == ' ') return false;
-    for (const unsigned char *p=(const unsigned char *)name; *p; ++p)
-        if (*p < 32 || strchr("/\\:", *p)) return false;
-    if (!strncasecmp(name, ".ns2usb-", 8)) return false;
-    if (parent == OBJ_ROOT) {
-        const char *deny[] = {"Nintendo", "kaihen", "hbmenu.nro", "atmosphere", "bootloader", "emuMMC", NULL};
-        for (int i=0; deny[i]; ++i) if (!strcasecmp(name, deny[i])) return false;
-    }
-    return true;
-}
-
 
 static obj_t    *g_objs;
 static uint32_t  g_count;     /* slots used (next handle)  */
@@ -137,7 +122,7 @@ void objdb_reset(void)
     g_objs[0].next_sibling = OBJ_INVALID;
     g_objs[0].is_dir = 1;
     g_count = 1;
-    if (!rehash(1024)) objdb_free();
+    rehash(1024);
 }
 
 obj_t *objdb_get(uint32_t h)
@@ -169,18 +154,11 @@ bool objdb_path(uint32_t h, char *out, size_t out_size)
     if (depth == 0) { out[len++] = '/'; out[len] = 0; return true; }
     for (int i = depth - 1; i >= 0; i--) {
         const char *nm = g_objs[chain[i]].name;
-        if (!allowed_name(g_objs[chain[i]].parent, nm)) return false;
         size_t nl = strlen(nm);
         if (len + 1 + nl + 1 > out_size) return false;
         out[len++] = '/';
         memcpy(out + len, nm, nl);
         len += nl;
-        out[len] = 0;
-        struct stat st;
-        if (lstat(out, &st) == 0) {
-            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return false;
-            if (i > 0 && !S_ISDIR(st.st_mode)) return false;
-        } else if (errno != ENOENT || i > 0) return false;
     }
     out[len] = 0;
     return true;
@@ -188,19 +166,15 @@ bool objdb_path(uint32_t h, char *out, size_t out_size)
 
 bool objdb_child_path(uint32_t parent, const char *name, char *out, size_t out_size)
 {
-    if (!allowed_name(parent, name) || !objdb_path(parent, out, out_size)) return false;
+    if (!objdb_path(parent, out, out_size)) return false;
     size_t len = strlen(out);
     if (len > 0 && out[len - 1] == '/') len--;   /* root path ends in '/' */
     int w = snprintf(out + len, out_size - len, "/%s", name);
-    if (w <= 0 || (size_t)w >= out_size - len) return false;
-    struct stat st;
-    if (lstat(out, &st) == 0) return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode);
-    return errno == ENOENT;
+    return w > 0 && (size_t)w < out_size - len;
 }
 
 uint32_t objdb_find(uint32_t parent, const char *name)
 {
-    if (!g_buckets) return OBJ_INVALID;
     uint32_t hh = name_hash(parent, name);
     for (uint32_t i = g_buckets[hh & (g_nbuckets - 1)]; i != OBJ_INVALID; i = g_objs[i].hash_next) {
         obj_t *o = &g_objs[i];
@@ -211,13 +185,12 @@ uint32_t objdb_find(uint32_t parent, const char *name)
 
 uint32_t objdb_add(uint32_t parent, const char *name, bool is_dir)
 {
-    if (!allowed_name(parent, name)) return OBJ_INVALID;
     uint32_t h = objdb_find(parent, name);
     if (h != OBJ_INVALID) {
         if (g_objs[h].is_dir == (uint8_t)is_dir) return h;
         objdb_remove(h);   /* type changed on disk: new identity */
     }
-    if (!objdb_get(parent) || !g_objs[parent].is_dir || !g_buckets) return OBJ_INVALID;
+    if (!objdb_get(parent) || !g_objs[parent].is_dir) return OBJ_INVALID;
     if (g_count == 0xFFFFFFF0u) return OBJ_INVALID;
 
     if (g_count == g_cap) {
