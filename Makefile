@@ -35,7 +35,7 @@ LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
 # NS2xUSBDirect links OunceVK EGL and initializes it before USB bring-up;
 # do the same when the EGL archive is present (mirror install path).
 ifneq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
-LIBS += -lEGL
+LIBS := -lEGL $(LIBS)
 CFLAGS += -DALLNRO_HAVE_EGL=1
 endif
 CFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include
