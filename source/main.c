@@ -3004,8 +3004,11 @@ static void usb_meter_sample(const MtpServerStatus* s) {
                       s->state != ST_ERROR && s->state != ST_STARTING;
     if (!busy)
         instant = 0.0f;
-    g_usb_meter.bps = g_usb_meter.bps * 0.45f + instant * 0.55f;
-    if (g_usb_meter.bps < 32.0f) /* settle to a clean zero when idle */
+    if (!busy)
+        g_usb_meter.bps *= 0.30f; /* drops to zero ~2 s after a copy ends */
+    else
+        g_usb_meter.bps = g_usb_meter.bps * 0.45f + instant * 0.55f;
+    if (g_usb_meter.bps < 16384.0f) /* settle to a clean zero when idle */
         g_usb_meter.bps = 0.0f;
     g_usb_meter.history[g_usb_meter.head] = g_usb_meter.bps;
     g_usb_meter.head = (g_usb_meter.head + 1) % USB_HISTORY_SAMPLES;
