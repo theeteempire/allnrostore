@@ -8195,27 +8195,10 @@ int main(int argc, char** argv) {
     Ui ui;
     char error[256] = {0};
 
-    /* USB first, before graphics/settings/network/threads (NS2xUSBDirect
-     * bring-up starts from a clean process state). The panel toggle (Y) can
-     * still stop/restart it later. */
+    /* USB is started manually from the USB tab (Y / panel). No auto-start:
+     * keeps USB independent and avoids tearing down the window before the
+     * legacy framebuffer UI is initialized. */
     g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
-    {
-        const bool egl_ok = egl_probe_init();
-        log_event("EGL probe init before USB: %s", egl_ok ? "OK" : "skipped/failed");
-        mtp_server_log("egl_init=%d (alive through tp_init, terminated after)", egl_ok ? 1 : 0);
-    }
-    {
-        char usb_boot_err[160] = {0};
-        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
-            log_event("USB auto-start OK at boot");
-        } else {
-            log_event("USB auto-start FAILED: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
-            set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
-        }
-    }
-    /* EGL stayed alive through tp_init (NS2x order); now release the
-     * window for our legacy framebuffer UI. */
-    egl_probe_shutdown();
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;
@@ -8261,7 +8244,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* USB was started at boot above (NS2x order); network comes after it. */
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);

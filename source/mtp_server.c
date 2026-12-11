@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+﻿// SPDX-License-Identifier: MIT
 // All NRO Store — USB (MTP) transfer backend implementation.
 //
 // Thread model, matching NS2xUSBDirect (the app that is known to enumerate on
@@ -131,7 +131,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.19";
+    g_cfg.version = "4.4.20";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
