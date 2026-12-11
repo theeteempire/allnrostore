@@ -40,6 +40,7 @@ static char g_error[192];
 static char g_serial[32] = "ALLNROSTORE001";
 static mtp_config_t g_cfg;
 static int g_logged_state = -1;
+static uint32_t g_logged_log_head = 0;
 
 static void copy_string(char* dst, size_t cap, const char* src) {
     if (!dst || cap == 0)
@@ -109,6 +110,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
     g_worker_done = false;
     g_error[0] = '\0';
     g_logged_state = -1;
+    g_logged_log_head = 0;
 
     read_serial(g_serial, sizeof(g_serial));
 
@@ -120,7 +122,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.3.2";
+    g_cfg.version = "4.3.3";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
@@ -267,6 +269,20 @@ void mtp_server_get_status(MtpServerStatus* out) {
         usb_log("state=%d mps=%u err=%s", (int)status.state,
                 (unsigned)status.usb_speed_mps,
                 status.error[0] ? status.error : "-");
+    }
+
+    /* Mirror the vendored MTP/status probe log into usb.log so we can see
+     * descriptor/endpoint negotiation details over HTTP. */
+    if (status.log_head != g_logged_log_head) {
+        uint32_t start = g_logged_log_head;
+        if (status.log_head - start > STATUS_LOG_LINES)
+            start = status.log_head - STATUS_LOG_LINES;
+        for (uint32_t i = start; i < status.log_head; i++) {
+            const char* line = status.log[i % STATUS_LOG_LINES];
+            if (line && line[0])
+                usb_log("mtp: %s", line);
+        }
+        g_logged_log_head = status.log_head;
     }
 
     const uint64_t now = status_now_ms();
