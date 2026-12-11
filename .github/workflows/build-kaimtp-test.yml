@@ -1,0 +1,48 @@
+﻿name: build-kaimtp-test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: self
+      - name: Clone Kai-MTP (pinned)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/Sank-kab/Kai-MTP.git kaimtp
+          cd kaimtp
+          git sparse-checkout set source include icon.jpg
+          git fetch --depth 1 origin 764b043cab02f1d44faa4515d0ae3ad1c309a075
+          git checkout 764b043cab02f1d44faa4515d0ae3ad1c309a075
+          ls -la source
+      - name: Build Kai-MTP (Switch 2 / libounce)
+        run: |
+          export DEVKITPRO=/opt/devkitpro
+          export PORTLIBS=$DEVKITPRO/portlibs/switch2
+          mkdir -p out
+          cd kaimtp
+          # Build Kai-MTP source as-is with Switch2/libounce toolchain (build-glue adaptation only).
+          /opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc \
+            -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
+            -std=gnu11 -O2 -Wall -Wextra -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE \
+            -DAPP_VERSION=\"3.0.0-test\" -DNS2USB_BUFFER_MIB=1 \
+            -I$DEVKITPRO/libounce/include -I$DEVKITPRO/portlibs/switch2/include -I$PORTLIBS/include \
+            -Isource -Iinclude -I. \
+            -specs=$DEVKITPRO/libounce/switch.specs -Wl,--gc-sections \
+            source/*.c \
+            -L$DEVKITPRO/libounce/lib -L$DEVKITPRO/portlibs/switch2/lib -L$PORTLIBS/lib \
+            -lounce_core -lm \
+            -o ../out/kai-mtp.elf 2>&1 | tail -n 200
+          test -f ../out/kai-mtp.elf
+          nacptool --create "Kai-MTP Test" "Sank-kab" "3.0.0-test" ../out/kai-mtp.nacp
+          elf2nro ../out/kai-mtp.elf ../out/kai-mtp.nro --nacp=../out/kai-mtp.nacp --icon=icon.jpg
+          ls -lh ../out/
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaimtp-test-nro
+          path: out/*
