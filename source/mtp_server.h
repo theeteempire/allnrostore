@@ -37,6 +37,8 @@ typedef struct {
 int mtp_server_start(const char* root_path, char* err, size_t err_size);
 void mtp_server_stop(void);
 bool mtp_server_running(void);
+/* Append a diagnostic line to usb.log (same file mtp_server itself uses). */
+void mtp_server_log(const char* format, ...);
 
 // Snapshot for the render thread; never blocks on a transfer.
 void mtp_server_get_status(MtpServerStatus* out);

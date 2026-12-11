@@ -60,18 +60,29 @@ static void set_error(const char* text) {
 /* Append one line to sdmc:/allnrostore/usb.log. The log survives a crash and
  * can be fetched from a PC at http://<switch>:7777/api/usb.log, so a device
  * that does not enumerate leaves evidence instead of a generic Windows error. */
-static void usb_log(const char* format, ...) {
+static void usb_logv(const char* format, va_list args) {
     FILE* file = fopen(USB_LOG_PATH, "a");
     if (!file)
         return;
     const unsigned long long ms = status_now_ms();
     fprintf(file, "[%llu.%03llu] ", ms / 1000ull, ms % 1000ull);
-    va_list args;
-    va_start(args, format);
     vfprintf(file, format, args);
-    va_end(args);
     fputc('\n', file);
     fclose(file);
+}
+
+static void usb_log(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    usb_logv(format, args);
+    va_end(args);
+}
+
+void mtp_server_log(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    usb_logv(format, args);
+    va_end(args);
 }
 
 static void usb_log_trim(void) {
@@ -120,7 +131,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.13";
+    g_cfg.version = "4.4.14";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;

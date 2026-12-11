@@ -921,6 +921,12 @@ static void set_status(const char* format, ...) {
  * self-update and delete failures are written here so they can be reviewed
  * after the console status line has come and gone. */
 static void log_event(const char* format, ...) {
+    /* Reopen if the file was cleared while we held it open (clear_logs
+     * unlinks it), otherwise writes would go to an unlinked file. */
+    if (g_error_log && access(ERROR_LOG_PATH, F_OK) != 0) {
+        fclose(g_error_log);
+        g_error_log = NULL;
+    }
     if (!g_error_log) {
         path_mkdirs(BREWSTORE_ROOT);
         g_error_log = fopen(ERROR_LOG_PATH, "a");
@@ -8126,63 +8132,28 @@ static bool egl_try_open(NWindow *window, EGLDisplay *out_dpy,
 static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
 static EGLSurface g_egl_surf = EGL_NO_SURFACE;
 static EGLContext g_egl_ctx = EGL_NO_CONTEXT;
-static NWindow *g_egl_window;
-static uint32_t g_egl_prev_w, g_egl_prev_h;
-static bool g_egl_changed;
 
 static bool egl_probe_init(void) {
-    /* Mirror NS2xUSBDirect dashboard_open(): try mode dimensions first,
-     * fall back to plain open on failure. EGL stays alive through tp_init
-     * (egl_probe_shutdown runs right after mtp_server_start in main). */
+    /* NS2xUSBDirect dashboard_open() plain path: default window at native
+     * dimensions (no mode-dimension change), BindAPI, ES3 config, window
+     * surface, ES3 context, MakeCurrent. Kept alive for the process
+     * lifetime, exactly like the NS2x dashboard. */
     NWindow *window = nwindowGetDefault();
     if (!window)
         return false;
-    g_egl_window = window;
-    g_egl_changed = false;
-    if (R_SUCCEEDED(nwindowGetDimensions(window, &g_egl_prev_w, &g_egl_prev_h)) &&
-        g_egl_prev_w && g_egl_prev_h &&
-        R_SUCCEEDED(nwindowSetModeDimensions(window, 0, 0, 0, 0)))
-        g_egl_changed = true;
-
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLSurface surf = EGL_NO_SURFACE;
     EGLContext ctx = EGL_NO_CONTEXT;
-    bool ok = egl_try_open(window, &dpy, &surf, &ctx);
-    if (!ok && g_egl_changed) {
-        (void)nwindowSetDimensions(window, g_egl_prev_w, g_egl_prev_h);
-        g_egl_changed = false;
-        ok = egl_try_open(window, &dpy, &surf, &ctx);
-    }
-    if (!ok)
+    if (!egl_try_open(window, &dpy, &surf, &ctx))
         return false;
     g_egl_dpy = dpy;
     g_egl_surf = surf;
     g_egl_ctx = ctx;
-    log_event("EGL init OK before USB (NS2x dashboard sequence, kept alive through tp_init)");
+    log_event("EGL init OK before USB (NS2x plain path, kept alive)");
     return true;
-}
-
-static void egl_probe_shutdown(void) {
-    if (g_egl_dpy != EGL_NO_DISPLAY) {
-        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (g_egl_ctx != EGL_NO_CONTEXT)
-            eglDestroyContext(g_egl_dpy, g_egl_ctx);
-        if (g_egl_surf != EGL_NO_SURFACE)
-            eglDestroySurface(g_egl_dpy, g_egl_surf);
-        eglTerminate(g_egl_dpy);
-        g_egl_dpy = EGL_NO_DISPLAY;
-        g_egl_surf = EGL_NO_SURFACE;
-        g_egl_ctx = EGL_NO_CONTEXT;
-    }
-    if (g_egl_changed && g_egl_window) {
-        (void)nwindowSetDimensions(g_egl_window, g_egl_prev_w, g_egl_prev_h);
-        g_egl_changed = false;
-    }
-    log_event("EGL terminated after tp_init, window restored");
 }
 #else
 static bool egl_probe_init(void) { return false; }
-static void egl_probe_shutdown(void) {}
 #endif
 
 int main(int argc, char** argv) {
@@ -8193,7 +8164,11 @@ int main(int argc, char** argv) {
      * bring-up starts from a clean process state). The panel toggle (Y) can
      * still stop/restart it later. */
     g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
-    log_event("EGL probe init before USB: %s", egl_probe_init() ? "OK" : "skipped/failed");
+    {
+        const bool egl_ok = egl_probe_init();
+        log_event("EGL probe init before USB: %s", egl_ok ? "OK" : "skipped/failed");
+        mtp_server_log("egl_init=%d (kept alive for process lifetime)", egl_ok ? 1 : 0);
+    }
     {
         char usb_boot_err[160] = {0};
         if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
@@ -8203,9 +8178,7 @@ int main(int argc, char** argv) {
             set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
         }
     }
-    /* EGL stayed alive through tp_init (NS2x order); now release the
-     * window for our legacy framebuffer UI. */
-    egl_probe_shutdown();
+    /* EGL stays alive for the process lifetime (NS2x dashboard model). */
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;
