@@ -8099,6 +8099,17 @@ int main(int argc, char** argv) {
      * transfer. Audio is not used; the flag only suppresses idle sleep. */
     g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
 
+    /* NS2xUSBDirect sequence: bring USB/MTP up immediately, before settings,
+     * catalogs, network services or any worker threads exist. The panel
+     * toggle (Y) can still stop/restart it later. */
+    {
+        char usb_boot_err[160] = {0};
+        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0)
+            log_event("USB auto-start OK (boot, NS2x order)");
+        else
+            log_event("USB auto-start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
+    }
+
     self_nro_detect(argc, argv);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
@@ -8130,11 +8141,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* USB is off by default; start it manually from the USB tab (Y / Start).
-     * When started, mtp_server_start() runs usb:ds init on the main thread
-     * (NS2xUSBDirect sequence) and the worker only serves MTP. NS2x runs
-     * USB immediately at boot before any network init; we also pause a
-     * running Wi-Fi transfer server while USB is starting for max speed. */
+    /* USB was started at boot above (NS2x order); network comes after it. */
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
