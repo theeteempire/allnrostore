@@ -16,13 +16,13 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.1
+APP_VERSION	:=	4.4.2
 
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
-LD	:=	$(PREFIX)gcc
+LD	:=	$(PREFIX)g++
 
 CFLAGS	:=	-g -Wall -Wextra -O2 -std=gnu11 \
 			$(ARCH) $(DEFINES) -D_GNU_SOURCE
