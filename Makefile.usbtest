@@ -1,0 +1,59 @@
+﻿# SPDX-License-Identifier: MIT
+ifeq ($(strip $(DEVKITPRO)),)
+$(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>devkitPro)
+endif
+include $(DEVKITPRO)/libounce/switch2_rules
+
+TARGET		:=	usbmtp-test
+BUILD		:=	build-usbtest
+SOURCES		:=	source/usbmtp
+INCLUDES	:=	include
+APP_TITLE	:=	USB MTP Test
+APP_AUTHOR	:=	theeteempire
+APP_VERSION	:=	1.0.0
+
+ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
+LD	:=	$(PREFIX)gcc
+CFLAGS	:=	-Wall -Wextra -O2 -std=gnu11 $(ARCH) $(DEFINES) -D_GNU_SOURCE
+CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -DNS2USB_BUFFER_MIB=1 -DAPP_VERSION=\"$(APP_VERSION)\"
+ASFLAGS	:=	-g $(ARCH)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
+
+LIBS	:=	-lounce_core -lm
+CFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include
+LIBDIRS	:=	$(LIBNX) $(PORTLIBS)
+
+ifneq ($(BUILD),$(notdir $(CURDIR)))
+export OUTPUT	:=	$(CURDIR)/$(TARGET)
+export TOPDIR	:=	$(CURDIR)
+export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
+export DEPSDIR	:=	$(CURDIR)/$(BUILD)
+CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+export OFILES_SRC	:=	$(CFILES:.c=.o)
+export OFILES	:=	$(OFILES_SRC)
+export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+			-I$(CURDIR)/$(BUILD)
+export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+
+.PHONY: $(BUILD) clean all
+all: $(BUILD)
+$(BUILD):
+	@[ -d $@ ] || mkdir -p $@
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile.usbtest
+clean:
+	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
+else
+.PHONY:	all
+DEPENDS	:=	$(OFILES:.o=.d)
+all	:	$(OUTPUT).nro
+$(OUTPUT).nacp:
+	@nacptool --create "USB MTP Test" "theeteempire" "1.0.0" $@
+$(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
+	@elf2nro $< $@ --nacp=$(OUTPUT).nacp
+
+$(OUTPUT).elf	:	$(wildcard $(TOPDIR)/source/usbmtp/*.c) $(TOPDIR)/source/usbtest_main.c
+	$(PREFIX)gcc $(ARCH) -std=gnu11 -O2 -Wall -Wextra -DNS2USB_BUFFER_MIB=1 -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE -DAPP_VERSION=\"$(APP_VERSION)\" -I$(DEVKITPRO)/libounce/include -I$(DEVKITPRO)/portlibs/switch2/include -I$(PORTLIBS)/include -I$(TOPDIR)/include -I$(TOPDIR)/source -I$(CURDIR) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections $(TOPDIR)/source/usbtest_main.c $(TOPDIR)/source/usbmtp/*.c -L$(DEVKITPRO)/libounce/lib -L$(DEVKITPRO)/portlibs/switch2/lib -L$(PORTLIBS)/lib -lounce_core -lm -o $@
+
+-include $(DEPENDS)
+endif

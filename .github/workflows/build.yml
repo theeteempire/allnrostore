@@ -62,6 +62,13 @@ jobs:
           ec=$?
           tail -n 200 build.log || true
           exit $ec
+      - name: Build USB MTP test NRO
+        run: |
+          export DEVKITPRO=/opt/devkitpro
+          make -f Makefile.usbtest -j4 >> build.log 2>&1
+          ec=$?
+          tail -n 60 build.log || true
+          exit $ec
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -77,3 +84,11 @@ jobs:
             allnrostore.nro
             allnrostore.nacp
             allnrostore.elf
+      - name: Upload USB test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbmtp-test-nro
+          path: |
+            usbmtp-test.nro
+            usbmtp-test.nacp
+            usbmtp-test.elf
