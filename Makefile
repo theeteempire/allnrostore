@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.3.5
+APP_VERSION	:=	4.3.6
 
 #---------------------------------------------------------------------------------
 # options for code generation

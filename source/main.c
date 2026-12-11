@@ -8118,17 +8118,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* USB device mode starts at boot (NS2xUSBDirect sequence): usb:ds is
-     * initialized on the main thread before network services. USB is
-     * independent from Wi-Fi/transfer server. */
-    {
-        char usb_boot_err[160] = {0};
-        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0)
-            log_event("USB auto-start OK");
-        else
-            log_event("USB auto-start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
-    }
-
+    /* USB is off by default; start it manually from the USB tab (Y / Start).
+     * When started, mtp_server_start() runs usb:ds init on the main thread
+     * (NS2xUSBDirect sequence) and the worker only serves MTP. */
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
