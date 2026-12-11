@@ -97,6 +97,52 @@ jobs:
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:latest
     steps:
+      - name: Install ounce-devkit and dependencies
+        run: |
+          synced=0
+          for attempt in 1 2; do
+            if dkp-pacman -Syu --noconfirm; then
+              synced=1
+              break
+            fi
+            echo "dkp-pacman sync failed (attempt $attempt); continuing with container toolchain"
+            sleep 10
+          done
+          if [ "$synced" -ne 1 ]; then
+            echo "warning: dkp-pacman sync failed; continuing with the container toolchain"
+          fi
+          if dkp-pacman -S --noconfirm --needed switch2-portlibs; then
+            echo "installed switch2-portlibs"
+          else
+            echo "warning: failed to install switch2-portlibs; continuing with the container toolchain"
+          fi
+          OUNCE_INSTALLED=0
+          for mirror in             "https://nx2.gh.ounce.sh/ounce-devkit"             "http://nx2.ounce.sh/ounce-devkit"             "https://nx2.ounce.sh/ounce-devkit"; do
+            if [ -f /opt/devkitpro/ounce-devkit/ounce-devkit.db ]; then
+              OUNCE_INSTALLED=1
+              break
+            fi
+            echo "Trying mirror: $mirror"
+            cat > /tmp/ounce-mirror.conf << EOF
+          [ounce-devkit]
+          Server = $mirror
+          SigLevel = Optional
+          EOF
+            if dkp-pacman -Sl ounce-devkit --config /tmp/ounce-mirror.conf >/dev/null 2>&1; then
+              echo "Mirror reachable: $mirror"
+              dkp-pacman -Syu --noconfirm --config /tmp/ounce-mirror.conf || true
+              if dkp-pacman -S --noconfirm --config /tmp/ounce-mirror.conf                    libounce ounce-shim ounce-libc ounce-libssp ounce-nx2; then
+                OUNCE_INSTALLED=1
+                break
+              fi
+            else
+              echo "Mirror unreachable: $mirror"
+            fi
+          done
+          if [ "$OUNCE_INSTALLED" -ne 1 ] && [ ! -f /opt/devkitpro/ounce-devkit/ounce-devkit.db ]; then
+            echo "error: no ounce-devkit mirror reachable and no cached packages found"
+            exit 1
+          fi
       - name: Clone Kai-MTP (pinned)
         run: |
           git clone --filter=blob:none https://github.com/Sank-kab/Kai-MTP.git kaimtp
