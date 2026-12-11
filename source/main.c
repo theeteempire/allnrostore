@@ -3046,11 +3046,23 @@ static void usb_meter_sample(const MtpServerStatus* s) {
     g_usb_meter.last_bytes = bytes;
 }
 
+static void ensure_transfer_server(void) {
+    if (g_transfer_server)
+        return;
+    char terr[128] = {0};
+    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
+        set_status("Transfer port ready: 7777");
+    else
+        set_status("Transfer server: %s", terr);
+}
+
 static void open_transfer_panel(int tab) {
     g_show_transfer_panel = true;
     g_transfer_tab = tab ? 1 : 0;
     g_transfer_scroll = 0x3fffffff; /* newest transfer stays in view */
     usb_meter_reset();
+    if (g_transfer_tab == 0)
+        ensure_transfer_server();
     if (g_transfer_tab == 1)
         set_status("USB panel. Y starts device mode. B closes, + exits.");
     else
@@ -7772,6 +7784,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             if (!g_show_transfer_panel)
                 open_transfer_panel(0);
             g_transfer_tab = 0;
+            ensure_transfer_server();
             draw_shop(g_ui);
             return true;
         case TCH_TRANSFER_TAB_USB:
@@ -8105,21 +8118,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* USB device mode is started early, NS2xUSBDirect-style. Network is
-     * intentionally NOT initialized in this build to isolate a possible
-     * socket/nifm conflict with usb:ds enumeration on Switch 2. */
+    /* USB device mode starts at boot (NS2xUSBDirect sequence): usb:ds is
+     * initialized on the main thread before network services. USB is
+     * independent from Wi-Fi/transfer server. */
     {
         char usb_boot_err[160] = {0};
-        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
-            log_event("USB auto-start OK (network init skipped for isolation test)");
-            set_status("USB mode (NS2x-like). Wi-Fi disabled in this test build.");
-        } else {
+        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0)
+            log_event("USB auto-start OK");
+        else
             log_event("USB auto-start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
-            set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
-        }
     }
 
-    g_network_ready = false;
+    g_network_ready = http_global_init(error, sizeof(error)) == 0;
+    if (!g_network_ready)
+        snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
+    nifmInitialize(NifmServiceType_User);
+    http_set_proxy_prefix(g_settings.download_proxy);
+
+    /* Wi-Fi transfer server is not auto-started; it starts when the user opens
+     * the Wi-Fi transfer panel (keeps USB independent, like NS2xUSBDirect). */
+    g_transfer_enabled = false;
 
     hidInitializeKeyboard();
     draw_loading(&ui, "Starting...", 40);
