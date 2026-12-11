@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	NS2xUSBDirect
 APP_AUTHOR	:=	SwitchNest
-APP_VERSION	:=	4.4.16
+APP_VERSION	:=	4.4.17
 
 #---------------------------------------------------------------------------------
 # options for code generation

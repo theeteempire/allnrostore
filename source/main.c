@@ -8190,6 +8190,12 @@ int main(int argc, char** argv) {
             padUpdate(&diag_pad);
             if (padGetButtonsDown(&diag_pad) & HidNpadButton_Plus)
                 break;
+#ifdef ALLNRO_EGL_PROBE
+            /* NS2x dashboard presents frames continuously; keep the EGL
+             * surface actively swapping while USB is up. */
+            if (g_egl_dpy != EGL_NO_DISPLAY && g_egl_surf != EGL_NO_SURFACE)
+                (void)eglSwapBuffers(g_egl_dpy, g_egl_surf);
+#endif
             static u64 diag_last_poll;
             const u64 diag_now = armGetSystemTick();
             if (mtp_server_running() &&
