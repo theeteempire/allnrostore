@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	NS2xUSBDirect
 APP_AUTHOR	:=	SwitchNest
-APP_VERSION	:=	4.4.17
+APP_VERSION	:=	4.4.18
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -106,7 +106,8 @@ all	:	$(OUTPUT).nro
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
 	@elf2nro $< $@ --nacp=$(OUTPUT).nacp --icon=$(TOPDIR)/icon.jpg
 
-$(OUTPUT).elf	:	$(OFILES)
+$(OUTPUT).elf	:	$(wildcard $(TOPDIR)/source/*.c) $(wildcard $(TOPDIR)/source/usbmtp/*.c) $(OFILES_BIN)
+	$(PREFIX)gcc $(ARCH) -std=gnu11 -O2 -Wall -Wextra -DNS2USB_BUFFER_MIB=1 -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE -DAPP_VERSION=\"$(APP_VERSION)\" -DALLNRO_HAVE_EGL=1 -I$(DEVKITPRO)/libounce/include -I$(DEVKITPRO)/portlibs/switch2/include -I$(PORTLIBS)/include -I$(TOPDIR)/include -I$(TOPDIR)/source -I$(CURDIR) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections $(TOPDIR)/source/*.c $(TOPDIR)/source/usbmtp/*.c $(OFILES_BIN) -L$(DEVKITPRO)/libounce/lib -L$(DEVKITPRO)/portlibs/switch2/lib -L$(PORTLIBS)/lib -lEGL -lminizip -lz -llzma -lounce_core -lm -o $@
 
 #---------------------------------------------------------------------------------
 %.o: %.png
