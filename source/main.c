@@ -8105,6 +8105,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    /* USB device mode is started early (before sockets/nifm) to match the
+     * NS2xUSBDirect bring-up order. Wi-Fi is initialized after USB so both
+     * can coexist; if USB init fails we keep Wi-Fi working and log the error. */
+    {
+        char usb_boot_err[160] = {0};
+        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0)
+            log_event("USB auto-start OK (before network init)");
+        else
+            log_event("USB auto-start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
+    }
+
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
