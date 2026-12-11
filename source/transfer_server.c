@@ -1075,6 +1075,55 @@ static void handle_input(TransferServer* s, int fd, const char* query) {
     send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}");
 }
 
+static void handle_api_log(int fd, const char* query) {
+    /* Plain-text tail of the app log (default) or the USB bring-up log, so a
+     * device that misbehaves can be diagnosed from the same PC session that is
+     * already talking to port 7777. Read-only, size-capped. */
+    char which[16] = {0};
+    query_get(query, "file", which, sizeof(which));
+    const char* fs_path = "sdmc:/allnrostore/allnrostore.log";
+    if (strcasecmp(which, "usb") == 0)
+        fs_path = "sdmc:/allnrostore/usb.log";
+    else if (strcasecmp(which, "catalog") == 0)
+        fs_path = "sdmc:/allnrostore/allnrostore.log";
+
+    FILE* f = fopen(fs_path, "rb");
+    if (!f) {
+        send_simple(fd, 200, "OK", "text/plain; charset=utf-8",
+                    "no log file yet\n");
+        return;
+    }
+    uint64_t size = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long end = ftell(f);
+        if (end > 0)
+            size = (uint64_t)end;
+    }
+    const uint64_t cap = 200 * 1024;
+    uint64_t start = size > cap ? size - cap : 0;
+    if (fseek(f, (long)start, SEEK_SET) != 0) {
+        fclose(f);
+        send_json_error(fd, 500, "seek failed");
+        return;
+    }
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                 "Content-Length: %llu\r\nCache-Control: no-store\r\n"
+                 "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+             (unsigned long long)(size - start));
+    char buf[4096];
+    uint64_t left = size - start;
+    while (left > 0) {
+        const size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+        const size_t got = fread(buf, 1, want, f);
+        if (got == 0)
+            break;
+        if (send_all(fd, buf, got) != 0)
+            break;
+        left -= got;
+    }
+    fclose(f);
+}
+
 static void handle_client(TransferServer* s, int fd) {
     char buf[TS_MAX_HDR];
     size_t hdr_len = 0;
@@ -1098,6 +1147,13 @@ static void handle_client(TransferServer* s, int fd) {
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/api/log") == 0 || strcmp(path, "/api/usb.log") == 0)) {
+        if (strcmp(path, "/api/usb.log") == 0)
+            handle_api_log(fd, "file=usb");
+        else
+            handle_api_log(fd, query);
+        return;
+    }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/stat") == 0) {
         char req[TS_MAX_PATH]={0}, fs[TS_MAX_PATH]={0}; query_get(query, "path", req, sizeof(req));
         if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd,400,"bad path"); return; }
@@ -1142,8 +1198,11 @@ static void handle_client(TransferServer* s, int fd) {
             free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
         }
         char b[384];
+#ifndef APP_VERSION
+#define APP_VERSION "dev"
+#endif
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"4.0.3\"}",
+                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"" APP_VERSION "\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,

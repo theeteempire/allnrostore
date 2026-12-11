@@ -365,6 +365,12 @@ static char g_icon_targets[ICON_SNAPSHOT_MAX][64];
 static int g_icon_target_count;
 static Ui* g_ui;
 static u64 g_previous_keys[4];
+/* Screen lock: the applet keeps running (HTTP + MTP workers are untouched)
+ * while the LCD backlight is off, so a USB copy continues with the screen
+ * dark. Any controller/touch input turns it back on. */
+static bool g_keep_awake;
+static bool g_screen_off;
+static bool g_screen_off_requested;
 static bool g_touch_down;
 static bool g_touch_moved;
 static bool g_touch_handled;
@@ -395,6 +401,7 @@ typedef enum {
     TCH_TRANSFER_TAB_USB,
     TCH_TRANSFER_CLOSE,
     TCH_USB_TOGGLE,
+    TCH_SCREEN_OFF,
     TCH_ITEM,
     TCH_ITEM_ACTION,
     TCH_SCROLLBAR,
@@ -1467,13 +1474,47 @@ static bool package_matches_status(const HbPackage* package) {
     }
 }
 
+/* Case-insensitive substring test that does not rely on strcasestr(), so the
+ * filter behaves identically on every toolchain/libc combination. */
+static bool text_contains_nocase(const char* haystack, const char* needle) {
+    if (!needle || !needle[0])
+        return true;
+    if (!haystack || !haystack[0])
+        return false;
+    const size_t need = strlen(needle);
+    for (const char* p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < need && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == need)
+            return true;
+    }
+    return false;
+}
+
 static bool package_matches_search(const HbPackage* package) {
     if (!g_search[0])
         return true;
-    return strcasestr(package->name, g_search) ||
-           strcasestr(package->title, g_search) ||
-           strcasestr(package->author, g_search) ||
-           strcasestr(package->category, g_search);
+    /* Every space-separated word must match somewhere, in any order. */
+    char words[sizeof(g_search)];
+    memcpy(words, g_search, sizeof(words));
+    words[sizeof(words) - 1] = '\0';
+    int tokens = 0;
+    char* save = NULL;
+    for (char* token = strtok_r(words, " \t\r\n", &save); token;
+         token = strtok_r(NULL, " \t\r\n", &save)) {
+        tokens++;
+        if (!text_contains_nocase(package->name, token) &&
+            !text_contains_nocase(package->title, token) &&
+            !text_contains_nocase(package->author, token) &&
+            !text_contains_nocase(package->category, token) &&
+            !text_contains_nocase(package->description, token) &&
+            !text_contains_nocase(package->alias, token) &&
+            !text_contains_nocase(package->install_as, token))
+            return false;
+    }
+    return tokens > 0;
 }
 
 static int category_count(int category) {
@@ -3097,7 +3138,7 @@ static void draw_transfer_footer(Ui* ui) {
     struct {
         const char* label;
         TouchKind kind;
-    } chips[5];
+    } chips[6];
     chips[0].label = "ZL/ZR Tabs";
     chips[0].kind = TCH_NONE;
     chips[1].label = g_transfer_tab == 1 ? "A Start/stop" : "A Refresh";
@@ -3106,8 +3147,10 @@ static void draw_transfer_footer(Ui* ui) {
     chips[2].kind = TCH_USB_TOGGLE;
     chips[3].label = "B Close";
     chips[3].kind = TCH_TRANSFER_CLOSE;
-    chips[4].label = "+ Exit";
-    chips[4].kind = TCH_NONE;
+    chips[4].label = "- Lock screen";
+    chips[4].kind = TCH_SCREEN_OFF;
+    chips[5].label = "+ Exit";
+    chips[5].kind = TCH_NONE;
     int x = text_x;
     const int y = 688;
     const int height = 24;
@@ -3387,7 +3430,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
                           RGBA8(138, 180, 255, 220), guide_w - 32);
     }
     ui_text(ui, x, card_y + graph_h + 14,
-            "ZL/ZR or Left/Right switches tab  ·  Y starts or stops USB  ·  B closes this panel",
+            "ZL/ZR or Left/Right switches tab  ·  Y starts or stops USB  ·  - locks the screen  ·  B closes this panel",
             10, RGBA8(120, 134, 168, 255));
 }
 
@@ -7016,8 +7059,12 @@ static bool prompt_text(const char* header, const char* guide, const char* initi
     char text[512] = {0};
     const Result rc = swkbdShow(&config, text, sizeof(text));
     swkbdClose(&config);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        log_event("SWKBD failed rc=0x%08x", rc);
         return false;
+    }
+    text[sizeof(text) - 1] = '\0';
+    log_event("SWKBD ok len=%u", (unsigned)strlen(text));
 
     HidKeyboardState keyboard;
     memset(&keyboard, 0, sizeof(keyboard));
@@ -7040,21 +7087,49 @@ static bool prompt_text(const char* header, const char* guide, const char* initi
 
 static void edit_search(void) {
     char query[sizeof(g_search)];
-    if (!prompt_text("Search apps", "App name or title; empty clears",
+    if (!prompt_text("Search apps", "App name in English (Latin letters); empty clears",
                      g_search, query, sizeof(query))) {
         set_status("Search cancelled.");
+        log_event("SEARCH cancelled (keyboard returned no text)");
         draw_shop(g_ui);
         return;
     }
     snprintf(g_search, sizeof(g_search), "%s", query);
-    invalidate_visible();
+    /* A fresh query always looks in every category: a stale category pill used
+     * to hide perfectly valid matches, which looked like "search is broken". */
+    g_category = CAT_ALL;
     g_selected = 0;
     g_scroll_page = 0;
+    invalidate_visible();
+    bool relaxed_filter = false;
+    if (g_search[0] && visible_count() == 0 && g_filter != FILTER_ALL) {
+        g_filter = FILTER_ALL;
+        relaxed_filter = true;
+        invalidate_visible();
+    }
     clamp_selection();
-    if (g_search[0])
-        set_status("Search: %s", g_search);
-    else
+    const int matches = g_search[0] ? visible_count() : 0;
+    bool non_ascii = false;
+    for (const unsigned char* p = (const unsigned char*)g_search; *p; p++) {
+        if (*p >= 0x80) {
+            non_ascii = true;
+            break;
+        }
+    }
+    log_event("SEARCH query=\"%s\" matches=%d filter=%d relaxed=%d", g_search,
+              matches, (int)g_filter, relaxed_filter ? 1 : 0);
+    if (!g_search[0])
         set_status("Search cleared.");
+    else if (matches == 0 && non_ascii)
+        set_status("No match. App names are English; search with Latin letters.");
+    else if (matches == 0)
+        set_status("No app matches \"%s\".", g_search);
+    else if (relaxed_filter)
+        set_status("Search: %s - %d app%s (status filter reset to All)", g_search,
+                   matches, matches == 1 ? "" : "s");
+    else
+        set_status("Search: %s - %d app%s", g_search, matches,
+                   matches == 1 ? "" : "s");
     draw_shop(g_ui);
 }
 
@@ -7717,6 +7792,11 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             toggle_usb_mode();
             draw_shop(g_ui);
             return true;
+        case TCH_SCREEN_OFF:
+            /* Handled on the next UI frame so the tap itself does not wake
+             * the panel again. Transfers keep running with the LCD dark. */
+            g_screen_off_requested = true;
+            return true;
         case TCH_FOOTER_SYNC:
             /* Repurposed: Transfer port (keeps same button place). */
             open_transfer_panel(0);
@@ -7989,6 +8069,11 @@ int main(int argc, char** argv) {
     hidInitializeTouchScreen();
     g_pad = &pad;
 
+    /* Tell the applet host that media is playing: the console then keeps the
+     * applet running instead of auto-sleeping in the middle of a Wi-Fi or USB
+     * transfer. Audio is not used; the flag only suppresses idle sleep. */
+    g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
+
     self_nro_detect(argc, argv);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
@@ -8138,6 +8223,34 @@ int main(int argc, char** argv) {
         const TouchRegion* touch_region = touch_tap ? touch_hit(touch_x, touch_y) : NULL;
         if (touch_tap)
             touch_mark_handled();
+
+        /* Screen lock. The LCD backlight goes off, but the applet, the HTTP
+         * server and the MTP worker keep running, so a transfer continues
+         * while the console looks asleep. Any button, tap or key wakes it.
+         * The wake input is swallowed so it cannot also close a panel. */
+        if (g_screen_off) {
+            const bool any_key = (keyboard.keys[0] | keyboard.keys[1] |
+                                  keyboard.keys[2] | keyboard.keys[3]) != 0;
+            if (down == 0 && !touch_tap && !any_key) {
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                svcSleepThread(16000000ULL);
+                continue;
+            }
+            appletSetLcdBacklightOffEnabled(false);
+            g_screen_off = false;
+            draw_shop(&ui);
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
+        }
+        if (g_screen_off_requested) {
+            g_screen_off_requested = false;
+            if (R_SUCCEEDED(appletSetLcdBacklightOffEnabled(true))) {
+                g_screen_off = true;
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            set_status("This applet cannot switch the screen off.");
+        }
 
         if (g_icon_load_all_screen) {
             if ((down & HidNpadButton_B) || key_exit ||
@@ -8598,6 +8711,13 @@ int main(int argc, char** argv) {
             }
             if ((down & HidNpadButton_X) || key_refresh)
                 tchanged = true;
+            /* Minus turns the picture off (transfers keep running); any button
+             * or tap brings it back. */
+            if (down & HidNpadButton_Minus) {
+                g_screen_off_requested = true;
+                memset(g_previous_keys, 0, sizeof(g_previous_keys));
+                continue;
+            }
             /* Left stick also scrolls the transfer list (edge + hold repeat). */
             static u64 tls_next_tick = 0;
             static int tls_prev_dy = 0;
@@ -8903,6 +9023,10 @@ int main(int argc, char** argv) {
     catalog_sync_shutdown();
     icon_prefetch_shutdown();
     free_icons();
+    if (g_screen_off)
+        appletSetLcdBacklightOffEnabled(false);
+    if (g_keep_awake)
+        appletSetMediaPlaybackState(false);
     if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
     mtp_server_stop();
     nifmExit();

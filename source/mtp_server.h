@@ -29,9 +29,11 @@ typedef struct {
     unsigned long long elapsed_ms;
 } MtpServerStatus;
 
-// Starts the USB device-mode worker. root_path is what the PC sees
-// (defaults to "sdmc:/"). Returns 0 when the worker was started, -1 otherwise
-// with a message in err.
+// Starts USB device mode. The usb:ds session is opened here, on the caller's
+// (UI) thread, exactly like NS2xUSBDirect: libnx/libounce device mode is much
+// happier when usbDsInitialize/usbDsEnable run before the responder thread
+// exists. The worker only serves MTP. Returns 0 when device mode is up, -1
+// otherwise with a message in err.
 int mtp_server_start(const char* root_path, char* err, size_t err_size);
 void mtp_server_stop(void);
 bool mtp_server_running(void);
