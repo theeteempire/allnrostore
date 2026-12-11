@@ -24,6 +24,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install ounce-devkit and dependencies
         run: |
+          # Use container's preinstalled toolchain when available to avoid pulling a
+          # broken/latest ounce-devkit that can produce USB-enumeration-bad binaries.
+          if [ -f /opt/devkitpro/libounce/switch.specs ]; then
+            echo "libounce already present in container; skipping mirror install"
+            exit 0
+          fi
           # devkitPro's package mirror occasionally answers 403/503 to CI IPs.
           # Retry the sync with backoff instead of failing the whole build.
           synced=0
