@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.9
+APP_VERSION	:=	4.4.10
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -32,6 +32,13 @@ ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
 LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
+# NS2xUSBDirect links OunceVK EGL and initializes it before USB bring-up;
+# do the same when the EGL archive is present (mirror install path).
+ifneq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
+LIBS += -lEGL
+CFLAGS += -DALLNRO_HAVE_EGL=1
+endif
+CFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

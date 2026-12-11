@@ -8078,6 +8078,34 @@ static void start_state_scan_async(void) {
     }
 }
 
+#if defined(ALLNRO_HAVE_EGL) && __has_include(<EGL/egl.h>)
+#define ALLNRO_EGL_PROBE 1
+#include <EGL/egl.h>
+/* NS2xUSBDirect initializes its EGL dashboard before USB bring-up. Mirror
+ * that order: initialize EGL (and keep the context) before tp_init. */
+static bool egl_probe_init(void) {
+    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY)
+        return false;
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(dpy, &major, &minor))
+        return false;
+    static const EGLint cfg_attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                                       EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                                       EGL_NONE};
+    EGLConfig cfg;
+    EGLint num = 0;
+    if (eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) && num > 0) {
+        static const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+        (void)eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
+    }
+    log_event("EGL probe init OK (version %d.%d)", (int)major, (int)minor);
+    return true;
+}
+#else
+static bool egl_probe_init(void) { return false; }
+#endif
+
 int main(int argc, char** argv) {
     Ui ui;
     char error[256] = {0};
@@ -8086,6 +8114,7 @@ int main(int argc, char** argv) {
      * bring-up starts from a clean process state). The panel toggle (Y) can
      * still stop/restart it later. */
     g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
+    log_event("EGL probe init before USB: %s", egl_probe_init() ? "OK" : "skipped/failed");
     {
         char usb_boot_err[160] = {0};
         if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
