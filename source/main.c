@@ -8105,31 +8105,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* USB device mode is started early (before sockets/nifm) to match the
-     * NS2xUSBDirect bring-up order. Wi-Fi is initialized after USB so both
-     * can coexist; if USB init fails we keep Wi-Fi working and log the error. */
+    /* USB device mode is started early, NS2xUSBDirect-style. Network is
+     * intentionally NOT initialized in this build to isolate a possible
+     * socket/nifm conflict with usb:ds enumeration on Switch 2. */
     {
         char usb_boot_err[160] = {0};
-        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0)
-            log_event("USB auto-start OK (before network init)");
-        else
+        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
+            log_event("USB auto-start OK (network init skipped for isolation test)");
+            set_status("USB mode (NS2x-like). Wi-Fi disabled in this test build.");
+        } else {
             log_event("USB auto-start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
+            set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
+        }
     }
 
-    g_network_ready = http_global_init(error, sizeof(error)) == 0;
-    if (!g_network_ready)
-        snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
-    nifmInitialize(NifmServiceType_User);
-    http_set_proxy_prefix(g_settings.download_proxy);
-
-    /* Transfer server always on (port 7777) for LAN file transfer. */
-    if (g_transfer_enabled) {
-        char terr[128] = {0};
-        if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
-            set_status("Transfer port ready: 7777");
-        else
-            set_status("Transfer server: %s", terr);
-    }
+    g_network_ready = false;
 
     hidInitializeKeyboard();
     draw_loading(&ui, "Starting...", 40);
@@ -9040,7 +9030,8 @@ int main(int argc, char** argv) {
         appletSetMediaPlaybackState(false);
     if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
     mtp_server_stop();
-    nifmExit();
+    if (g_network_ready)
+        nifmExit();
     http_global_exit();
     log_event("STOP SW2 Store %s", APP_VERSION);
     log_close();
