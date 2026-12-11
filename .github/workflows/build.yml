@@ -27,16 +27,16 @@ jobs:
           # devkitPro's package mirror occasionally answers 403/503 to CI IPs.
           # Retry the sync with backoff instead of failing the whole build.
           synced=0
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2; do
             if dkp-pacman -Syu --noconfirm; then
               synced=1
               break
             fi
-            echo "dkp-pacman sync failed (attempt $attempt), retrying in $((attempt * 15))s..."
-            sleep $((attempt * 15))
+            echo "dkp-pacman sync failed (attempt $attempt); continuing with container toolchain"
+            sleep 10
           done
           if [ "$synced" -ne 1 ]; then
-            echo "warning: dkp-pacman sync kept failing; continuing with the container toolchain"
+            echo "warning: dkp-pacman sync failed; continuing with the container toolchain"
           fi
           dkp-pacman -S --noconfirm git || true
           if [ -f /opt/devkitpro/libounce/switch2_rules ]; then
