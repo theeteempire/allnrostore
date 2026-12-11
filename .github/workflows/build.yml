@@ -140,8 +140,12 @@ jobs:
             fi
           done
           if [ "$OUNCE_INSTALLED" -ne 1 ] && [ ! -f /opt/devkitpro/ounce-devkit/ounce-devkit.db ]; then
-            echo "error: no ounce-devkit mirror reachable and no cached packages found"
-            exit 1
+            if [ -f /opt/devkitpro/libounce/switch.specs ]; then
+              echo "warning: ounce mirror unreachable but libounce already present; continuing"
+            else
+              echo "error: no ounce-devkit mirror reachable and no cached packages found"
+              exit 1
+            fi
           fi
       - name: Clone Kai-MTP (pinned)
         run: |
