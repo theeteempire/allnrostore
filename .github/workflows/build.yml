@@ -46,8 +46,10 @@ jobs:
       - name: Build
         run: |
           export DEVKITPRO=/opt/devkitpro
-          set -o pipefail
-          make -j4 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          make -j4 > build.log 2>&1
+          ec=$?
+          tail -n 200 build.log || true
+          exit $ec
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
