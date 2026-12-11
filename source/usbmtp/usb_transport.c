@@ -538,18 +538,12 @@ int tp_init(void)
     char s[16];
     g_fail_step = "";
 
-    /* 1. The Switch 2 form (all speeds). Opens usb:ds through kaiHEN's SM
-     *    proxy and binds this process. */
-    usb_plan_t plan = k_switch2_plan;
-    TRY("open usb:ds", usbDsInitialize());
-    int r = setup_device(&plan, false);
-    if (r == TP_OK) return TP_OK;
-    release_objects();
-    usbDsExit();
-    if (strstr(g_fail_step, "configuration") == NULL) return r;
-
-    rc_short(s, sizeof(s), g_last_rc);
-    status_log("!! USB, Switch 2 form: %s %s", g_fail_step, s);
+    /* 1. Probe first: find the configuration form this console/host
+     *    combination actually presents correctly. The fast Switch-2-form
+     *    attempt is skipped on purpose: usb:ds accepted it locally, but the
+     *    Windows host rejected the resulting descriptors (Code 10). */
+    (void)s;
+    status_log("USB: probing configuration forms");
 
     /* 2. Find the form this console takes, then set up again with it. */
     usb_plan_t found;
@@ -561,7 +555,7 @@ int tp_init(void)
                found.pre11 ? "+pre11" : "", found.blob ? " one-call" : "",
                found.full ? "on" : "off", found.super ? "on" : "off");
     TRY("open usb:ds", usbDsInitialize());
-    r = setup_device(&found, true);
+    int r = setup_device(&found, true);
     if (r == TP_OK) {
         status_log("USB: setup OK");
         return TP_OK;

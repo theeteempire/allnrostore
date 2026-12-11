@@ -84,13 +84,9 @@ static void usb_log_trim(void) {
 }
 
 static void read_serial(char* out, size_t size) {
+    /* Fixed ASCII serial, matching the working NS2xUSBDirect binary
+     * (NS2USBDIRECT001) pattern instead of the console serial. */
     copy_string(out, size, "ALLNROSTORE001");
-    if (R_SUCCEEDED(setsysInitialize())) {
-        SetSysSerialNumber number;
-        if (R_SUCCEEDED(setsysGetSerialNumber(&number)) && number.number[0])
-            copy_string(out, size, number.number);
-        setsysExit();
-    }
 }
 
 static void worker_main(void* arg) {
@@ -122,7 +118,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.3.9";
+    g_cfg.version = "4.4.0";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
