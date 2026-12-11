@@ -8088,8 +8088,12 @@ int main(int argc, char** argv) {
     g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
     {
         char usb_boot_err[160] = {0};
-        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) != 0)
+        if (mtp_server_start("sdmc:/", usb_boot_err, sizeof(usb_boot_err)) == 0) {
+            log_event("USB auto-start OK at boot");
+        } else {
+            log_event("USB auto-start FAILED: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
             set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
+        }
     }
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
@@ -8198,6 +8202,15 @@ int main(int argc, char** argv) {
         u64 down = padGetButtonsDown(&pad);
         if (g_remote_buttons_down) { down |= g_remote_buttons_down; g_remote_buttons_down = 0; }
         const u64 now_tick = armGetSystemTick();
+        /* Capture USB state transitions into usb.log every 500 ms while USB
+         * runs, even with the transfer panel closed, so enumeration
+         * problems remain traceable from the PC. */
+        static u64 last_mtp_poll_tick;
+        if (mtp_server_running() &&
+            (now_tick - last_mtp_poll_tick) > armNsToTicks(500000000ULL)) {
+            last_mtp_poll_tick = now_tick;
+            mtp_server_get_status(&g_mtp_status);
+        }
         static u64 nav_held;
         static u64 nav_next_tick;
         static u64 last_frame_tick;

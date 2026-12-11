@@ -91,7 +91,9 @@ static void read_serial(char* out, size_t size) {
 
 static void worker_main(void* arg) {
     (void)arg;
+    usb_log("worker: mtp_run starting");
     mtp_run();
+    usb_log("worker: mtp_run exited");
     g_worker_done = true;
 }
 
@@ -118,7 +120,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.6";
+    g_cfg.version = "4.4.7";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
@@ -140,6 +142,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
         return -1;
     }
 
+    const uint64_t init_started = status_now_ms();
     const uint32_t result = tp_init();
     if (result != (uint32_t)TP_OK) {
         const char* step = tp_last_step();
@@ -165,7 +168,13 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
     usb_log_trim();
     usb_log("=== USB device mode start (All NRO Store %s) serial=%s ===",
             g_cfg.version, g_cfg.serial);
-    usb_log("tp_init OK: usb:ds enabled, descriptors registered");
+    usb_log("tp_init OK (%llu ms): usb:ds enabled, descriptors registered",
+            (unsigned long long)(status_now_ms() - init_started));
+    {
+        char setup_info[256];
+        tp_setup_info(setup_info, sizeof(setup_info));
+        usb_log("setup: %s", setup_info);
+    }
     status_log("USB device ready, waiting for the PC");
 
     if (R_FAILED(threadCreate(&g_worker, worker_main, NULL, NULL, 0x20000, 0x2B, -2))) {

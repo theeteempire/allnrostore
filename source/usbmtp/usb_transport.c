@@ -121,6 +121,28 @@ static const usb_plan_t k_switch2_plan = { 6, BUF_MAP, false, false, true, true 
 
 static const char *buf_name(buf_kind_t b) { return b == BUF_AUTO ? "auto" : b == BUF_PTR ? "ptr" : "map"; }
 
+/* Last successful setup, exposed for usb.log tracing (mtp_server.c). */
+static usb_plan_t g_active_plan;
+static u8 g_setup_slot, g_setup_mfr, g_setup_prod, g_setup_serial, g_setup_iface;
+static bool g_setup_valid;
+
+void tp_setup_info(char *out, size_t size)
+{
+    if (!out || size == 0) return;
+    if (!g_setup_valid) {
+        snprintf(out, size, "no successful setup yet");
+        return;
+    }
+    snprintf(out, size,
+             "cmd=%u buf=%s pre11=%d blob=%d usb1=%d usb3=%d slot=%u strM=%u strP=%u strS=%u strI=%u serial=%s",
+             (unsigned)g_active_plan.cmd, buf_name(g_active_plan.buf),
+             g_active_plan.pre11 ? 1 : 0, g_active_plan.blob ? 1 : 0,
+             g_active_plan.full ? 1 : 0, g_active_plan.super ? 1 : 0,
+             (unsigned)g_setup_slot, (unsigned)g_setup_mfr,
+             (unsigned)g_setup_prod, (unsigned)g_setup_serial,
+             (unsigned)g_setup_iface, g_serial);
+}
+
 /* ---- interface / endpoint objects ------------------------------------------ */
 
 /* IDsService cmd 1 (RegisterInterface) on the first free slot. */
@@ -368,6 +390,13 @@ static int setup_device(usb_plan_t *p, bool quiet)
     rc = register_endpoint(&g_ep_obj[2], d.irq.bEndpointAddress, &ev);
     TRY(ev ? "interrupt endpoint event" : "register interrupt endpoint", rc);
     g_ep_irq = &g_ep_obj[2];
+    g_active_plan = *p;
+    g_setup_slot = g_intf->interface_index;
+    g_setup_mfr = iManufacturer;
+    g_setup_prod = iProduct;
+    g_setup_serial = iSerial;
+    g_setup_iface = iInterface;
+    g_setup_valid = true;
     TRY("enable device", usbDsEnable());
     return TP_OK;
 }
