@@ -93,71 +93,17 @@ jobs:
             usbmtp-test.nacp
             usbmtp-test.elf
 
-  build-kaimtp-test:
-    runs-on: ubuntu-latest
-    container: devkitpro/devkita64:latest
-    steps:
-      - name: Install ounce-devkit and dependencies
-        run: |
-          synced=0
-          for attempt in 1 2; do
-            if dkp-pacman -Syu --noconfirm; then
-              synced=1
-              break
-            fi
-            echo "dkp-pacman sync failed (attempt $attempt); continuing with container toolchain"
-            sleep 10
-          done
-          if [ "$synced" -ne 1 ]; then
-            echo "warning: dkp-pacman sync failed; continuing with the container toolchain"
-          fi
-          if dkp-pacman -S --noconfirm --needed switch2-portlibs; then
-            echo "installed switch2-portlibs"
-          else
-            echo "warning: failed to install switch2-portlibs; continuing with the container toolchain"
-          fi
-          OUNCE_INSTALLED=0
-          for mirror in             "https://nx2.gh.ounce.sh/ounce-devkit"             "http://nx2.ounce.sh/ounce-devkit"             "https://nx2.ounce.sh/ounce-devkit"; do
-            if [ -f /opt/devkitpro/ounce-devkit/ounce-devkit.db ]; then
-              OUNCE_INSTALLED=1
-              break
-            fi
-            echo "Trying mirror: $mirror"
-            cat > /tmp/ounce-mirror.conf << EOF
-          [ounce-devkit]
-          Server = $mirror
-          SigLevel = Optional
-          EOF
-            if dkp-pacman -Sl ounce-devkit --config /tmp/ounce-mirror.conf >/dev/null 2>&1; then
-              echo "Mirror reachable: $mirror"
-              dkp-pacman -Syu --noconfirm --config /tmp/ounce-mirror.conf || true
-              if dkp-pacman -S --noconfirm --config /tmp/ounce-mirror.conf                    libounce ounce-shim ounce-libc ounce-libssp ounce-nx2; then
-                OUNCE_INSTALLED=1
-                break
-              fi
-            else
-              echo "Mirror unreachable: $mirror"
-            fi
-          done
-          if [ "$OUNCE_INSTALLED" -ne 1 ] && [ ! -f /opt/devkitpro/ounce-devkit/ounce-devkit.db ]; then
-            if [ -f /opt/devkitpro/libounce/switch.specs ]; then
-              echo "warning: ounce mirror unreachable but libounce already present; continuing"
-            else
-              echo "error: no ounce-devkit mirror reachable and no cached packages found"
-              exit 1
-            fi
-          fi
       - name: Clone Kai-MTP (pinned)
         run: |
-          git clone --filter=blob:none https://github.com/Sank-kab/Kai-MTP.git kaimtp
-          cd kaimtp
+          git clone --filter=blob:none https://github.com/Sank-kab/Kai-MTP.git /tmp/kaimtp
+          cd /tmp/kaimtp
           git checkout 764b043cab02f1d44faa4515d0ae3ad1c309a075
       - name: Build Kai-MTP (Switch 2 / libounce)
         run: |
           export DEVKITPRO=/opt/devkitpro
           export PORTLIBS=$DEVKITPRO/portlibs/switch2
-          mkdir -p out
-          cd kaimtp
+          mkdir -p /tmp/kaimtp-out
+          cd /tmp/kaimtp
           /opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc \
             -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
             -std=gnu11 -O2 -Wall -Wextra -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE \
@@ -168,12 +114,12 @@ jobs:
             source/*.c \
             -L$DEVKITPRO/libounce/lib -L$DEVKITPRO/portlibs/switch2/lib -L$PORTLIBS/lib \
             -lounce_core -lm \
-            -o ../out/kai-mtp.elf 2>&1 | tail -n 200
-          test -f ../out/kai-mtp.elf
-          nacptool --create "Kai-MTP Test" "Sank-kab" "3.0.0-test" ../out/kai-mtp.nacp
-          elf2nro ../out/kai-mtp.elf ../out/kai-mtp.nro --nacp=../out/kai-mtp.nacp --icon=icon.jpg
-      - name: Upload artifact
+            -o /tmp/kaimtp-out/kai-mtp.elf 2>&1 | tail -n 200
+          test -f /tmp/kaimtp-out/kai-mtp.elf
+          nacptool --create "Kai-MTP Test" "Sank-kab" "3.0.0-test" /tmp/kaimtp-out/kai-mtp.nacp
+          elf2nro /tmp/kaimtp-out/kai-mtp.elf /tmp/kaimtp-out/kai-mtp.nro --nacp=/tmp/kaimtp-out/kai-mtp.nacp --icon=icon.jpg
+      - name: Upload Kai-MTP test artifact
         uses: actions/upload-artifact@v4
         with:
           name: kaimtp-test-nro
-          path: out/*
+          path: /tmp/kaimtp-out/*
