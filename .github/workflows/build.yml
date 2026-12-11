@@ -104,6 +104,8 @@ jobs:
           export PORTLIBS=$DEVKITPRO/portlibs/switch2
           mkdir -p /tmp/kaimtp-out
           cd /tmp/kaimtp
+          EGL_LIBS=""
+          if [ -f "$DEVKITPRO/portlibs/switch2/lib/libEGL.a" ]; then EGL_LIBS="-lEGL"; fi
           /opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc \
             -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
             -std=gnu11 -O2 -Wall -Wextra -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE \
@@ -113,7 +115,7 @@ jobs:
             -specs=$DEVKITPRO/libounce/switch.specs -Wl,--gc-sections \
             source/*.c \
             -L$DEVKITPRO/libounce/lib -L$DEVKITPRO/portlibs/switch2/lib -L$PORTLIBS/lib \
-            -lounce_core -lm \
+            $EGL_LIBS -lounce_core -lm \
             -o /tmp/kaimtp-out/kai-mtp.elf 2>&1 | tail -n 200
           test -f /tmp/kaimtp-out/kai-mtp.elf
           nacptool --create "Kai-MTP Test" "Sank-kab" "3.0.0-test" /tmp/kaimtp-out/kai-mtp.nacp
