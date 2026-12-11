@@ -39,24 +39,19 @@ jobs:
             echo "warning: dkp-pacman sync failed; continuing with the container toolchain"
           fi
           dkp-pacman -S --noconfirm git || true
-          if [ -f /opt/devkitpro/libounce/switch2_rules ]; then
-            echo "libounce already present in container, skipping install"
-          else
-            git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit
-            cd /tmp/ounce-devkit
-            installed=0
-            for attempt in 1 2 3 4 5; do
-              if sh install.sh; then
-                installed=1
-                break
-              fi
-              echo "ounce install failed (attempt $attempt), retrying in 15s..."
-              sleep 15
-            done
-            if [ "$installed" -ne 1 ]; then
-              echo "error: libounce install kept failing"
-              exit 1
+          if [ ! -f /opt/devkitpro/libounce/switch2_rules ]; then
+            echo "libounce missing; trying pacman install from ounce mirror"
+            git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit || true
+            if [ -f /tmp/ounce-devkit/install.sh ]; then
+              (cd /tmp/ounce-devkit && sh install.sh) || true
             fi
+          fi
+          if [ ! -f /opt/devkitpro/libounce/switch2_rules ]; then
+            echo "libounce still missing; building libounce from GitHub source"
+            rm -rf /tmp/libounce
+            git clone --depth 1 https://github.com/ouncebrew/libounce.git /tmp/libounce
+            export DEVKITPRO=/opt/devkitpro
+            make -j4 -C /tmp/libounce install
           fi
           test -f /opt/devkitpro/libounce/switch2_rules
           dkp-pacman -S --noconfirm switch-zlib switch-minizip switch-liblzma || true

@@ -16,7 +16,7 @@ DATA		:=	assets
 INCLUDES	:=	include
 APP_TITLE	:=	All NRO Store
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.7
+APP_VERSION	:=	4.4.8
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -31,7 +31,7 @@ CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -DNS2USB_BUFFER_MIB=1 -DAPP_VERS
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS	:=	-lEGL -lminizip -lz -llzma -lounce_core -lm
+LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
