@@ -26,6 +26,7 @@
 #include "http.h"
 #include "transfer_server.h"
 #include "mtp_server.h"
+#include "usbmtp/status.h"
 #include "json_util.h"
 #include "manifest.h"
 #include "release.h"
@@ -324,6 +325,20 @@ static bool g_transfer_enabled = true;
 static bool g_show_transfer_panel = false;
 static MtpServerStatus g_mtp_status;
 static int g_transfer_scroll = 0;
+/* 0 = Wi-Fi (HTTP, port 7777), 1 = USB device mode (MTP). */
+static int g_transfer_tab = 0;
+/* USB link meter sampled from the MTP counters on every panel redraw. */
+#define USB_HISTORY_SAMPLES 48
+typedef struct {
+    uint64_t last_tick;
+    unsigned long long last_bytes;
+    float bps;
+    float peak;
+    float history[USB_HISTORY_SAMPLES];
+    int head;
+    int count;
+} UsbLinkMeter;
+static UsbLinkMeter g_usb_meter;
 static uint64_t g_remote_buttons_down = 0;
 static bool g_remote_touch_pending = false;
 static int g_remote_touch_x;
@@ -376,6 +391,10 @@ typedef enum {
     TCH_FILTER,
     TCH_NAV_SETTINGS,
     TCH_TRANSFER_TOGGLE,
+    TCH_TRANSFER_TAB_NET,
+    TCH_TRANSFER_TAB_USB,
+    TCH_TRANSFER_CLOSE,
+    TCH_USB_TOGGLE,
     TCH_ITEM,
     TCH_ITEM_ACTION,
     TCH_SCROLLBAR,
@@ -2140,6 +2159,10 @@ static void ensure_app_icon_loaded(void) {
 static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
 static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
 static u32 lighten_color(u32 color, int amount);
+/// Frosted-glass surface: soft shadow, translucent gradient body, a light
+/// sheen across the top third and a cool rim. Every transfer screen uses it.
+static void draw_glass_panel(Ui* ui, int x, int y, int width, int height,
+                             int radius, u32 tint, bool shadow);
 
 static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
@@ -2222,6 +2245,26 @@ static void draw_icon_loading(Ui* ui, int done, int total, const char* message) 
     draw_pill_outline(ui, card_x + 36, card_y + 196, 180, 38, "B  Skip", 13, COLOR_OUTLINE, COLOR_TEXT);
     ui_text(ui, card_x + 236, card_y + 206, "Icons continue loading in background.", 12, COLOR_MUTED);
     ui_end(ui);
+}
+
+static void draw_glass_panel(Ui* ui, int x, int y, int width, int height,
+                             int radius, u32 tint, bool shadow) {
+    if (!ui || width <= 0 || height <= 0)
+        return;
+    if (shadow)
+        ui_shadow(ui, x, y + 5, width, height, radius, 16, 90);
+    ui_fill_gradient(ui, x, y, width, height, radius, tint,
+                     RGBA8(11, 15, 28, 216));
+    if (height > 28)
+        ui_fill_gradient(ui, x + 1, y + 1, width - 2, height / 3,
+                         radius > 1 ? radius - 1 : radius,
+                         RGBA8(255, 255, 255, 20), RGBA8(255, 255, 255, 0));
+    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
+                            RGBA8(132, 162, 226, 82));
+    /* Thin bottom edge: cheap depth cue that costs no shadow mask. */
+    if (width > radius * 2)
+        ui_rect(ui, x + radius, y + height - 1, width - radius * 2, 1,
+                RGBA8(6, 9, 18, 130));
 }
 
 /* -------------------------------------------------------------------------
@@ -2475,13 +2518,17 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
         ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
                          RGBA8(24, 30, 52, 255));
     } else {
-        ui_rect_rounded(ui, x + 2, y + 5, width, height, radius,
-                        RGBA8(0, 0, 0, 80));
+        ui_shadow(ui, x, y + 4, width, height, radius, 14, 80);
         ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
                          RGBA8(18, 22, 36, 255));
         ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
                                 COLOR_OUTLINE);
     }
+    /* Glass sheen: a thin, fading highlight along the top edge. */
+    ui_fill_gradient(ui, x + 1, y + 1, width - 2, 58,
+                     radius > 1 ? radius - 1 : radius,
+                     RGBA8(255, 255, 255, selected ? 26 : 16),
+                     RGBA8(255, 255, 255, 0));
 
     {
         const int category = package_category_index(package);
@@ -2907,6 +2954,455 @@ static void draw_footer_chips(Ui* ui) {
     }
 }
 
+/* ---- USB (MTP) page ---------------------------------------------------- */
+
+static void format_byte_size(unsigned long long bytes, char* out, size_t out_size) {
+    if (!out || out_size == 0)
+        return;
+    if (bytes >= 1024ull * 1024ull * 1024ull)
+        snprintf(out, out_size, "%.2f GB", (double)bytes / 1073741824.0);
+    else if (bytes >= 1024ull * 1024ull)
+        snprintf(out, out_size, "%.1f MB", (double)bytes / 1048576.0);
+    else if (bytes >= 1024ull)
+        snprintf(out, out_size, "%.0f KB", (double)bytes / 1024.0);
+    else
+        snprintf(out, out_size, "%llu B", bytes);
+}
+
+/// Bytes moved in this USB session, including the file that is in flight.
+static unsigned long long usb_session_bytes(const MtpServerStatus* s) {
+    unsigned long long bytes = s->bytes_to_pc + s->bytes_to_switch;
+    if (s->direction != 0 && s->done != UINT64_MAX)
+        bytes += s->done;
+    return bytes;
+}
+
+static void usb_meter_reset(void) {
+    memset(&g_usb_meter, 0, sizeof(g_usb_meter));
+}
+
+/// Derives an instantaneous rate from the monotonic MTP byte counters. The
+/// sample cadence is bounded so a redraw storm cannot inflate the rate.
+static void usb_meter_sample(const MtpServerStatus* s) {
+    const uint64_t now = svcGetSystemTick();
+    const uint64_t freq = armGetSystemTickFreq();
+    const unsigned long long bytes = usb_session_bytes(s);
+    if (!g_usb_meter.last_tick || now <= g_usb_meter.last_tick ||
+        now - g_usb_meter.last_tick > freq * 3) {
+        g_usb_meter.last_tick = now;
+        g_usb_meter.last_bytes = bytes;
+        return;
+    }
+    const uint64_t elapsed = now - g_usb_meter.last_tick;
+    if (elapsed * 3 < freq) /* at most ~3 samples/s */
+        return;
+    const unsigned long long delta =
+        bytes > g_usb_meter.last_bytes ? bytes - g_usb_meter.last_bytes : 0;
+    const double seconds = (double)elapsed / (double)freq;
+    float instant = (float)((double)delta / seconds);
+    const bool busy = s->running && (s->direction != 0) &&
+                      s->state != ST_ERROR && s->state != ST_STARTING;
+    if (!busy)
+        instant = 0.0f;
+    g_usb_meter.bps = g_usb_meter.bps * 0.45f + instant * 0.55f;
+    if (g_usb_meter.bps < 32.0f) /* settle to a clean zero when idle */
+        g_usb_meter.bps = 0.0f;
+    g_usb_meter.history[g_usb_meter.head] = g_usb_meter.bps;
+    g_usb_meter.head = (g_usb_meter.head + 1) % USB_HISTORY_SAMPLES;
+    if (g_usb_meter.count < USB_HISTORY_SAMPLES)
+        g_usb_meter.count++;
+    if (g_usb_meter.bps > g_usb_meter.peak)
+        g_usb_meter.peak = g_usb_meter.bps;
+    g_usb_meter.last_tick = now;
+    g_usb_meter.last_bytes = bytes;
+}
+
+static void open_transfer_panel(int tab) {
+    g_show_transfer_panel = true;
+    g_transfer_tab = tab ? 1 : 0;
+    g_transfer_scroll = 0x3fffffff; /* newest transfer stays in view */
+    usb_meter_reset();
+    if (g_transfer_tab == 1)
+        set_status("USB panel. Y starts device mode. B closes, + exits.");
+    else
+        set_status("Transfer panel. Port 7777 is open. B closes, + exits.");
+}
+
+/// Starts/stops the vendored OunceMTP worker. The panel calls this from the
+/// UI thread only; mtp_server_stop() joins the worker before returning.
+static void toggle_usb_mode(void) {
+    if (mtp_server_running()) {
+        usb_meter_reset();
+        mtp_server_stop();
+        set_status("USB transfer stopped.");
+    } else {
+        char usb_error[160] = "";
+        if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
+            set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
+        } else {
+            usb_meter_reset();
+            set_status("USB mode on. Connect the bottom USB-C port to your PC.");
+        }
+    }
+    mtp_server_get_status(&g_mtp_status);
+}
+
+/// Two glass tabs shared by both transfer views. 0 = Wi-Fi, 1 = USB.
+static void draw_transfer_tabs(Ui* ui, int x, int y, int active) {
+    static const struct {
+        const char* label;
+        int width;
+        TouchKind kind;
+    } tabs[2] = {
+        {"Wi-Fi  7777", 160, TCH_TRANSFER_TAB_NET},
+        {"USB  MTP", 128, TCH_TRANSFER_TAB_USB},
+    };
+    const int height = 32;
+    int tx = x;
+    for (int i = 0; i < 2; i++) {
+        const bool on = active == i;
+        const bool usb = i == 1;
+        if (on) {
+            if (usb)
+                ui_fill_gradient(ui, tx, y, tabs[i].width, height, 10,
+                                 RGBA8(52, 176, 196, 255), RGBA8(76, 116, 240, 255));
+            else
+                ui_fill_gradient(ui, tx, y, tabs[i].width, height, 10,
+                                 COLOR_ACCENT, COLOR_ACCENT_ALT);
+            ui_rect_rounded_outline(ui, tx, y, tabs[i].width, height, 10, 1,
+                                    RGBA8(255, 255, 255, 90));
+        } else {
+            ui_rect_rounded(ui, tx, y, tabs[i].width, height, 10,
+                            RGBA8(255, 255, 255, 12));
+            ui_rect_rounded_outline(ui, tx, y, tabs[i].width, height, 10, 1,
+                                    RGBA8(132, 162, 226, 60));
+        }
+        const int label_w = ui_text_width(ui, tabs[i].label, 12);
+        ui_text(ui, tx + (tabs[i].width - label_w) / 2, y + 9, tabs[i].label, 12,
+                on ? RGBA8(255, 255, 255, 255) : COLOR_MUTED);
+        if (usb && mtp_server_running())
+            ui_circle(ui, tx + tabs[i].width - 13, y + 16, 3, COLOR_GREEN);
+        touch_add(tx, y, tabs[i].width, height, tabs[i].kind, 0);
+        tx += tabs[i].width + 8;
+    }
+}
+
+/// Contextual footer for the transfer panel: the shop's install/delete chips
+/// do not apply while the panel owns the input.
+static void draw_transfer_footer(Ui* ui) {
+    if (!ui)
+        return;
+    const int bar_x = SIDEBAR_WIDTH;
+    ui_rect(ui, bar_x, 660, UI_WIDTH - bar_x, 60, COLOR_PANEL);
+    ui_fill_gradient(ui, bar_x, 660, UI_WIDTH - bar_x, 1, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+    const int text_x = bar_x + 20;
+    const int right_edge = UI_WIDTH - 24;
+    char frame[32];
+    snprintf(frame, sizeof(frame), "%.1f ms", (double)ui->last_frame_ms);
+    const int frame_width = ui_text_width(ui, frame, 11);
+    ui_text(ui, right_edge - frame_width, 668, frame, 11,
+            RGBA8(104, 116, 146, 255));
+    if (g_status[0])
+        ui_text_truncated(ui, text_x, 668, g_status, 13, COLOR_TEXT,
+                          right_edge - frame_width - 16 - text_x);
+    struct {
+        const char* label;
+        TouchKind kind;
+    } chips[5];
+    chips[0].label = "ZL/ZR Tabs";
+    chips[0].kind = TCH_NONE;
+    chips[1].label = g_transfer_tab == 1 ? "A Start/stop" : "A Refresh";
+    chips[1].kind = TCH_NONE;
+    chips[2].label = "Y USB on/off";
+    chips[2].kind = TCH_USB_TOGGLE;
+    chips[3].label = "B Close";
+    chips[3].kind = TCH_TRANSFER_CLOSE;
+    chips[4].label = "+ Exit";
+    chips[4].kind = TCH_NONE;
+    int x = text_x;
+    const int y = 688;
+    const int height = 24;
+    for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
+        const int width = ui_text_width(ui, chips[i].label, 11) + 16;
+        if (x + width > right_edge)
+            break;
+        ui_rect_rounded(ui, x, y, width, height, 12,
+                        RGBA8(255, 255, 255, 12));
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                RGBA8(52, 62, 90, 170));
+        ui_text(ui, x + 8, y + 6, chips[i].label, 11, COLOR_MUTED);
+        if (chips[i].kind != TCH_NONE)
+            touch_add(x, y, width, height, chips[i].kind, 0);
+        x += width + 6;
+    }
+}
+
+/// USB tab: link state, session totals, live transfer, throughput and a short
+/// how-to. All values come from mtp_server_get_status()); nothing is guessed.
+static void draw_usb_tab(Ui* ui, int x, int y, int width) {
+    if (!ui)
+        return;
+    const MtpServerStatus* s = &g_mtp_status;
+    const int gap = 12;
+    const int left_w = width * 44 / 100;
+    const int right_w = width - left_w - gap;
+
+    const char* label;
+    const char* hint;
+    u32 accent;
+    if (!s->running) {
+        label = "USB transfer off";
+        hint = "Start device mode, then open the SD card on your PC.";
+        accent = COLOR_MUTED;
+    } else {
+        switch (s->state) {
+            case ST_STARTING:
+                label = "Starting USB device mode";
+                hint = "Preparing the USB stack. This takes a second.";
+                accent = COLOR_UPDATE;
+                break;
+            case ST_WAITING_CABLE:
+                label = "Waiting for the PC";
+                hint = "Connect the bottom USB-C port to your computer.";
+                accent = COLOR_UPDATE;
+                break;
+            case ST_CONNECTED:
+                label = "Connected";
+                hint = "Your PC can open the SD card now.";
+                accent = COLOR_GREEN;
+                break;
+            case ST_SESSION:
+                label = "Connected - idle";
+                hint = "Browse All NRO Store from your PC file manager.";
+                accent = COLOR_GREEN;
+                break;
+            case ST_TRANSFER:
+                label = "Transferring";
+                hint = "Keep the console awake until the copy finishes.";
+                accent = COLOR_ACCENT;
+                break;
+            case ST_ERROR:
+                label = "USB unavailable";
+                hint = "The console refused device mode.";
+                accent = COLOR_RED;
+                break;
+            default:
+                label = "USB on";
+                hint = "Waiting for a transfer.";
+                accent = COLOR_REINSTALL;
+                break;
+        }
+    }
+
+    /* Link + state card */
+    draw_glass_panel(ui, x, y, left_w, 104, 14, RGBA8(30, 38, 68, 226), false);
+    ui_circle(ui, x + 24, y + 30, 9, (accent & 0x00ffffffu) | (64u << 24));
+    ui_circle(ui, x + 24, y + 30, 5, accent);
+    ui_text(ui, x + 42, y + 16, label, 17, COLOR_TEXT);
+    char link[128];
+    if (!s->running)
+        snprintf(link, sizeof(link), "USB MTP · SD card appears as a drive");
+    else if (s->link_mps >= 1024)
+        snprintf(link, sizeof(link), "%s link · 5 Gbps",
+                 mtp_server_link_label(s->link_mps));
+    else if (s->link_mps >= 512)
+        snprintf(link, sizeof(link), "%s link · 480 Mbps",
+                 mtp_server_link_label(s->link_mps));
+    else
+        snprintf(link, sizeof(link), "No USB link yet - check the cable");
+    ui_text(ui, x + 16, y + 46, link, 11,
+            s->link_mps ? COLOR_REINSTALL : COLOR_MUTED);
+    ui_text_truncated(ui, x + 16, y + 68, s->error[0] ? s->error : hint, 10,
+                      s->error[0] ? COLOR_RED : COLOR_MUTED, left_w - 196);
+
+    const int btn_w = 150;
+    const int btn_h = 34;
+    const int btn_x = x + left_w - btn_w - 16;
+    const int btn_y = y + 58;
+    if (s->running)
+        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
+                  RGBA8(76, 26, 40, 255), "Y  Stop USB", 12, COLOR_TEXT);
+    else
+        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
+                  "Y  Start USB", 12, RGBA8(255, 255, 255, 255));
+    touch_add(btn_x, btn_y, btn_w, btn_h, TCH_USB_TOGGLE, 0);
+
+    /* Session totals */
+    const int sx = x + left_w + gap;
+    draw_glass_panel(ui, sx, y, right_w, 104, 14, RGBA8(24, 31, 56, 226), false);
+    ui_text(ui, sx + 18, y + 12, "THIS SESSION", 9, RGBA8(124, 138, 172, 255));
+    const int half = (right_w - 52) / 2;
+    char value[48];
+    format_byte_size(s->bytes_to_pc, value, sizeof(value));
+    ui_text(ui, sx + 18, y + 30, "To PC", 10, COLOR_MUTED);
+    ui_text(ui, sx + 18, y + 46, value, 20, COLOR_TEXT);
+    snprintf(value, sizeof(value), "%u file%s", s->files_to_pc,
+             s->files_to_pc == 1 ? "" : "s");
+    ui_text(ui, sx + 18, y + 78, value, 10, RGBA8(140, 152, 182, 255));
+    ui_rect(ui, sx + 18 + half + 10, y + 28, 1, 64, RGBA8(132, 162, 226, 60));
+    format_byte_size(s->bytes_to_switch, value, sizeof(value));
+    ui_text(ui, sx + 18 + half + 22, y + 30, "To Switch", 10, COLOR_MUTED);
+    ui_text(ui, sx + 18 + half + 22, y + 46, value, 20, COLOR_TEXT);
+    snprintf(value, sizeof(value), "%u file%s", s->files_to_switch,
+             s->files_to_switch == 1 ? "" : "s");
+    ui_text(ui, sx + 18 + half + 22, y + 78, value, 10,
+            RGBA8(140, 152, 182, 255));
+
+    /* Current transfer */
+    const int cy = y + 104 + gap;
+    draw_glass_panel(ui, x, cy, width, 100, 14, RGBA8(24, 31, 56, 222), false);
+    ui_text(ui, x + 18, cy + 12, "CURRENT TRANSFER", 9,
+            RGBA8(124, 138, 172, 255));
+    const float speed = g_usb_meter.bps;
+    const bool moving = s->running && s->direction != 0 &&
+                        s->state != ST_ERROR && s->state != ST_STARTING;
+    if (moving) {
+        const char* dir = s->direction == 1 ? "SD -> PC"
+                          : s->direction == 2 ? "PC -> SD" : "COPY";
+        const u32 dir_color = s->direction == 2 ? COLOR_GREEN : COLOR_REINSTALL;
+        const int badge_w = ui_text_width(ui, dir, 10) + 16;
+        ui_rect_rounded(ui, x + 18, cy + 28, badge_w, 20, 6,
+                        RGBA8(48, 56, 84, 220));
+        ui_text(ui, x + 26, cy + 32, dir, 10, dir_color);
+
+        char speed_text[64];
+        snprintf(speed_text, sizeof(speed_text), "%.1f MB/s",
+                 (double)speed / 1048576.0);
+        const int speed_w = ui_text_width(ui, speed_text, 16);
+        ui_text(ui, x + width - 18 - speed_w, cy + 8, speed_text, 16,
+                speed > 0.0f ? COLOR_GREEN : COLOR_MUTED);
+
+        ui_text_truncated(ui, x + 30 + badge_w, cy + 30,
+                          s->name[0] ? s->name : "(file)", 13, COLOR_TEXT,
+                          width - 60 - badge_w - 150);
+
+        ui_rect_rounded(ui, x + 18, cy + 56, width - 36, 12, 6,
+                        RGBA8(255, 255, 255, 16));
+        float frac = 0.0f;
+        if (s->total > 0 && s->total != UINT64_MAX)
+            frac = (float)((double)s->done / (double)s->total);
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        const int fill = (int)((float)(width - 36) * frac);
+        if (fill >= 2)
+            ui_fill_gradient(ui, x + 18, cy + 56, fill, 12, 6, dir_color,
+                             COLOR_ACCENT_ALT);
+        char stats[192];
+        if (s->total > 0 && s->total != UINT64_MAX) {
+            snprintf(stats, sizeof(stats), "%.1f / %.1f MB  ·  %.0f%%",
+                     (double)s->done / 1048576.0,
+                     (double)s->total / 1048576.0, (double)frac * 100.0);
+        } else {
+            snprintf(stats, sizeof(stats), "%.1f MB copied",
+                     (double)s->done / 1048576.0);
+        }
+        ui_text(ui, x + 18, cy + 74, stats, 10, COLOR_MUTED);
+        if (speed > 65536.0f && s->total > s->done && s->total != UINT64_MAX) {
+            const unsigned long long eta =
+                (unsigned long long)((double)(s->total - s->done) /
+                                     (double)speed);
+            char eta_text[64];
+            snprintf(eta_text, sizeof(eta_text), "~%llu:%02llu left",
+                     eta / 60, eta % 60);
+            const int eta_w = ui_text_width(ui, eta_text, 10);
+            ui_text(ui, x + width - 18 - eta_w, cy + 74, eta_text, 10,
+                    COLOR_GREEN);
+        }
+    } else {
+        ui_text(ui, x + 18, cy + 32, "No file in progress", 16, COLOR_TEXT);
+        ui_text_truncated(ui, x + 18, cy + 58,
+                          s->running
+                              ? "Copy files in Explorer or Finder; they land on the SD card."
+                              : "Start USB mode to mount the SD card on your PC.",
+                          11, COLOR_MUTED, width - 36);
+        ui_rect_rounded(ui, x + 18, cy + 78, width - 36, 10, 5,
+                        RGBA8(255, 255, 255, 12));
+    }
+
+    /* Throughput + how-to */
+    const int card_y = cy + 100 + gap;
+    const int graph_h = 164;
+    const int graph_w = width * 57 / 100;
+    const int guide_w = width - graph_w - gap;
+    draw_glass_panel(ui, x, card_y, graph_w, graph_h, 14,
+                     RGBA8(20, 27, 48, 220), false);
+    ui_text(ui, x + 18, card_y + 12, "USB THROUGHPUT", 9,
+            RGBA8(124, 138, 172, 255));
+    {
+        char sp[48];
+        snprintf(sp, sizeof(sp), "%.1f MB/s",
+                 (double)g_usb_meter.bps / 1048576.0);
+        const int spw = ui_text_width(ui, sp, 14);
+        ui_text(ui, x + graph_w - 18 - spw, card_y + 8, sp, 14,
+                g_usb_meter.bps > 65536.0f ? COLOR_GREEN : COLOR_MUTED);
+    }
+    {
+        const int gx = x + 18;
+        const int gy = card_y + 32;
+        const int gw = graph_w - 36;
+        const int gh = 96;
+        ui_rect_rounded(ui, gx, gy, gw, gh, 8, RGBA8(10, 14, 26, 150));
+        for (int line = 1; line <= 3; line++)
+            ui_rect(ui, gx, gy + gh * line / 4, gw, 1,
+                    RGBA8(132, 162, 226, 22));
+        const int slot_w = gw / USB_HISTORY_SAMPLES;
+        float scale = g_usb_meter.peak;
+        if (scale < 1048576.0f)
+            scale = 1048576.0f;
+        const int start = (g_usb_meter.head + USB_HISTORY_SAMPLES -
+                           g_usb_meter.count) % USB_HISTORY_SAMPLES;
+        for (int i = 0; i < g_usb_meter.count; i++) {
+            const float v =
+                g_usb_meter.history[(start + i) % USB_HISTORY_SAMPLES];
+            int bh = (int)(v / scale * (float)(gh - 10));
+            if (bh < 1 && v > 0.0f)
+                bh = 1;
+            if (bh <= 0)
+                continue;
+            int bx = gx + i * slot_w + 1;
+            int bw = slot_w - 2;
+            if (bw < 1)
+                bw = 1;
+            ui_fill_gradient(ui, bx, gy + gh - 5 - bh, bw, bh,
+                             bw > 2 ? 1 : 0, RGBA8(120, 200, 255, 235),
+                             RGBA8(72, 120, 240, 235));
+        }
+        ui_rect(ui, gx, gy + gh - 4, gw, 1, RGBA8(132, 162, 226, 60));
+        char peak_text[64];
+        snprintf(peak_text, sizeof(peak_text), "peak %.1f MB/s",
+                 (double)g_usb_meter.peak / 1048576.0);
+        ui_text(ui, x + 18, card_y + 134, peak_text, 9,
+                RGBA8(140, 152, 182, 255));
+    }
+
+    const int hx = x + graph_w + gap;
+    draw_glass_panel(ui, hx, card_y, guide_w, graph_h, 14,
+                     RGBA8(28, 35, 62, 226), false);
+    ui_text(ui, hx + 16, card_y + 12, "HOW TO TRANSFER", 9,
+            RGBA8(124, 138, 172, 255));
+    {
+        static const char* const steps[] = {
+            "1  Connect the bottom USB-C port to your PC.",
+            "2  Press Y to start USB device mode.",
+            "3  Open All NRO Store in Explorer or OpenMTP.",
+            "4  Copy files - the SD card is writable.",
+        };
+        int ly = card_y + 34;
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            ui_text_truncated(ui, hx + 16, ly, steps[i], 11, COLOR_MUTED,
+                              guide_w - 32);
+            ly += 22;
+        }
+        ui_text_truncated(ui, hx + 16, card_y + 132,
+                          "Windows Explorer · macOS OpenMTP · Linux gvfs", 9,
+                          RGBA8(138, 180, 255, 220), guide_w - 32);
+    }
+    ui_text(ui, x, card_y + graph_h + 14,
+            "ZL/ZR or Left/Right switches tab  ·  Y starts or stops USB  ·  B closes this panel",
+            10, RGBA8(120, 134, 168, 255));
+}
+
 static void draw_shop_content(Ui* ui) {
     if (!ui)
         return;
@@ -2951,12 +3447,14 @@ static void draw_shop_content(Ui* ui) {
         ui_text_truncated(ui, header_x, 86, subtitle, 12, COLOR_MUTED, 360);
     }
 
-    {
+    if (!g_show_transfer_panel) {
         const int right = CONTENT_X + CONTENT_VIEW_WIDTH;
         const int sync_width = 120;
         const int search_width = 172;
+        const int usb_width = 94;
         const int sync_x = right - sync_width;
         const int search_x = sync_x - 10 - search_width;
+        const int usb_x = search_x - 10 - usb_width;
         const bool sync_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SYNC;
         const bool search_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SEARCH;
         draw_pill(ui, sync_x, 38, sync_width, 40,
@@ -2966,6 +3464,18 @@ static void draw_shop_content(Ui* ui) {
         if (sync_focused)
             ui_rect_rounded_outline(ui, sync_x - 2, 36, sync_width + 4, 44, 22, 2, COLOR_TEXT);
         touch_add(sync_x, 38, sync_width, 40, TCH_TRANSFER_TOGGLE, 0);
+
+        /* USB shortcut: opens the transfer panel on the USB (MTP) tab. */
+        {
+            const bool usb_on = mtp_server_running();
+            draw_pill_outline(ui, usb_x, 38, usb_width, 40, "USB", 13,
+                              usb_on ? COLOR_GREEN : COLOR_OUTLINE,
+                              usb_on ? COLOR_TEXT : COLOR_MUTED);
+            ui_circle(ui, usb_x + usb_width - 15, 50, 3,
+                      usb_on ? COLOR_GREEN : RGBA8(96, 108, 140, 255));
+            touch_add(usb_x, 38, usb_width, 40, TCH_TRANSFER_TAB_USB, 0);
+        }
+
         char search_label[96];
         if (g_search[0])
             snprintf(search_label, sizeof(search_label), "Search: %.56s", g_search);
@@ -2980,31 +3490,25 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (g_show_transfer_panel) {
-        /* Transfer panel (SW2Transfer-style, full width). */
+        /* Transfer panel: glass surface with Wi-Fi and USB tabs. */
         const int panel_x = CONTENT_X + 8;
         const int panel_y = CONTENT_TOP - 6;
         const int panel_w = (UI_WIDTH - 18) - panel_x;
         const int panel_h = CONTENT_HEIGHT + 8;
-        ui_rect_rounded(ui, panel_x, panel_y, panel_w, panel_h, 16, RGBA8(24, 28, 46, 255));
-        ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 16, 1, RGBA8(58, 68, 98, 220));
+        mtp_server_get_status(&g_mtp_status);
+        usb_meter_sample(&g_mtp_status);
+        draw_glass_panel(ui, panel_x, panel_y, panel_w, panel_h, 16,
+                         RGBA8(24, 30, 52, 236), false);
 
-        int px = panel_x + 18;
-        int py = panel_y + 16;
-        ui_text(ui, px, py, "Transfer Port", 28, COLOR_TEXT);
-        {
-            mtp_server_get_status(&g_mtp_status);
-            char subtitle[192];
-            if (g_mtp_status.running) {
-                snprintf(subtitle, sizeof(subtitle),
-                         "v" APP_VERSION "  ·  USB %s %s  ·  Y stops  ·  +/B close",
-                         mtp_server_link_label(g_mtp_status.link_mps),
-                         g_mtp_status.configured ? "connected" : "waiting");
-            } else {
-                snprintf(subtitle, sizeof(subtitle),
-                         "v" APP_VERSION "  ·  Y = USB transfer  ·  +/B close");
-            }
-            ui_text(ui, px + 210, py + 10, subtitle, 12, COLOR_MUTED);
-        }
+        const int px = panel_x + 20;
+        const int py = panel_y + 14;
+        ui_text(ui, px, py, "Transfers", 26, COLOR_TEXT);
+        ui_text(ui, px + 138, py + 9,
+                "v" APP_VERSION "  ·  ZL/ZR switches tab  ·  B closes  ·  + exits",
+                11, COLOR_MUTED);
+
+        const int tab_y = py + 34;
+        draw_transfer_tabs(ui, px, tab_y, g_transfer_tab);
 
         TransferServerStatus st;
         memset(&st, 0, sizeof(st));
@@ -3014,55 +3518,77 @@ static void draw_shop_content(Ui* ui) {
         if (g_transfer_server) transfer_server_get_status(g_transfer_server, &st);
 
         char line[320];
-        /* URL + status on the right side of the title row (saves vertical space). */
-        snprintf(line, sizeof(line), "http://%s:%u", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
-        int urlw = ui_text_width(ui, line, 14) + 26;
-        if (urlw < 230) urlw = 230;
-        const char* sttxt = g_transfer_server ? "OPEN" : "OFF";
-        u32 stc = g_transfer_server ? COLOR_GREEN : COLOR_RED;
-        int stw = 66;
-        int urlx = panel_x + panel_w - 18 - stw - 10 - urlw;
-        if (urlx < px + 470) urlx = px + 470;
-        int urly = py - 2;
-        ui_rect_rounded(ui, urlx, urly, urlw, 32, 10, RGBA8(36, 44, 72, 255));
-        ui_rect_rounded_outline(ui, urlx, urly, urlw, 32, 10, 1, RGBA8(90, 110, 170, 180));
-        ui_text(ui, urlx + 12, urly + 8, line, 14, RGBA8(138, 180, 255, 255));
-        ui_rect_rounded(ui, urlx + urlw + 10, urly + 1, stw, 30, 15, RGBA8(34, 50, 44, 255));
-        ui_text(ui, urlx + urlw + 28, urly + 8, sttxt, 12, stc);
+        const int urly = tab_y + 1;
+        if (g_transfer_tab == 0) {
+            /* URL + status pill, right-aligned on the tab row. */
+            snprintf(line, sizeof(line), "http://%s:%u", ipbuf,
+                     g_transfer_server ? (unsigned)st.port : 7777u);
+            int urlw = ui_text_width(ui, line, 13) + 24;
+            if (urlw < 220) urlw = 220;
+            const int stw = 62;
+            int urlx = panel_x + panel_w - 20 - stw - 8 - urlw;
+            ui_rect_rounded(ui, urlx, urly, urlw, 30, 9, RGBA8(36, 44, 72, 210));
+            ui_rect_rounded_outline(ui, urlx, urly, urlw, 30, 9, 1,
+                                    RGBA8(90, 110, 170, 160));
+            ui_text(ui, urlx + 12, urly + 7, line, 13,
+                    RGBA8(138, 180, 255, 255));
+            ui_rect_rounded(ui, urlx + urlw + 8, urly + 1, stw, 28, 14,
+                            RGBA8(34, 50, 44, 230));
+            ui_text(ui, urlx + urlw + 22, urly + 7,
+                    g_transfer_server ? "OPEN" : "OFF", 12,
+                    g_transfer_server ? COLOR_GREEN : COLOR_RED);
+        } else {
+            /* Link badge mirrors the MTP snapshot; no invented capabilities. */
+            const bool usb_on = g_mtp_status.running;
+            const int badge_w = 210;
+            const int badge_x = panel_x + panel_w - 20 - badge_w;
+            ui_rect_rounded(ui, badge_x, urly, badge_w, 30, 9,
+                            usb_on ? RGBA8(30, 54, 48, 220)
+                                   : RGBA8(36, 44, 72, 200));
+            ui_rect_rounded_outline(ui, badge_x, urly, badge_w, 30, 9, 1,
+                                    usb_on ? RGBA8(86, 222, 168, 140)
+                                           : RGBA8(90, 110, 170, 140));
+            char badge[96];
+            snprintf(badge, sizeof(badge), "%s%s",
+                     g_mtp_status.link_mps
+                         ? mtp_server_link_label(g_mtp_status.link_mps)
+                         : (usb_on ? "Waiting" : "No link"),
+                     g_mtp_status.configured ? " · connected" : "");
+            ui_text(ui, badge_x + 14, urly + 7, badge, 12,
+                    usb_on ? COLOR_GREEN : COLOR_MUTED);
+        }
 
-        ui_fill_gradient(ui, px, py + 34, 54, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        const int content_y = tab_y + 32 + 12;
+        if (g_transfer_tab == 0) {
+            /* Speed panel, same design as SW2Transfer: total speed on the left,
+             * stacked upload/download bars on the right, peak label over them. */
+            const u32 G_UP = RGBA8(0x4f, 0xa3, 0xff, 255);   /* upload: blue */
+            const u32 G_DOWN = RGBA8(0x5b, 0xd1, 0x7a, 255); /* download: green */
+            const u32 G_BG = RGBA8(0x12, 0x15, 0x1c, 255);
+            int graph_x = px;
+            int graph_y = content_y;
+            int graph_w = panel_w - 40;
+            int graph_h = 100;
+            draw_glass_panel(ui, graph_x, graph_y, graph_w, graph_h, 14,
+                             RGBA8(27, 31, 44, 224), true);
 
-        /* Speed panel, same design as SW2Transfer: total speed on the left,
-         * stacked upload/download bars on the right, peak label over them. */
-        const u32 G_UP = RGBA8(0x4f, 0xa3, 0xff, 255);   /* upload: blue */
-        const u32 G_DOWN = RGBA8(0x5b, 0xd1, 0x7a, 255); /* download: green */
-        const u32 G_BG = RGBA8(0x12, 0x15, 0x1c, 255);
-        const u32 G_LINE = RGBA8(0x2a, 0x2e, 0x36, 255);
-        int graph_x = px;
-        int graph_y = py + 44;
-        int graph_w = panel_w - 36;
-        int graph_h = 118; /* SW2Transfer-style graph; room below for transfer rows */
-        ui_rect_rounded(ui, graph_x, graph_y, graph_w, graph_h, 14, RGBA8(27, 30, 37, 255));
-        ui_rect_rounded_outline(ui, graph_x, graph_y, graph_w, graph_h, 14, 1, G_LINE);
-
-        /* left column: total, upload, download, connection count.
-         * Compact spacing so nothing overlaps the graph border or the list below. */
-        ui_text(ui, graph_x + 24, graph_y + 10, "Total", 10, COLOR_MUTED);
-        snprintf(line, sizeof(line), "%.1f MB/s", (double)st.speed_bps / 1048576.0);
-        ui_text(ui, graph_x + 24, graph_y + 24, line, 28, COLOR_TEXT);
-        unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
-        unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
-        /* hist_* is stored in KB/s by the server. */
-        snprintf(line, sizeof(line), "Upload  %.1f MB/s", (double)curu / 1024.0);
-        ui_text(ui, graph_x + 24, graph_y + 60, line, 13, G_UP);
-        snprintf(line, sizeof(line), "Download  %.1f MB/s", (double)curd / 1024.0);
-        ui_text(ui, graph_x + 24, graph_y + 78, line, 13, G_DOWN);
-        snprintf(line, sizeof(line), "%d connection%s", st.active_transfers, st.active_transfers == 1 ? "" : "s");
-        ui_text(ui, graph_x + 24, graph_y + 98, line, 10, COLOR_MUTED);
+            /* left column: total, upload, download, connection count. */
+            ui_text(ui, graph_x + 24, graph_y + 8, "Total", 10, COLOR_MUTED);
+            snprintf(line, sizeof(line), "%.1f MB/s", (double)st.speed_bps / 1048576.0);
+            ui_text(ui, graph_x + 24, graph_y + 20, line, 24, COLOR_TEXT);
+            unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+            unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+            /* hist_* is stored in KB/s by the server. */
+            snprintf(line, sizeof(line), "Upload  %.1f MB/s", (double)curu / 1024.0);
+            ui_text(ui, graph_x + 24, graph_y + 52, line, 12, G_UP);
+            snprintf(line, sizeof(line), "Download  %.1f MB/s", (double)curd / 1024.0);
+            ui_text(ui, graph_x + 24, graph_y + 68, line, 12, G_DOWN);
+            snprintf(line, sizeof(line), "%d connection%s", st.active_transfers, st.active_transfers == 1 ? "" : "s");
+            ui_text(ui, graph_x + 24, graph_y + 84, line, 10, COLOR_MUTED);
 
         /* bars: download at the bottom, upload stacked on top (1 sample/s) */
-        int bars_x = graph_x + 300, bars_y = graph_y + 14;
-        int bars_w = graph_w - 300 - 24, bars_h = graph_h - 28;
+        int bars_x = graph_x + 300, bars_y = graph_y + 10;
+        int bars_w = graph_w - 300 - 24, bars_h = graph_h - 22;
         ui_rect_rounded(ui, bars_x, bars_y, bars_w, bars_h, 8, G_BG);
         unsigned int peak = 5u * 1024u; /* KB/s: at least 5 MB/s so flat bars stay small */
         for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
@@ -3212,8 +3738,11 @@ static void draw_shop_content(Ui* ui) {
             else snprintf(sp, sizeof(sp), "Waiting");
             ui_text_truncated(ui, col_speed + 10, ry + 10, sp, 10, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - (col_speed + 26));
         }
+        } else {
+            draw_usb_tab(ui, px, content_y, panel_w - 40);
+        }
 
-        draw_footer_chips(ui);
+        draw_transfer_footer(ui);
         return;
     }
 
@@ -7043,9 +7572,7 @@ static void activate_sidebar_index(int index) {
         return;
     }
     if (index == SIDEBAR_NAV_SYNC) {
-        g_show_transfer_panel = true;
-        g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
-        set_status("Transfer panel. Port 7777 is open. (+/B to close)");
+        open_transfer_panel(0);
         draw_shop(g_ui);
         return;
     }
@@ -7175,15 +7702,36 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             return true;
         }
         case TCH_TRANSFER_TOGGLE:
-            g_show_transfer_panel = true;
-            g_transfer_scroll = 0x3fffffff;
-            set_status("Transfer panel. Port 7777 is open. (+/B to close)");
+            open_transfer_panel(0);
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_TAB_NET:
+            if (!g_show_transfer_panel)
+                open_transfer_panel(0);
+            g_transfer_tab = 0;
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_TAB_USB:
+            if (!g_show_transfer_panel)
+                open_transfer_panel(1);
+            g_transfer_tab = 1;
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_CLOSE:
+            g_show_transfer_panel = false;
+            g_filter = FILTER_ALL;
+            g_category = CAT_ALL;
+            invalidate_visible();
+            clamp_selection();
+            draw_shop(g_ui);
+            return true;
+        case TCH_USB_TOGGLE:
+            toggle_usb_mode();
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_SYNC:
             /* Repurposed: Transfer port (keeps same button place). */
-            g_show_transfer_panel = true;
-            set_status("Transfer panel. Port 7777 is open. (+/B to close)");
+            open_transfer_panel(0);
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -8028,14 +8576,17 @@ int main(int argc, char** argv) {
                 break; /* close program */
             }
             if (down & HidNpadButton_Y) {
-                if (mtp_server_running()) {
-                    mtp_server_stop();
-                } else {
-                    char mtp_error[160] = "";
-                    if (mtp_server_start("sdmc:/", mtp_error, sizeof(mtp_error)) != 0)
-                        set_status("%s", mtp_error[0] ? mtp_error : "USB could not start.");
-                }
-                mtp_server_get_status(&g_mtp_status);
+                toggle_usb_mode();
+                tchanged = true;
+            }
+            if (down & (HidNpadButton_ZL | HidNpadButton_ZR)) {
+                g_transfer_tab = g_transfer_tab ? 0 : 1;
+                g_transfer_scroll = 0x3fffffff;
+                tchanged = true;
+            }
+            if (down & (HidNpadButton_Left | HidNpadButton_Right)) {
+                g_transfer_tab = g_transfer_tab ? 0 : 1;
+                g_transfer_scroll = 0x3fffffff;
                 tchanged = true;
             }
             if ((b_down && !swallow_b) || key_exit || (down & HidNpadButton_L)) {
@@ -8050,10 +8601,15 @@ int main(int argc, char** argv) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
             }
-            /* A does NOT close the panel (only B closes). A/X refreshes status. */
-            if ((down & HidNpadButton_A) || key_accept || (down & HidNpadButton_X) || key_refresh) {
+            /* A starts/stops USB on the USB tab, refreshes elsewhere. X always
+             * just redraws. B is the only "back" key. */
+            if ((down & HidNpadButton_A) || key_accept) {
+                if (g_transfer_tab == 1)
+                    toggle_usb_mode();
                 tchanged = true;
             }
+            if ((down & HidNpadButton_X) || key_refresh)
+                tchanged = true;
             /* Left stick also scrolls the transfer list (edge + hold repeat). */
             static u64 tls_next_tick = 0;
             static int tls_prev_dy = 0;
@@ -8320,16 +8876,15 @@ int main(int argc, char** argv) {
                 changed = true;
             }
         } else if ((down & HidNpadButton_L) || key_test) {
-            /* L toggles Transfer Port panel; press again returns to All */
-            g_show_transfer_panel = !g_show_transfer_panel;
+            /* L toggles the transfer panel; press again returns to All */
             if (g_show_transfer_panel) {
-                g_transfer_scroll = 0x3fffffff; /* start at the newest transfer */
-                set_status("Transfer Port (L/B to return, + to close)");
-            } else {
+                g_show_transfer_panel = false;
                 g_filter = FILTER_ALL;
                 g_category = CAT_ALL;
                 invalidate_visible();
                 clamp_selection();
+            } else {
+                open_transfer_panel(g_transfer_tab);
             }
             changed = true;
         } else if (down & HidNpadButton_R) {
