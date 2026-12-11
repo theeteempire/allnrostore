@@ -99,10 +99,8 @@ jobs:
     steps:
       - name: Clone Kai-MTP (pinned)
         run: |
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/Sank-kab/Kai-MTP.git kaimtp
+          git clone --filter=blob:none https://github.com/Sank-kab/Kai-MTP.git kaimtp
           cd kaimtp
-          git sparse-checkout set source include icon.jpg
-          git fetch --depth 1 origin 764b043cab02f1d44faa4515d0ae3ad1c309a075
           git checkout 764b043cab02f1d44faa4515d0ae3ad1c309a075
       - name: Build Kai-MTP (Switch 2 / libounce)
         run: |
