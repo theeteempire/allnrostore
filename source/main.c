@@ -8132,28 +8132,63 @@ static bool egl_try_open(NWindow *window, EGLDisplay *out_dpy,
 static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
 static EGLSurface g_egl_surf = EGL_NO_SURFACE;
 static EGLContext g_egl_ctx = EGL_NO_CONTEXT;
+static NWindow *g_egl_window;
+static uint32_t g_egl_prev_w, g_egl_prev_h;
+static bool g_egl_changed;
 
 static bool egl_probe_init(void) {
-    /* NS2xUSBDirect dashboard_open() plain path: default window at native
-     * dimensions (no mode-dimension change), BindAPI, ES3 config, window
-     * surface, ES3 context, MakeCurrent. Kept alive for the process
-     * lifetime, exactly like the NS2x dashboard. */
+    /* NS2xUSBDirect dashboard_open(): try mode dimensions first, fall back
+     * to plain open on failure. EGL stays alive through tp_init;
+     * egl_probe_shutdown() runs right after mtp_server_start in main. */
     NWindow *window = nwindowGetDefault();
     if (!window)
         return false;
+    g_egl_window = window;
+    g_egl_changed = false;
+    if (R_SUCCEEDED(nwindowGetDimensions(window, &g_egl_prev_w, &g_egl_prev_h)) &&
+        g_egl_prev_w && g_egl_prev_h &&
+        R_SUCCEEDED(nwindowSetModeDimensions(window, 0, 0, 0, 0)))
+        g_egl_changed = true;
+
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLSurface surf = EGL_NO_SURFACE;
     EGLContext ctx = EGL_NO_CONTEXT;
-    if (!egl_try_open(window, &dpy, &surf, &ctx))
+    bool ok = egl_try_open(window, &dpy, &surf, &ctx);
+    if (!ok && g_egl_changed) {
+        (void)nwindowSetDimensions(window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
+        ok = egl_try_open(window, &dpy, &surf, &ctx);
+    }
+    if (!ok)
         return false;
     g_egl_dpy = dpy;
     g_egl_surf = surf;
     g_egl_ctx = ctx;
-    log_event("EGL init OK before USB (NS2x plain path, kept alive)");
+    log_event("EGL init OK before USB (NS2x dashboard sequence, kept alive through tp_init)");
     return true;
+}
+
+static void egl_probe_shutdown(void) {
+    if (g_egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_ctx != EGL_NO_CONTEXT)
+            eglDestroyContext(g_egl_dpy, g_egl_ctx);
+        if (g_egl_surf != EGL_NO_SURFACE)
+            eglDestroySurface(g_egl_dpy, g_egl_surf);
+        eglTerminate(g_egl_dpy);
+        g_egl_dpy = EGL_NO_DISPLAY;
+        g_egl_surf = EGL_NO_SURFACE;
+        g_egl_ctx = EGL_NO_CONTEXT;
+    }
+    if (g_egl_changed && g_egl_window) {
+        (void)nwindowSetDimensions(g_egl_window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
+    }
+    log_event("EGL terminated after tp_init, window restored");
 }
 #else
 static bool egl_probe_init(void) { return false; }
+static void egl_probe_shutdown(void) {}
 #endif
 
 int main(int argc, char** argv) {
@@ -8167,7 +8202,7 @@ int main(int argc, char** argv) {
     {
         const bool egl_ok = egl_probe_init();
         log_event("EGL probe init before USB: %s", egl_ok ? "OK" : "skipped/failed");
-        mtp_server_log("egl_init=%d (kept alive for process lifetime)", egl_ok ? 1 : 0);
+        mtp_server_log("egl_init=%d (alive through tp_init, terminated after)", egl_ok ? 1 : 0);
     }
     {
         char usb_boot_err[160] = {0};
@@ -8178,37 +8213,9 @@ int main(int argc, char** argv) {
             set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
         }
     }
-    /* DIAGNOSTIC BUILD: EGL alive with no legacy framebuffer UI. Tests
-     * whether host enumeration works when EGL is alive at plug time
-     * (NS2x keeps its dashboard for the whole session). Press + to exit. */
-    {
-        PadState diag_pad;
-        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-        padInitializeDefault(&diag_pad);
-        log_event("DIAG: EGL-alive no-UI loop entered; plug USB now, + exits");
-        while (appletMainLoop()) {
-            padUpdate(&diag_pad);
-            if (padGetButtonsDown(&diag_pad) & HidNpadButton_Plus)
-                break;
-#ifdef ALLNRO_EGL_PROBE
-            /* NS2x dashboard presents frames continuously; keep the EGL
-             * surface actively swapping while USB is up. */
-            if (g_egl_dpy != EGL_NO_DISPLAY && g_egl_surf != EGL_NO_SURFACE)
-                (void)eglSwapBuffers(g_egl_dpy, g_egl_surf);
-#endif
-            static u64 diag_last_poll;
-            const u64 diag_now = armGetSystemTick();
-            if (mtp_server_running() &&
-                (diag_now - diag_last_poll) > armNsToTicks(500000000ULL)) {
-                diag_last_poll = diag_now;
-                mtp_server_get_status(&g_mtp_status);
-            }
-            svcSleepThread(16000000ULL);
-        }
-        log_event("DIAG: loop exited");
-        mtp_server_stop();
-        return 0;
-    }
+    /* EGL stayed alive through tp_init (NS2x order); now release the
+     * window for our legacy framebuffer UI. */
+    egl_probe_shutdown();
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;

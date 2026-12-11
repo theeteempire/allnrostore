@@ -74,6 +74,6 @@ jobs:
         with:
           name: allnrostore-nro
           path: |
-            NS2xUSBDirect.nro
-            NS2xUSBDirect.nacp
-            NS2xUSBDirect.elf
+            allnrostore.nro
+            allnrostore.nacp
+            allnrostore.elf
