@@ -8178,7 +8178,31 @@ int main(int argc, char** argv) {
             set_status("USB start failed: %s", usb_boot_err[0] ? usb_boot_err : "unknown");
         }
     }
-    /* EGL stays alive for the process lifetime (NS2x dashboard model). */
+    /* DIAGNOSTIC BUILD: EGL alive with no legacy framebuffer UI. Tests
+     * whether host enumeration works when EGL is alive at plug time
+     * (NS2x keeps its dashboard for the whole session). Press + to exit. */
+    {
+        PadState diag_pad;
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        padInitializeDefault(&diag_pad);
+        log_event("DIAG: EGL-alive no-UI loop entered; plug USB now, + exits");
+        while (appletMainLoop()) {
+            padUpdate(&diag_pad);
+            if (padGetButtonsDown(&diag_pad) & HidNpadButton_Plus)
+                break;
+            static u64 diag_last_poll;
+            const u64 diag_now = armGetSystemTick();
+            if (mtp_server_running() &&
+                (diag_now - diag_last_poll) > armNsToTicks(500000000ULL)) {
+                diag_last_poll = diag_now;
+                mtp_server_get_status(&g_mtp_status);
+            }
+            svcSleepThread(16000000ULL);
+        }
+        log_event("DIAG: loop exited");
+        mtp_server_stop();
+        return 0;
+    }
 
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;
