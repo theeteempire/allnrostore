@@ -8083,40 +8083,80 @@ static void start_state_scan_async(void) {
 #include <EGL/egl.h>
 /* NS2xUSBDirect initializes its EGL dashboard before USB bring-up. Mirror
  * that order: initialize EGL (and keep the context) before tp_init. */
-static bool egl_probe_init(void) {
-    /* Mirror NS2xUSBDirect dashboard_open()/open_egl() exactly (minus the
-     * GL drawing setup): default native window, mode dimensions, BindAPI,
-     * ES3 config, window surface, ES3 context, MakeCurrent. Kept alive for
-     * the process lifetime, like the NS2x dashboard. */
-    NWindow *window = nwindowGetDefault();
-    if (!window)
-        return false;
-    uint32_t prev_w = 0, prev_h = 0;
-    if (R_SUCCEEDED(nwindowGetDimensions(window, &prev_w, &prev_h)) &&
-        prev_w && prev_h)
-        (void)nwindowSetModeDimensions(window, 0, 0, 0, 0);
-
+static bool egl_try_open(NWindow *window, EGLDisplay *out_dpy,
+                         EGLSurface *out_surf, EGLContext *out_ctx) {
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, NULL, NULL) ||
-        !eglBindAPI(EGL_OPENGL_ES_API))
+    if (dpy == EGL_NO_DISPLAY)
         return false;
     static const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                                        EGL_BLUE_SIZE, 8, EGL_NONE};
+    static const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
     EGLConfig cfg;
     EGLint num = 0;
-    if (!eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) || !num)
+    EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool ok = eglInitialize(dpy, NULL, NULL) &&
+              eglBindAPI(EGL_OPENGL_ES_API) &&
+              eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) && num > 0;
+    if (ok) {
+        surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
+        ok = surf != EGL_NO_SURFACE;
+    }
+    if (ok) {
+        ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
+        ok = ctx != EGL_NO_CONTEXT;
+    }
+    if (ok)
+        ok = eglMakeCurrent(dpy, surf, surf, ctx) == EGL_TRUE;
+    if (!ok) {
+        if (ctx != EGL_NO_CONTEXT)
+            eglDestroyContext(dpy, ctx);
+        if (surf != EGL_NO_SURFACE)
+            eglDestroySurface(dpy, surf);
+        eglTerminate(dpy);
         return false;
-    EGLSurface surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
-    if (surf == EGL_NO_SURFACE)
+    }
+    *out_dpy = dpy;
+    *out_surf = surf;
+    *out_ctx = ctx;
+    return true;
+}
+
+static bool egl_probe_init(void) {
+    /* Mirror NS2xUSBDirect dashboard_open(): try mode dimensions first,
+     * fall back to plain open on failure. Unlike NS2x we then terminate
+     * EGL and restore window dimensions, because our shop UI uses the
+     * legacy framebuffer on the same default window. */
+    NWindow *window = nwindowGetDefault();
+    if (!window)
         return false;
-    static const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
-    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
-    if (ctx == EGL_NO_CONTEXT)
+    uint32_t prev_w = 0, prev_h = 0;
+    bool changed = false;
+    if (R_SUCCEEDED(nwindowGetDimensions(window, &prev_w, &prev_h)) &&
+        prev_w && prev_h &&
+        R_SUCCEEDED(nwindowSetModeDimensions(window, 0, 0, 0, 0)))
+        changed = true;
+
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool ok = egl_try_open(window, &dpy, &surf, &ctx);
+    if (!ok && changed) {
+        (void)nwindowSetDimensions(window, prev_w, prev_h);
+        changed = false;
+        ok = egl_try_open(window, &dpy, &surf, &ctx);
+    }
+    if (!ok)
         return false;
-    if (!eglMakeCurrent(dpy, surf, surf, ctx))
-        return false;
-    log_event("EGL probe init OK (NS2x dashboard sequence)");
+
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(dpy, ctx);
+    eglDestroySurface(dpy, surf);
+    eglTerminate(dpy);
+    if (changed)
+        (void)nwindowSetDimensions(window, prev_w, prev_h);
+    log_event("EGL probe init+terminate OK (NS2x dashboard sequence)");
     return true;
 }
 #else
