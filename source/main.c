@@ -156,7 +156,7 @@ typedef struct {
 } UiThemePreset;
 
 static const UiThemePreset kUiThemes[] = {
-    {"Glass",       RGBA8(8,11,20,255),    RGBA8(26,22,48,255),  RGBA8(16,20,34,214), RGBA8(30,34,58,206), RGBA8(24,29,47,196), RGBA8(52,64,104,232), RGBA8(124,152,220,120),RGBA8(130,170,255,255), RGBA8(196,140,255,255), RGBA8(52,46,110,200), RGBA8(168,180,208,255)},
+    {"Aurora",      RGBA8(10,12,28,255),  RGBA8(28,18,52,255),  RGBA8(16,20,38,255), RGBA8(26,28,52,255), RGBA8(24,28,48,255), RGBA8(42,44,78,255), RGBA8(70,72,120,255), RGBA8(112,140,255,255), RGBA8(255,120,200,255), RGBA8(48,44,96,255),  RGBA8(156,160,196,255)},
     {"Ocean",       RGBA8(6,14,26,255),   RGBA8(10,34,56,255),  RGBA8(10,22,38,255), RGBA8(14,34,56,255), RGBA8(14,30,50,255), RGBA8(22,52,82,255), RGBA8(40,90,130,255), RGBA8(80,200,255,255),  RGBA8(120,255,220,255), RGBA8(20,70,100,255), RGBA8(140,180,200,255)},
     {"Sunset",      RGBA8(30,10,18,255),  RGBA8(60,20,28,255),  RGBA8(40,16,24,255), RGBA8(58,24,34,255), RGBA8(52,22,32,255), RGBA8(82,34,46,255), RGBA8(120,60,70,255), RGBA8(255,140,100,255), RGBA8(255,210,120,255), RGBA8(100,44,40,255), RGBA8(210,160,150,255)},
     {"Forest",      RGBA8(8,18,12,255),   RGBA8(14,40,28,255),  RGBA8(12,26,20,255), RGBA8(18,38,30,255), RGBA8(18,36,28,255), RGBA8(30,60,46,255), RGBA8(50,96,74,255),  RGBA8(120,230,150,255), RGBA8(220,230,120,255), RGBA8(30,80,54,255),  RGBA8(150,185,160,255)},
@@ -2159,10 +2159,10 @@ static void ensure_app_icon_loaded(void) {
 static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
 static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
 static u32 lighten_color(u32 color, int amount);
-/// Frosted-glass surface: soft shadow, translucent gradient body, a light
-/// sheen across the top third and a cool rim. Every transfer screen uses it.
-static void draw_glass_panel(Ui* ui, int x, int y, int width, int height,
-                             int radius, u32 tint, bool shadow);
+/// Flat panel surface used by the transfer views: solid fill + hairline rim,
+/// aligned with the shop cards. No blur, no drop shadows, no sheen.
+static void draw_panel_surface(Ui* ui, int x, int y, int width, int height,
+                               int radius, u32 tint);
 
 static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
@@ -2247,24 +2247,13 @@ static void draw_icon_loading(Ui* ui, int done, int total, const char* message) 
     ui_end(ui);
 }
 
-static void draw_glass_panel(Ui* ui, int x, int y, int width, int height,
-                             int radius, u32 tint, bool shadow) {
+static void draw_panel_surface(Ui* ui, int x, int y, int width, int height,
+                               int radius, u32 tint) {
     if (!ui || width <= 0 || height <= 0)
         return;
-    if (shadow)
-        ui_shadow(ui, x, y + 5, width, height, radius, 16, 90);
-    ui_fill_gradient(ui, x, y, width, height, radius, tint,
-                     RGBA8(11, 15, 28, 216));
-    if (height > 28)
-        ui_fill_gradient(ui, x + 1, y + 1, width - 2, height / 3,
-                         radius > 1 ? radius - 1 : radius,
-                         RGBA8(255, 255, 255, 20), RGBA8(255, 255, 255, 0));
-    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
-                            RGBA8(132, 162, 226, 82));
-    /* Thin bottom edge: cheap depth cue that costs no shadow mask. */
-    if (width > radius * 2)
-        ui_rect(ui, x + radius, y + height - 1, width - radius * 2, 1,
-                RGBA8(6, 9, 18, 130));
+    ui_rect_rounded(ui, x, y, width, height, radius,
+                    (tint & 0x00ffffffu) | 0xff000000u);
+    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1, COLOR_OUTLINE);
 }
 
 /* -------------------------------------------------------------------------
@@ -2518,17 +2507,13 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
         ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
                          RGBA8(24, 30, 52, 255));
     } else {
-        ui_shadow(ui, x, y + 4, width, height, radius, 14, 80);
+        ui_rect_rounded(ui, x + 2, y + 5, width, height, radius,
+                        RGBA8(0, 0, 0, 80));
         ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
                          RGBA8(18, 22, 36, 255));
         ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
                                 COLOR_OUTLINE);
     }
-    /* Glass sheen: a thin, fading highlight along the top edge. */
-    ui_fill_gradient(ui, x + 1, y + 1, width - 2, 58,
-                     radius > 1 ? radius - 1 : radius,
-                     RGBA8(255, 255, 255, selected ? 26 : 16),
-                     RGBA8(255, 255, 255, 0));
 
     {
         const int category = package_category_index(package);
@@ -3050,7 +3035,7 @@ static void toggle_usb_mode(void) {
     mtp_server_get_status(&g_mtp_status);
 }
 
-/// Two glass tabs shared by both transfer views. 0 = Wi-Fi, 1 = USB.
+/// Two tabs shared by both transfer views. 0 = Wi-Fi, 1 = USB.
 static void draw_transfer_tabs(Ui* ui, int x, int y, int active) {
     static const struct {
         const char* label;
@@ -3199,7 +3184,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     }
 
     /* Link + state card */
-    draw_glass_panel(ui, x, y, left_w, 104, 14, RGBA8(30, 38, 68, 226), false);
+    draw_panel_surface(ui, x, y, left_w, 104, 14, RGBA8(30, 38, 68, 255));
     ui_circle(ui, x + 24, y + 30, 9, (accent & 0x00ffffffu) | (64u << 24));
     ui_circle(ui, x + 24, y + 30, 5, accent);
     ui_text(ui, x + 42, y + 16, label, 17, COLOR_TEXT);
@@ -3233,7 +3218,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
 
     /* Session totals */
     const int sx = x + left_w + gap;
-    draw_glass_panel(ui, sx, y, right_w, 104, 14, RGBA8(24, 31, 56, 226), false);
+    draw_panel_surface(ui, sx, y, right_w, 104, 14, RGBA8(24, 31, 56, 255));
     ui_text(ui, sx + 18, y + 12, "THIS SESSION", 9, RGBA8(124, 138, 172, 255));
     const int half = (right_w - 52) / 2;
     char value[48];
@@ -3254,7 +3239,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
 
     /* Current transfer */
     const int cy = y + 104 + gap;
-    draw_glass_panel(ui, x, cy, width, 100, 14, RGBA8(24, 31, 56, 222), false);
+    draw_panel_surface(ui, x, cy, width, 100, 14, RGBA8(24, 31, 56, 255));
     ui_text(ui, x + 18, cy + 12, "CURRENT TRANSFER", 9,
             RGBA8(124, 138, 172, 255));
     const float speed = g_usb_meter.bps;
@@ -3328,8 +3313,8 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     const int graph_h = 164;
     const int graph_w = width * 57 / 100;
     const int guide_w = width - graph_w - gap;
-    draw_glass_panel(ui, x, card_y, graph_w, graph_h, 14,
-                     RGBA8(20, 27, 48, 220), false);
+    draw_panel_surface(ui, x, card_y, graph_w, graph_h, 14,
+                       RGBA8(20, 27, 48, 255));
     ui_text(ui, x + 18, card_y + 12, "USB THROUGHPUT", 9,
             RGBA8(124, 138, 172, 255));
     {
@@ -3380,8 +3365,8 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     }
 
     const int hx = x + graph_w + gap;
-    draw_glass_panel(ui, hx, card_y, guide_w, graph_h, 14,
-                     RGBA8(28, 35, 62, 226), false);
+    draw_panel_surface(ui, hx, card_y, guide_w, graph_h, 14,
+                       RGBA8(28, 35, 62, 255));
     ui_text(ui, hx + 16, card_y + 12, "HOW TO TRANSFER", 9,
             RGBA8(124, 138, 172, 255));
     {
@@ -3493,15 +3478,15 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (g_show_transfer_panel) {
-        /* Transfer panel: glass surface with Wi-Fi and USB tabs. */
+        /* Transfer panel: flat surface with Wi-Fi and USB tabs. */
         const int panel_x = CONTENT_X + 8;
         const int panel_y = CONTENT_TOP - 6;
         const int panel_w = (UI_WIDTH - 18) - panel_x;
         const int panel_h = CONTENT_HEIGHT + 8;
         mtp_server_get_status(&g_mtp_status);
         usb_meter_sample(&g_mtp_status);
-        draw_glass_panel(ui, panel_x, panel_y, panel_w, panel_h, 16,
-                         RGBA8(24, 30, 52, 236), false);
+        draw_panel_surface(ui, panel_x, panel_y, panel_w, panel_h, 16,
+                           RGBA8(24, 28, 46, 255));
 
         const int px = panel_x + 20;
         const int py = panel_y + 14;
@@ -3572,8 +3557,8 @@ static void draw_shop_content(Ui* ui) {
             int graph_y = content_y;
             int graph_w = panel_w - 40;
             int graph_h = 100;
-            draw_glass_panel(ui, graph_x, graph_y, graph_w, graph_h, 14,
-                             RGBA8(27, 31, 44, 224), true);
+            draw_panel_surface(ui, graph_x, graph_y, graph_w, graph_h, 14,
+                               RGBA8(27, 31, 44, 255));
 
             /* left column: total, upload, download, connection count. */
             ui_text(ui, graph_x + 24, graph_y + 8, "Total", 10, COLOR_MUTED);
