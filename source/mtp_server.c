@@ -118,7 +118,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.0";
+    g_cfg.version = "4.4.1";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
@@ -126,10 +126,8 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
     tp_set_serial(g_cfg.serial);
     tp_set_stop_flag(&g_stop);
 
-    usb_log_trim();
-    usb_log("=== USB device mode start (All NRO Store %s) serial=%s ===",
-            g_cfg.version, g_cfg.serial);
-
+    /* No SD log I/O before tp_init (matches NS2x clean bring-up); the start
+     * line is written after tp_init succeeds below. */
     status_init();
     g_status_ready = true;
 
@@ -164,6 +162,9 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
         return -1;
     }
 
+    usb_log_trim();
+    usb_log("=== USB device mode start (All NRO Store %s) serial=%s ===",
+            g_cfg.version, g_cfg.serial);
     usb_log("tp_init OK: usb:ds enabled, descriptors registered");
     status_log("USB device ready, waiting for the PC");
 
