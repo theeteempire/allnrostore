@@ -3070,38 +3070,46 @@ static void open_transfer_panel(int tab) {
     if (g_transfer_tab == 0)
         ensure_transfer_server();
     if (g_transfer_tab == 1)
-        set_status("USB panel. Y starts device mode. B closes, + exits.");
+        set_status("USB panel. Y starts device mode once; it stays on until you exit.");
     else
         set_status("Transfer panel. Port 7777 is open. B closes, + exits.");
 }
 
-/// Starts/stops the vendored OunceMTP worker. The panel calls this from the
-/// UI thread only; mtp_server_stop() joins the worker before returning.
+/// usb:ds is opened at most once per app run, exactly like NS2xUSBDirect:
+/// it enables the device at launch and only calls usbDsExit() when the
+/// process ends. Repeated open/close cycles leave the host port with a
+/// failed reset ("Port Reset Failed", then Code 10 on every later attempt)
+/// until the cable is physically replugged.
+static bool g_usb_armed;
+
+/// Starts the vendored OunceMTP worker once and keeps it running. The panel
+/// calls this from the UI thread only.
 static void toggle_usb_mode(void) {
-    if (mtp_server_running()) {
-        usb_meter_reset();
-        mtp_server_stop();
-        set_status("USB transfer stopped.");
+    if (g_usb_armed) {
+        /* Never tear usb:ds down mid-session; that is what corrupts the port. */
+        set_status(mtp_server_running()
+                       ? "USB stays on until you close the app. Unplug the cable to stop the PC side."
+                       : "USB link dropped. Close and reopen the app to enable it again.");
+        mtp_server_get_status(&g_mtp_status);
+        return;
+    }
+
+    /* Pause Wi-Fi transfer serving while USB negotiates; after this point the
+     * 7777 server stays closed for the rest of the run (NS2x lifecycle). */
+    if (g_transfer_server) {
+        transfer_server_stop(g_transfer_server);
+        g_transfer_server = NULL;
+        log_event("USB start: Wi-Fi transfer server paused for USB speed");
+    }
+    char usb_error[160] = "";
+    if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
+        set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
+        /* Start failed before usb:ds was usable: bring 7777 back. */
+        ensure_transfer_server();
     } else {
-        /* Pause Wi-Fi transfer serving while USB negotiates for maximum
-         * USB speed (USB itself stays independent; server resumes on stop). */
-        bool paused = false;
-        if (g_transfer_server) {
-            transfer_server_stop(g_transfer_server);
-            g_transfer_server = NULL;
-            paused = true;
-            log_event("USB start: Wi-Fi transfer server paused for USB speed");
-        }
-        (void)paused;
-        char usb_error[160] = "";
-        if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
-            set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
-            /* Resume Wi-Fi server if USB failed to start. */
-            ensure_transfer_server();
-        } else {
-            usb_meter_reset();
-            set_status("USB mode on. Connect the bottom USB-C port to your PC.");
-        }
+        g_usb_armed = true;
+        usb_meter_reset();
+        set_status("USB mode on. Connect the bottom USB-C port to your PC. Do not replug it afterwards.");
     }
     mtp_server_get_status(&g_mtp_status);
 }
@@ -3173,7 +3181,7 @@ static void draw_transfer_footer(Ui* ui) {
     chips[0].kind = TCH_NONE;
     chips[1].label = g_transfer_tab == 1 ? "A Start/stop" : "A Refresh";
     chips[1].kind = TCH_NONE;
-    chips[2].label = "Y USB on/off";
+    chips[2].label = g_usb_armed ? "Y USB stays on" : "Y Start USB";
     chips[2].kind = TCH_USB_TOGGLE;
     chips[3].label = "B Close";
     chips[3].kind = TCH_TRANSFER_CLOSE;
@@ -3282,8 +3290,8 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     const int btn_x = x + left_w - btn_w - 16;
     const int btn_y = y + 58;
     if (s->running)
-        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
-                  RGBA8(76, 26, 40, 255), "Y  Stop USB", 12, COLOR_TEXT);
+        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, RGBA8(40, 84, 66, 255),
+                  RGBA8(24, 52, 40, 255), "USB is on", 12, COLOR_TEXT);
     else
         draw_pill(ui, btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
                   "Y  Start USB", 12, RGBA8(255, 255, 255, 255));
@@ -3445,7 +3453,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     {
         static const char* const steps[] = {
             "1  Connect the bottom USB-C port to your PC.",
-            "2  Press Y to start USB device mode.",
+            "2  Press Y once - USB stays on until you exit.",
             "3  Open All NRO Store in Explorer or OpenMTP.",
             "4  Copy files - the SD card is writable.",
         };
@@ -3460,7 +3468,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
                           RGBA8(138, 180, 255, 220), guide_w - 32);
     }
     ui_text(ui, x, card_y + graph_h + 14,
-            "ZL/ZR or Left/Right switches tab  ·  Y starts or stops USB  ·  - locks the screen  ·  B closes this panel",
+            "ZL/ZR or Left/Right switches tab  ·  Y starts USB (one-time)  ·  - locks the screen  ·  B closes this panel",
             10, RGBA8(120, 134, 168, 255));
 }
 

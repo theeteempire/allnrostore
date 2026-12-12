@@ -7,8 +7,9 @@
  *    descriptors with BOS + 16-packet burst Endpoint Companions (bMaxBurst = 0x0F).
  *  - Calls usbDsInterface_EnableInterface() and usbDsEndpoint_SetZlt(epIn, false)
  *    before usbDsEnable() — required for clean Windows USB 3.0 xHCI enumeration!
- *  - Automatically re-initializes usb:ds when the cable is detached so hot-replugging
- *    a USB 3.0 cable enumerates cleanly every time.
+ *  - Enables usb:ds exactly once per run (NS2xUSBDirect lifecycle); the device
+ *    layer re-enumerates by itself after a replug, so usb:ds is never torn down
+ *    mid-session (that raced the host port reset and produced Code 10).
  *  - Properly ignores stale LibnxError_NotFound completions on shared endpoint events.
  */
 #include "transport.h"
@@ -31,8 +32,6 @@ static bool            g_rd_posted, g_wr_posted;
 static u32             g_rd_urb, g_wr_urb;
 static u32             g_mps = 512;
 static u32             g_logged_speed = 0xFFFFFFFFu;
-static bool            g_was_configured;
-static uint64_t        g_detached_since_ms;
 static Result          g_last_rc;
 static const char     *g_fail_step = "";
 static volatile int   *g_stop;
@@ -187,8 +186,6 @@ static int init_inner(void)
     g_up = true;
     g_rd_posted = g_wr_posted = false;
     g_logged_speed = 0xFFFFFFFFu;
-    g_was_configured = false;
-    g_detached_since_ms = 0;
     return TP_OK;
 }
 
@@ -271,34 +268,17 @@ int tp_wait_configured(uint32_t timeout_ms)
     for (;;) {
         if (stopping()) return TP_STOPPED;
         if (!g_up) return TP_ERROR;
-
-        UsbState st = UsbState_Detached;
-        int cur_state = R_SUCCEEDED(usbDsGetState(&st)) ? (int)st : -1;
-        if (cur_state == (int)UsbState_Configured) {
-            g_was_configured = true;
-            g_detached_since_ms = 0;
+        if (tp_is_configured()) {
+            /* Re-log the link speed after every reconnect, not only on change. */
+            g_logged_speed = 0xFFFFFFFFu;
             refresh_speed();
             return TP_OK;
         }
-        g_logged_speed = 0xFFFFFFFFu;
 
-        /* Only re-register usb:ds after a genuine cable unplug (device was
-         * previously configured AND stayed continuously Detached >= 1.5s).
-         * Never tear down usb:ds during a brief host port reset while Windows
-         * xHCI / WUDFWpdMtp is enumerating USB 3.0! */
-        if (g_was_configured && cur_state == (int)UsbState_Detached) {
-            uint64_t now = status_now_ms();
-            if (g_detached_since_ms == 0) {
-                g_detached_since_ms = now;
-            } else if (now - g_detached_since_ms >= 1500) {
-                tp_exit();
-                if (tp_init() != TP_OK) return TP_ERROR;
-                continue;
-            }
-        } else {
-            g_detached_since_ms = 0;
-        }
-
+        /* NS2xUSBDirect behaviour: usb:ds is enabled once and stays enabled.
+         * The device layer re-enumerates by itself after a replug; tearing it
+         * down here (usbDsExit + tp_init) raced Windows xHCI and left the
+         * host port with a failed reset, which surfaced as Code 10. */
         if (timeout_ms && waited >= limit) return TP_TIMEOUT;
         Event *ev = usbDsGetStateChangeEvent();
         if (R_SUCCEEDED(eventWait(ev, WAIT_SLICE_NS))) eventClear(ev);
