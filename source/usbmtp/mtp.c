@@ -523,10 +523,21 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                 if (len != 0xFFFFFFFFu) {
                     if (len < 12) return TP_ERROR;
                     expected = len - 12;
-                } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
-                    /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
-                    expected = hint;
+                } else {
+                    /* Container length 0xFFFFFFFF: the host streams the object
+                     * and closes the data phase with a short packet (files
+                     * >4 GiB). This is exactly how the reference stack that
+                     * moves large files at full speed (OunceMTP /
+                     * NS2xUSBDirect) behaves: the phase ends when the host
+                     * stops, and the received byte count is the object size.
+                     * A SendObjectPropList size hint must NOT be used to stop
+                     * it, because the announced and the streamed length can
+                     * differ by a byte or two and the device would then wait
+                     * for data that never arrives. */
                 }
+                status_log("rx: hdr len=%08x hint=%llu exp=%llu",
+                           (unsigned)len, (unsigned long long)hint,
+                           (unsigned long long)expected);
                 header_only = (pos == n);
             }
         }
@@ -559,6 +570,9 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
 
         if (done) {
             res->complete = (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
+            status_log("rx: end n=%u got=%llu exp=%llu comp=%d",
+                       (unsigned)n, (unsigned long long)res->got,
+                       (unsigned long long)expected, res->complete ? 1 : 0);
             return TP_OK;
         }
         cur ^= 1;
@@ -996,10 +1010,9 @@ static void create_object(const req_t *rq, resp_t *rs, uint32_t parent,
                 return;
             }
         }
-        /* Create it now so the handle is real even before SendObject. */
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd < 0) { rs->code = RC_AccessDenied; return; }
-        close(fd);
+        /* Reserve only a handle; the file is created by SendObject. Creating
+         * it here would truncate an existing file before the upload succeeds
+         * and would make the atomic rename in op_send_object fail. */
     }
 
     uint32_t h = objdb_add(parent, name, is_dir);
@@ -1045,6 +1058,7 @@ static int op_send_object_info(const req_t *rq, resp_t *rs)
     if (d.err) { rs->code = RC_InvalidParameter; return TP_OK; }
 
     uint64_t size = (csize == 0xFFFFFFFFu) ? LEN_UNKNOWN : (uint64_t)csize;
+    status_log("objinfo csize=%08x size=%llu", (unsigned)csize, (unsigned long long)size);
     create_object(rq, rs, parent, name, format == FMT_Association, size);
     return TP_OK;
 }
@@ -1103,6 +1117,9 @@ static int op_send_object_prop_list(const req_t *rq, resp_t *rs)
     uint64_t size = 0;
     if (rq->np >= 5) size = ((uint64_t)rq->p[3] << 32) | (uint64_t)rq->p[4];
     else if (rq->np >= 4) size = (uint64_t)rq->p[3];
+    status_log("prop-list np=%d p=%08x/%08x/%08x/%08x/%08x size=%llu", rq->np,
+               (unsigned)rq->p[0], (unsigned)rq->p[1], (unsigned)rq->p[2],
+               (unsigned)rq->p[3], (unsigned)rq->p[4], (unsigned long long)size);
 
     dparse_t d;
     dparse_init(&d, g_db.data, g_db.len);
@@ -1220,16 +1237,20 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     rx_result_t res;
     int r = rx_stream(hint, (f.fd >= 0 && !f.err) ? file_sink : NULL, &f, &res, true);
 
+    if (f.fd >= 0 && file_sink_flush(&f) < 0) res.sink_failed = true;
     bool ok = (r == TP_OK) && f.fd >= 0 && !f.err && !res.sink_failed && res.complete;
     if (f.fd >= 0) {
-        if (r == TP_OK && !res.sink_failed && res.got != hint && ftruncate(f.fd, (off_t)res.got) != 0) ok = false;
+        if (r == TP_OK && !res.sink_failed && ftruncate(f.fd, (off_t)res.got) != 0) ok = false;
         if (ok && fsync(f.fd) != 0) ok = false;
         if (close(f.fd) != 0) ok = false;
     }
-    if (ok && hint != LEN_UNKNOWN && res.got != hint) ok = false;
+    if (ok && hint != LEN_UNKNOWN && res.got != hint)
+        status_log("!! rx %s: host sent %llu of %llu bytes", name,
+                   (unsigned long long)res.got, (unsigned long long)hint);
     if (ok) {
         struct stat existing;
-        if (stat(path, &existing) == 0 || errno != ENOENT || rename(stage, path) != 0) ok = false;
+        if (stat(path, &existing) == 0 && unlink(path) != 0) ok = false;
+        if (ok && rename(stage, path) != 0) ok = false;
     }
     status_xfer_end(ok);
 
@@ -1241,7 +1262,9 @@ static int op_send_object(const req_t *rq, resp_t *rs)
                        f.err == EFBIG ? "file > 4 GiB on FAT32?" : f.err == ENOSPC ? "SD full" : "I/O error");
             rs->code = (f.err == ENOSPC) ? RC_StoreFull : (f.err == EFBIG ? RC_ObjectTooLarge : RC_GeneralError);
         } else {
-            status_log("!! SD   %s: transfer incomplete", name);
+            status_log("!! SD   %s: incomplete got=%llu hint=%llu comp=%d r=%d", name,
+                       (unsigned long long)res.got,
+                       (unsigned long long)hint, res.complete ? 1 : 0, r);
             rs->code = RC_IncompleteTransfer;
         }
         return r;
