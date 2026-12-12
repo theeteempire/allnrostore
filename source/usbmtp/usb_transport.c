@@ -1,51 +1,88 @@
 /*
- * Kai-MTP - usb:ds transport (Switch 2 SuperSpeed USB 3.0 + High-Speed USB 2.0).
+ * All NRO Store - usb:ds transport (Switch / Switch 2 via libounce).
  * SPDX-License-Identifier: ISC
  *
- * Uses libounce's Switch 2 usb:ds implementation directly:
- *  - Registers Full-Speed (USB 1.1), High-Speed (USB 2.0), and SuperSpeed (USB 3.0)
- *    descriptors with BOS + 16-packet burst Endpoint Companions (bMaxBurst = 0x0F).
- *  - Calls usbDsInterface_EnableInterface() and usbDsEndpoint_SetZlt(epIn, false)
- *    before usbDsEnable() — required for clean Windows USB 3.0 xHCI enumeration!
- *  - Automatically re-initializes usb:ds when the cable is detached so hot-replugging
- *    a USB 3.0 cable enumerates cleanly every time.
- *  - Properly ignores stale LibnxError_NotFound completions on shared endpoint events.
+ * Presents the console as a standard MTP device: one interface, class
+ * 0x06/0x01/0x01 (Still Image / PTP) with the string "MTP", bulk IN + bulk
+ * OUT + interrupt IN. Windows, macOS (via OpenMTP / Android File Transfer)
+ * and Linux (libmtp / gvfs / KIO) bind their built-in MTP drivers to that
+ * without any driver install, which is the point of using MTP over a
+ * custom usbComms protocol.
+ *
+ * VID:PID 057e:201d is the one Atmosphère's "haze" MTP server uses, and is
+ * in libmtp's device table, so Linux applies the right quirk flags.
+ *
+ * Every wait is sliced (WAIT_SLICE_NS) so the worker notices the stop flag
+ * and cable pulls promptly instead of blocking forever inside usb:ds.
+ *
+ * ---- Switch 2 ------------------------------------------------------------
+ * Switch 2's usb:ds answers with result module 293 (no Switch 1 service uses
+ * it) and is undocumented. Found on hardware (firmware of November 2026):
+ *  - IDsService commands match Switch 1 11.0.0+ (bind, RegisterInterface,
+ *    GetState, string / device descriptors, BOS, Enable, GetSpeed).
+ *  - IDsInterface does not. cmd 0 RegisterEndpoint and cmd 1 GetSetupEvent
+ *    are unchanged, but AppendConfigurationData is cmd 6 (Switch 1: 10; same
+ *    arguments, u32 speed + map-alias buffer); cmd 5 (Switch 1:
+ *    GetCtrlInCompletionEvent) fails with 2293-0605; and a request in the
+ *    wrong shape makes usb:ds close the session (2001-0123). Scans of cmd
+ *    0-15: config shape "xxxxxxouxxxxxxxx", event-getter shape
+ *    "xoxxxuxxxxxxxxxx" (o ok, x closed, u module-293 error).
+ *  - IDsEndpoint is unchanged: cmd 0 PostBufferAsync, 2 GetCompletionEvent,
+ *    3 GetReportData all work.
+ * So the interface and endpoints are registered here rather than through
+ * libounce (whose usbDsRegisterInterface fetches the ctrl events, which MTP
+ * never uses, and whose AppendConfigurationData sends cmd 10), and the
+ * configuration call follows a "plan": the Switch 2 form first, and if that
+ * fails (e.g. a later firmware moves it again, or this runs on a Switch 1),
+ * probe() tries the other plausible forms in throwaway sessions, logs what it
+ * finds, and setup is retried with the first form that works. libounce's
+ * endpoint calls (post / cancel / report) only use the object's own session
+ * and are used unchanged.
+ *
+ * Why our earlier stack failed on hardware: libnx's usbDsRegisterInterface /
+ * AppendConfigurationData (cmd 10) return success on Switch 2 but the host
+ * never accepts the configuration. Windows reset the port 12 times in 4 s and
+ * logged CM_PROB_FAILED_START (0xC000000E) with no SET_CONFIGURATION, while
+ * the same console, cable and port enumerated normally with this stack. So
+ * the descriptor plan must be registered with the Switch 2 command, not the
+ * Switch 1 one.
  */
 #include "transport.h"
 #include "status.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <switch.h>
 
-#define MTP_VID        0x057Eu
-#define MTP_PID        0x201Du
-#define WAIT_SLICE_NS  100000000ull   /* 100 ms */
+#define MTP_VID 0x057e
+#define MTP_PID 0x201d
+#define WAIT_SLICE_NS 100000000ull   /* 100 ms */
+#define MAX_INTERFACE_SLOTS 4        /* libnx's TOTAL_INTERFACES */
+#define RC_SESSION_CLOSED 0xF601u    /* KernelError_ConnectionClosed: 2001-0123 */
 
+static UsbDsInterface  g_intf_obj;
+static UsbDsEndpoint   g_ep_obj[3];
 static UsbDsInterface *g_intf;
 static UsbDsEndpoint  *g_ep_in, *g_ep_out, *g_ep_irq;
-static u8             *g_zlp_buf;
-static bool            g_up;
-static bool            g_rd_posted, g_wr_posted;
-static u32             g_rd_urb, g_wr_urb;
-static u32             g_mps = 512;
-static u32             g_logged_speed = 0xFFFFFFFFu;
-static bool            g_was_configured;
-static uint64_t        g_detached_since_ms;
-static Result          g_last_rc;
-static const char     *g_fail_step = "";
-static volatile int   *g_stop;
-static char            g_serial[32] = "KAIMTP3000";
+static bool     g_rd_posted, g_wr_posted;
+static u32      g_rd_urb, g_wr_urb;
+static u32      g_mps = 512;
+static Result   g_last_rc;
+static const char *g_fail_step = "";
+static volatile int *g_stop;
+static char     g_serial[32] = "ALLNROSTORE001";
 
-/* Bring-up diagnostics: every usb:ds state change is logged, and if the host
- * never configures us we re-open usb:ds (max 3 times) instead of idling. */
-static uint64_t        g_boot_ms;
-static int             g_reinit_count;
-static int             g_last_raw_state = -999;
-static uint64_t        g_next_heartbeat;
+/* Bring-up diagnostics. Every usb:ds state change is written to usb.log so a
+ * failed enumeration can be read back exactly instead of guessed. */
+static bool     g_up;
+static u32      g_logged_speed = 0xFFFFFFFFu;
+static int      g_last_raw_state = -999;
+static u64      g_next_heartbeat;
+static char     g_setup_info[STATUS_LINE_LEN];
+static u8       g_intf_num;
+static u8       g_addr_in, g_addr_out, g_addr_irq;
 
-void tp_set_stop_flag(volatile int *flag) { g_stop = flag; g_reinit_count = 0; }
+void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
 
 void tp_set_serial(const char *serial)
 {
@@ -66,81 +103,241 @@ void tp_diag(char *out, size_t size)
     UsbDeviceSpeed sp = 0;
     Result sprc = usbDsGetSpeed(&sp);
     snprintf(out, size,
-             "up=%d raw_state=%d rc=0x%08x speed=%d speed_rc=0x%08x mps=%u "
-             "configured=%d was_configured=%d reinit=%d",
+             "up=%d raw_state=%d state_rc=0x%08x speed=%d speed_rc=0x%08x mps=%u "
+             "configured=%d",
              g_up ? 1 : 0, R_SUCCEEDED(rc) ? (int)st : -1, (unsigned)rc,
-             (int)sp, (unsigned)sprc, (unsigned)g_mps,
-             tp_is_configured(), g_was_configured ? 1 : 0, g_reinit_count);
+             (int)sp, (unsigned)sprc, (unsigned)g_mps, tp_is_configured());
 }
 
 void tp_setup_info(char *out, size_t size)
 {
     if (!out || !size) return;
-    snprintf(out, size, "kai-mtp libounce EnableInterface serial=%s mps=%u", g_serial, (unsigned)g_mps);
+    snprintf(out, size, "%s", g_setup_info[0] ? g_setup_info : "usb:ds not set up");
 }
 
 static bool stopping(void) { return g_stop && *g_stop; }
 
-#define TRY(step, x) do { \
-    Result _rc = (x); \
-    if (R_FAILED(_rc)) { g_last_rc = _rc; g_fail_step = (step); return TP_ERROR; } \
-} while (0)
+/* A fatal setup step: records which call failed, for the error screen. */
+#define TRY(step, x) do { Result _rc = (x); if (R_FAILED(_rc)) { g_last_rc = _rc; g_fail_step = (step); return TP_ERROR; } } while (0)
 
-static bool is_timeout(Result rc)
+/* Short form for the activity list: "ok", "closed", "u605" (usb:ds module
+ * 293), or the full 2XXX-YYYY code. */
+static void rc_short(char *out, size_t n, Result rc)
 {
-    return R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut;
+    if (R_SUCCEEDED(rc))                 snprintf(out, n, "ok");
+    else if (rc == RC_SESSION_CLOSED)    snprintf(out, n, "closed");
+    else if (R_MODULE(rc) == 293)        snprintf(out, n, "u%u", R_DESCRIPTION(rc));
+    else                                 snprintf(out, n, "%04u-%04u", 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
 }
 
-static bool is_not_found(Result rc)
+/* One character per result, for command scans. */
+static char rc_char(Result rc)
 {
-    return rc == MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    if (R_SUCCEEDED(rc))              return 'o';
+    if (rc == RC_SESSION_CLOSED)      return 'x';
+    if (R_MODULE(rc) == 293)          return 'u';
+    if (R_MODULE(rc) == 10 || R_MODULE(rc) == 11) return 's';
+    if (R_MODULE(rc) == 1)            return 'k';
+    return '?';
 }
 
-/* BOS: USB 2.0 LPM + SuperSpeed capability, required for USB 3.0 hosts. */
+/* ---- the configuration-call plan ------------------------------------------- */
+
+typedef enum { BUF_MAP, BUF_AUTO, BUF_PTR } buf_kind_t;
+
+typedef struct {
+    u32        cmd;     /* IDsInterface command for AppendConfigurationData */
+    buf_kind_t buf;     /* how the descriptor buffer is passed */
+    bool       pre11;   /* {u8 interface, pad, u32 speed} instead of u32 speed */
+    bool       blob;    /* whole descriptor set in one call per speed */
+    bool       full;    /* also register USB 1 Full-Speed */
+    bool       super;   /* also register USB 3 SuperSpeed */
+} usb_plan_t;
+
+/* libnx / haze on Switch 1 (11.0.0+). */
+static const usb_plan_t k_libnx_plan = { 10, BUF_MAP, false, false, true, true };
+/* Switch 2, found by probe() on hardware: same arguments, cmd 6. */
+static const usb_plan_t k_switch2_plan = { 6, BUF_MAP, false, false, true, true };
+
+static const char *buf_name(buf_kind_t b) { return b == BUF_AUTO ? "auto" : b == BUF_PTR ? "ptr" : "map"; }
+
+/* ---- interface / endpoint objects ------------------------------------------ */
+
+/* IDsService cmd 1 (RegisterInterface) on the first free slot. */
+static Result register_interface(void)
+{
+    Service *ds = usbDsGetServiceSession();
+    Result rc = 0;
+    for (u8 slot = 0; slot < MAX_INTERFACE_SLOTS; slot++) {
+        memset(&g_intf_obj, 0, sizeof(g_intf_obj));
+        serviceAssumeDomain(ds);
+        rc = serviceDispatchIn(ds, 1, slot, .out_num_objects = 1, .out_objects = &g_intf_obj.s);
+        if (R_SUCCEEDED(rc)) {
+            g_intf_obj.initialized = true;
+            g_intf_obj.interface_index = slot;
+            g_intf = &g_intf_obj;
+            return 0;
+        }
+    }
+    return rc;
+}
+
+/* IDsInterface cmd 0 (RegisterEndpoint), then IDsEndpoint cmd 2
+ * (GetCompletionEvent), which the transfers wait on. `*event_step` tells the
+ * caller which of the two failed. */
+static Result register_endpoint(UsbDsEndpoint *ep, u8 address, bool *event_step)
+{
+    *event_step = false;
+    memset(ep, 0, sizeof(*ep));
+    serviceAssumeDomain(&g_intf->s);
+    Result rc = serviceDispatchIn(&g_intf->s, 0, address, .out_num_objects = 1, .out_objects = &ep->s);
+    if (R_FAILED(rc)) return rc;
+    ep->initialized = true;
+
+    *event_step = true;
+    Handle h = INVALID_HANDLE;
+    serviceAssumeDomain(&ep->s);
+    rc = serviceDispatch(&ep->s, 2, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h);
+    if (R_SUCCEEDED(rc)) eventLoadRemote(&ep->CompletionEvent, h, false);
+    return rc;
+}
+
+/* Closes the endpoint and interface objects. Must run before usbDsExit(),
+ * which closes the session they live in. Harmless after usb:ds has already
+ * closed the session itself. */
+static void release_objects(void)
+{
+    for (int i = 0; i < 3; i++) {
+        UsbDsEndpoint *ep = &g_ep_obj[i];
+        if (!ep->initialized) continue;
+        usbDsEndpoint_Cancel(ep);
+        eventClose(&ep->CompletionEvent);
+        serviceAssumeDomain(&ep->s);
+        serviceClose(&ep->s);
+        ep->initialized = false;
+    }
+    if (g_intf_obj.initialized) {
+        serviceAssumeDomain(&g_intf_obj.s);
+        serviceClose(&g_intf_obj.s);
+        g_intf_obj.initialized = false;
+    }
+    g_intf = NULL;
+    g_ep_in = g_ep_out = g_ep_irq = NULL;
+    g_rd_posted = g_wr_posted = false;
+}
+
+/* ---- descriptors ------------------------------------------------------------- */
+
+typedef struct {
+    struct usb_interface_descriptor intf;
+    struct usb_endpoint_descriptor  in, out, irq;
+} mtp_descs_t;
+
+static const struct usb_ss_endpoint_companion_descriptor k_comp_bulk = {
+    .bLength = sizeof(struct usb_ss_endpoint_companion_descriptor),
+    .bDescriptorType = USB_DT_SS_ENDPOINT_COMPANION,
+    .bMaxBurst = 0x0F,           /* 16-packet bursts: matters for USB 3 throughput */
+};
+static const struct usb_ss_endpoint_companion_descriptor k_comp_irq = {
+    .bLength = sizeof(struct usb_ss_endpoint_companion_descriptor),
+    .bDescriptorType = USB_DT_SS_ENDPOINT_COMPANION,
+    .wBytesPerInterval = 0x18,
+};
+
+/* BOS: USB 2.0 LPM + SuperSpeed capability, required for USB 3 hosts. */
 static const u8 k_bos[0x16] = {
     0x05, USB_DT_BOS, 0x16, 0x00, 0x02,
     0x07, USB_DT_DEVICE_CAPABILITY, 0x02, 0x02, 0x00, 0x00, 0x00,
     0x0A, USB_DT_DEVICE_CAPABILITY, 0x03, 0x00, 0x0E, 0x00, 0x03, 0x00, 0x00, 0x00,
 };
 
-static Result append_speed_config(UsbDeviceSpeed speed,
-                                  const struct usb_interface_descriptor *intf,
-                                  const struct usb_endpoint_descriptor *eps,
-                                  const struct usb_ss_endpoint_companion_descriptor *comp)
+static void fill_descs(mtp_descs_t *d, u8 slot, u8 iInterface)
 {
-    Result rc = usbDsInterface_AppendConfigurationData(g_intf, speed, intf, USB_DT_INTERFACE_SIZE);
-    if (R_FAILED(rc)) return rc;
-    for (int i = 0; i < 3; i++) {
-        rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &eps[i], USB_DT_ENDPOINT_SIZE);
-        if (R_FAILED(rc)) return rc;
-        if (comp) {
-            rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &comp[i], USB_DT_SS_ENDPOINT_COMPANION_SIZE);
-            if (R_FAILED(rc)) return rc;
+    *d = (mtp_descs_t){
+        .intf = {
+            .bLength            = USB_DT_INTERFACE_SIZE,
+            .bDescriptorType    = USB_DT_INTERFACE,
+            .bInterfaceNumber   = slot,
+            .bNumEndpoints      = 3,
+            .bInterfaceClass    = 0x06,  /* Still Image */
+            .bInterfaceSubClass = 0x01,
+            .bInterfaceProtocol = 0x01,  /* PIMA 15740 bulk-only */
+            .iInterface         = iInterface,
+        },
+        .in = {
+            .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+            .bEndpointAddress = USB_ENDPOINT_IN + slot + 1,
+            .bmAttributes = USB_TRANSFER_TYPE_BULK,
+        },
+        .out = {
+            .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+            .bEndpointAddress = USB_ENDPOINT_OUT + slot + 1,
+            .bmAttributes = USB_TRANSFER_TYPE_BULK,
+        },
+        .irq = {
+            .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+            .bEndpointAddress = USB_ENDPOINT_IN + slot + 2,
+            .bmAttributes = USB_TRANSFER_TYPE_INTERRUPT, .wMaxPacketSize = 0x18, .bInterval = 0x06,
+        },
+    };
+}
+
+/* One AppendConfigurationData call in the plan's form. */
+static Result append_raw(const usb_plan_t *p, UsbDeviceSpeed speed, const void *buf, size_t size)
+{
+    const u32 attr = SfBufferAttr_In | (p->buf == BUF_AUTO ? SfBufferAttr_HipcAutoSelect
+                                      : p->buf == BUF_PTR  ? SfBufferAttr_HipcPointer
+                                                           : SfBufferAttr_HipcMapAlias);
+    serviceAssumeDomain(&g_intf->s);
+    if (p->pre11) {
+        const struct { u8 intf_num; u8 pad[3]; u32 speed; } in = { g_intf->interface_index, {0}, speed };
+        return serviceDispatchIn(&g_intf->s, p->cmd, in, .buffer_attrs = { attr }, .buffers = { { buf, size } });
+    }
+    const u32 in = speed;
+    return serviceDispatchIn(&g_intf->s, p->cmd, in, .buffer_attrs = { attr }, .buffers = { { buf, size } });
+}
+
+/* Interface + endpoint descriptors for one speed. SuperSpeed adds an endpoint
+ * companion after each endpoint. In blob mode they go in one call. */
+static Result append_config(const usb_plan_t *p, UsbDeviceSpeed speed, mtp_descs_t *d, u16 bulk_mps)
+{
+    const bool ss = speed == UsbDeviceSpeed_Super;
+    const struct { const void *p; size_t n; bool ss_only; } parts[] = {
+        { &d->intf, USB_DT_INTERFACE_SIZE, false },
+        { &d->in, USB_DT_ENDPOINT_SIZE, false },
+        { &k_comp_bulk, USB_DT_SS_ENDPOINT_COMPANION_SIZE, true },
+        { &d->out, USB_DT_ENDPOINT_SIZE, false },
+        { &k_comp_bulk, USB_DT_SS_ENDPOINT_COMPANION_SIZE, true },
+        { &d->irq, USB_DT_ENDPOINT_SIZE, false },
+        { &k_comp_irq, USB_DT_SS_ENDPOINT_COMPANION_SIZE, true },
+    };
+    d->in.wMaxPacketSize = d->out.wMaxPacketSize = bulk_mps;
+
+    if (p->blob) {
+        u8 all[64];
+        size_t n = 0;
+        for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+            if (parts[i].ss_only && !ss) continue;
+            memcpy(all + n, parts[i].p, parts[i].n);
+            n += parts[i].n;
         }
+        return append_raw(p, speed, all, n);
+    }
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        if (parts[i].ss_only && !ss) continue;
+        Result rc = append_raw(p, speed, parts[i].p, parts[i].n);
+        if (R_FAILED(rc)) return rc;
     }
     return 0;
 }
 
-static int init_inner(void)
+static void fill_device_descriptor(struct usb_device_descriptor *dev, u8 iManufacturer, u8 iProduct, u8 iSerial)
 {
-    g_fail_step = "";
-    g_last_rc = 0;
-
-    TRY("open usb:ds", usbDsInitialize());
-
-    static const u16 langs[1] = { 0x0409 }; /* en-US */
-    u8 iManufacturer = 0, iProduct = 0, iSerial = 0, iInterface = 0;
-    TRY("language string",    usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
-    TRY("manufacturer str",   usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
-    TRY("product str",        usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
-    TRY("serial str",         usbDsAddUsbStringDescriptor(&iSerial, g_serial));
-    TRY("interface str",      usbDsAddUsbStringDescriptor(&iInterface, "MTP"));
-
-    struct usb_device_descriptor dev = {
+    *dev = (struct usb_device_descriptor){
         .bLength            = USB_DT_DEVICE_SIZE,
         .bDescriptorType    = USB_DT_DEVICE,
-        .bcdUSB             = 0x0110,
-        .bDeviceClass       = 0x00,
+        .bcdUSB             = 0x0200,
+        .bDeviceClass       = 0x00,   /* class is defined per interface */
         .bDeviceSubClass    = 0x00,
         .bDeviceProtocol    = 0x00,
         .bMaxPacketSize0    = 0x40,
@@ -152,140 +349,308 @@ static int init_inner(void)
         .iSerialNumber      = iSerial,
         .bNumConfigurations = 0x01,
     };
-    TRY("USB 1 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
-    dev.bcdUSB = 0x0200;
-    TRY("USB 2 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
-    dev.bcdUSB = 0x0300;
-    dev.bMaxPacketSize0 = 0x09; /* 2^9 = 512 bytes for SuperSpeed EP0 */
-    TRY("USB 3 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev));
-    TRY("USB 3 BOS desc",     usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos)));
+}
 
-    TRY("register interface", usbDsRegisterInterface(&g_intf));
-    u8 num = g_intf->interface_index;
+/* USB 2 High-Speed is required. Full-Speed (USB 1) and SuperSpeed (USB 3) are
+ * extras: a speed whose descriptors usb:ds refuses is dropped from the plan
+ * (and noted in the log) instead of failing the whole app. */
+static int setup_device(usb_plan_t *p, bool quiet)
+{
+    static const u16 langs[] = { 0x0409 };   /* en-US */
+    u8 iManufacturer, iProduct, iSerial, iInterface;
+    struct usb_device_descriptor dev;
+    char s[16];
+    Result rc;
 
-    struct usb_interface_descriptor intf = {
-        .bLength            = USB_DT_INTERFACE_SIZE,
-        .bDescriptorType    = USB_DT_INTERFACE,
-        .bInterfaceNumber   = num,
-        .bNumEndpoints      = 3,
-        .bInterfaceClass    = 0x06, /* Still Image / PTP / MTP */
-        .bInterfaceSubClass = 0x01,
-        .bInterfaceProtocol = 0x01,
-        .iInterface         = iInterface,
-    };
+    TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
+    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
+    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
+    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iSerial, g_serial));
 
-    u8 addr_in   = (u8)(USB_ENDPOINT_IN  | (num + 1));
-    u8 addr_out  = (u8)(USB_ENDPOINT_OUT | (num + 1));
-    u8 addr_intr = (u8)(USB_ENDPOINT_IN  | (num + 2));
+    fill_device_descriptor(&dev, iManufacturer, iProduct, iSerial);
+    TRY("USB 2 device descriptor", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
+    if (p->full) {
+        dev.bcdUSB = 0x0110;
+        if (R_FAILED(rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev))) {
+            p->full = false;
+            if (!quiet) { rc_short(s, sizeof(s), rc); status_log("USB: USB 1 descriptor refused (%s), skipped", s); }
+        }
+    }
+    if (p->super) {
+        rc = usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
+        if (R_SUCCEEDED(rc)) {
+            dev.bcdUSB = 0x0300;
+            dev.bMaxPacketSize0 = 0x09;      /* 2^9 = 512 for SuperSpeed EP0 */
+            rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
+        }
+        if (R_FAILED(rc)) {
+            p->super = false;
+            if (!quiet) { rc_short(s, sizeof(s), rc); status_log("USB: USB 3 descriptor refused (%s), skipped", s); }
+        }
+    }
 
-    struct usb_endpoint_descriptor eps[3] = {
-        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_in,   USB_TRANSFER_TYPE_BULK,      0x0040, 0 },
-        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_out,  USB_TRANSFER_TYPE_BULK,      0x0040, 0 },
-        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_intr, USB_TRANSFER_TYPE_INTERRUPT, 0x001C, 6 },
-    };
-    TRY("USB 1 config", append_speed_config(UsbDeviceSpeed_Full, &intf, eps, NULL));
+    TRY("register interface", register_interface());
+    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));  /* Windows keys on this string */
 
-    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0200;
-    TRY("USB 2 config", append_speed_config(UsbDeviceSpeed_High, &intf, eps, NULL));
+    mtp_descs_t d;
+    fill_descs(&d, g_intf->interface_index, iInterface);
+    g_intf_num = d.intf.bInterfaceNumber;
+    g_addr_in  = d.in.bEndpointAddress;
+    g_addr_out = d.out.bEndpointAddress;
+    g_addr_irq = d.irq.bEndpointAddress;
+    if (p->full)  TRY("USB 1 configuration", append_config(p, UsbDeviceSpeed_Full, &d, 0x40));
+    TRY("USB 2 configuration", append_config(p, UsbDeviceSpeed_High, &d, 0x200));
+    if (p->super) TRY("USB 3 configuration", append_config(p, UsbDeviceSpeed_Super, &d, 0x400));
 
-    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0400;
-    struct usb_ss_endpoint_companion_descriptor comp[3] = {
-        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },    /* 16-packet SuperSpeed bursts */
-        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },
-        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x00, 0, 0x1C },
-    };
-    TRY("USB 3 config", append_speed_config(UsbDeviceSpeed_Super, &intf, eps, comp));
+    bool ev;
+    rc = register_endpoint(&g_ep_obj[0], d.in.bEndpointAddress, &ev);
+    TRY(ev ? "bulk IN endpoint event" : "register bulk IN endpoint", rc);
+    g_ep_in = &g_ep_obj[0];
+    rc = register_endpoint(&g_ep_obj[1], d.out.bEndpointAddress, &ev);
+    TRY(ev ? "bulk OUT endpoint event" : "register bulk OUT endpoint", rc);
+    g_ep_out = &g_ep_obj[1];
+    rc = register_endpoint(&g_ep_obj[2], d.irq.bEndpointAddress, &ev);
+    TRY(ev ? "interrupt endpoint event" : "register interrupt endpoint", rc);
+    g_ep_irq = &g_ep_obj[2];
+    TRY("enable device", usbDsEnable());
 
-    TRY("register EP IN",   usbDsInterface_RegisterEndpoint(g_intf, &g_ep_in,  addr_in));
-    TRY("register EP OUT",  usbDsInterface_RegisterEndpoint(g_intf, &g_ep_out, addr_out));
-    TRY("register EP IRQ",  usbDsInterface_RegisterEndpoint(g_intf, &g_ep_irq, addr_intr));
-    TRY("enable interface", usbDsInterface_EnableInterface(g_intf));
-
-    /* Multi-chunk data phases are posted across separate buffers: do not let
-     * the controller auto-append a ZLP after every buffer! */
-    (void)usbDsEndpoint_SetZlt(g_ep_in, false);
-
-    TRY("enable usb:ds",    usbDsEnable());
-    g_up = true;
-    status_log("usb:ds up vid=%04x pid=%04x intf=%u ep_in=%02x ep_out=%02x "
-               "ep_irq=%02x mps=%u zlt=off",
-               MTP_VID, MTP_PID, num, addr_in, addr_out, addr_intr,
-               (unsigned)g_mps);
-    g_rd_posted = g_wr_posted = false;
-    g_logged_speed = 0xFFFFFFFFu;
-    g_was_configured = false;
-    g_detached_since_ms = 0;
-    g_boot_ms = status_now_ms();
-    g_last_raw_state = -999;
-    g_next_heartbeat = 0;
+    snprintf(g_setup_info, sizeof(g_setup_info),
+             "switch2 cmd=%u buf=%s usb1=%s usb3=%s vid=%04x pid=%04x intf=%u "
+             "ep_in=%02x ep_out=%02x ep_irq=%02x mps=512",
+             (unsigned)p->cmd, buf_name(p->buf), p->full ? "on" : "off",
+             p->super ? "on" : "off", MTP_VID, MTP_PID, (unsigned)g_intf_num,
+             (unsigned)g_addr_in, (unsigned)g_addr_out, (unsigned)g_addr_irq);
+    status_log("usb:ds setup: %s", g_setup_info);
     return TP_OK;
+}
+
+/* ---- probe: find the AppendConfigurationData form Switch 2 takes ----------------
+ * Every attempt runs in its own session: usb:ds closes a session after a
+ * request it doesn't accept, and nothing is enabled, so no host sees them. */
+
+static Result probe_open(void)
+{
+    struct usb_device_descriptor dev;
+    Result rc = usbDsInitialize();
+    if (R_FAILED(rc)) return rc;
+    fill_device_descriptor(&dev, 0, 0, 0);
+    usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev);
+    dev.bcdUSB = 0x0110;
+    usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev);
+    usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
+    dev.bcdUSB = 0x0300;
+    dev.bMaxPacketSize0 = 0x09;
+    usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
+    rc = register_interface();
+    if (R_FAILED(rc)) usbDsExit();
+    return rc;
+}
+
+static void probe_close(void)
+{
+    release_objects();
+    usbDsExit();
+}
+
+/* The interface descriptor alone (or the whole set, in blob mode) at `speed`. */
+static Result probe_append(const usb_plan_t *p, UsbDeviceSpeed speed)
+{
+    Result rc = probe_open();
+    if (R_FAILED(rc)) return rc;
+    mtp_descs_t d;
+    fill_descs(&d, g_intf->interface_index, 0);
+    u16 mps = speed == UsbDeviceSpeed_Super ? 0x400 : speed == UsbDeviceSpeed_Full ? 0x40 : 0x200;
+    if (p->blob) {
+        rc = append_config(p, speed, &d, mps);
+    } else {
+        d.in.wMaxPacketSize = d.out.wMaxPacketSize = mps;
+        rc = append_raw(p, speed, &d.intf, USB_DT_INTERFACE_SIZE);
+    }
+    probe_close();
+    return rc;
+}
+
+/* A command that takes nothing and returns one copy handle (an event getter). */
+static Result probe_event_shape(u32 cmd)
+{
+    Result rc = probe_open();
+    if (R_FAILED(rc)) return rc;
+    Handle h = INVALID_HANDLE;
+    serviceAssumeDomain(&g_intf->s);
+    rc = serviceDispatch(&g_intf->s, cmd, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h);
+    if (R_SUCCEEDED(rc) && h != INVALID_HANDLE) svcCloseHandle(h);
+    probe_close();
+    return rc;
+}
+
+/* With a working plan: the full High-Speed set, then the bulk IN endpoint. */
+static void probe_endpoint(const usb_plan_t *p)
+{
+    char a[16], b[16];
+    Result rc = probe_open();
+    if (R_FAILED(rc)) return;
+    mtp_descs_t d;
+    fill_descs(&d, g_intf->interface_index, 0);
+    rc = append_config(p, UsbDeviceSpeed_High, &d, 0x200);
+    if (R_FAILED(rc)) {
+        rc_short(a, sizeof(a), rc);
+        status_log("probe: full USB 2 set with that form: %s", a);
+    } else {
+        bool ev;
+        rc = register_endpoint(&g_ep_obj[0], d.in.bEndpointAddress, &ev);
+        rc_short(a, sizeof(a), ev ? 0 : rc);
+        if (ev) rc_short(b, sizeof(b), rc); else snprintf(b, sizeof(b), "-");
+        status_log("probe endpoint: register %s, completion event %s", a, b);
+    }
+    probe_close();
+}
+
+/* Fills *out with the first configuration form that works for High-Speed,
+ * with Full / Super enabled where they work too. Logs everything it tries. */
+static bool probe(usb_plan_t *out)
+{
+    static const struct { buf_kind_t buf; bool pre11; } forms[] = {
+        { BUF_MAP, false }, { BUF_AUTO, false }, { BUF_PTR, false }, { BUF_MAP, true },
+    };
+    char h[16], f[16], s[16], line[STATUS_LINE_LEN];
+    bool have = false;
+
+    /* 1. cmd 10 in each form, at each speed. */
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        usb_plan_t p = { 10, forms[i].buf, forms[i].pre11, false, false, false };
+        Result rh = probe_append(&p, UsbDeviceSpeed_High);
+        Result rf = probe_append(&p, UsbDeviceSpeed_Full);
+        Result rs = probe_append(&p, UsbDeviceSpeed_Super);
+        rc_short(h, sizeof(h), rh); rc_short(f, sizeof(f), rf); rc_short(s, sizeof(s), rs);
+        status_log("probe c10 %s%s: usb2 %s, usb1 %s, usb3 %s", buf_name(p.buf), p.pre11 ? "+pre11" : "", h, f, s);
+        if (!have && R_SUCCEEDED(rh)) {
+            *out = p;
+            out->full = R_SUCCEEDED(rf);
+            out->super = R_SUCCEEDED(rs);
+            have = true;
+        }
+    }
+
+    /* 2. The whole USB 2 set in one call. */
+    {
+        usb_plan_t p = k_libnx_plan;
+        p.blob = true;
+        p.full = p.super = false;
+        Result rb = probe_append(&p, UsbDeviceSpeed_High);
+        rc_short(h, sizeof(h), rb);
+        status_log("probe c10 map, whole USB 2 set in one call: %s", h);
+        if (!have && R_SUCCEEDED(rb)) {
+            *out = p;
+            out->full = R_SUCCEEDED(probe_append(&p, UsbDeviceSpeed_Full));
+            out->super = R_SUCCEEDED(probe_append(&p, UsbDeviceSpeed_Super));
+            have = true;
+        }
+    }
+
+    /* 3. Every command 0-15 in libnx's AppendConfigurationData shape. */
+    {
+        char map[17] = {0};
+        int first = -1;
+        for (u32 cmd = 0; cmd < 16; cmd++) {
+            usb_plan_t p = k_libnx_plan;
+            p.cmd = cmd;
+            Result rc = probe_append(&p, UsbDeviceSpeed_High);
+            map[cmd] = rc_char(rc);
+            /* 0 (RegisterEndpoint) and 1 (GetSetupEvent) are known to be other
+             * commands on Switch 2; a lenient server could still accept this. */
+            if (first < 0 && cmd > 1 && cmd != 10 && R_SUCCEEDED(rc)) first = (int)cmd;
+        }
+        snprintf(line, sizeof(line), "probe config shape, cmd 0-15: %s", map);
+        status_log("%s", line);
+        if (!have && first >= 0) {
+            usb_plan_t p = k_libnx_plan;
+            p.cmd = (u32)first;
+            p.full = p.super = false;
+            *out = p;
+            out->full = R_SUCCEEDED(probe_append(&p, UsbDeviceSpeed_Full));
+            out->super = R_SUCCEEDED(probe_append(&p, UsbDeviceSpeed_Super));
+            have = true;
+        }
+    }
+
+    /* 4. Every command 0-15 as an event getter (maps the interface's table). */
+    {
+        char map[17] = {0};
+        for (u32 cmd = 0; cmd < 16; cmd++) map[cmd] = rc_char(probe_event_shape(cmd));
+        status_log("probe event shape,  cmd 0-15: %s", map);
+    }
+
+    /* 5. Endpoints, with the form that works. */
+    if (have) probe_endpoint(out);
+    return have;
 }
 
 int tp_init(void)
 {
-    if (!g_zlp_buf) {
-        g_zlp_buf = aligned_alloc(0x1000, 0x1000);
-        if (!g_zlp_buf) {
-            g_fail_step = "alloc zlp buffer";
-            g_last_rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-            return TP_ERROR;
-        }
+    char s[16];
+    g_fail_step = "";
+    g_last_rc = 0;
+    g_up = false;
+    g_setup_info[0] = 0;
+    g_logged_speed = 0xFFFFFFFFu;
+    g_last_raw_state = -999;
+    g_next_heartbeat = 0;
+
+    /* 1. The Switch 2 form (all speeds). Opens usb:ds through kaiHEN's SM
+     *    proxy and binds this process. */
+    usb_plan_t plan = k_switch2_plan;
+    TRY("open usb:ds", usbDsInitialize());
+    int r = setup_device(&plan, false);
+    if (r == TP_OK) { g_up = true; return TP_OK; }
+    release_objects();
+    usbDsExit();
+    if (strstr(g_fail_step, "configuration") == NULL) return r;
+
+    rc_short(s, sizeof(s), g_last_rc);
+    status_log("!! USB, Switch 2 form: %s %s", g_fail_step, s);
+
+    /* 2. Find the form this console takes, then set up again with it. */
+    usb_plan_t found;
+    if (!probe(&found)) {
+        status_log("!! USB: no configuration form worked (log above)");
+        return TP_ERROR;
     }
-    int r = init_inner();
-    if (r != TP_OK) {
-        usbDsExit();
-        g_intf = NULL;
-        g_ep_in = g_ep_out = g_ep_irq = NULL;
-        g_up = false;
+    status_log("USB: retry with cmd %u %s%s%s, usb1 %s, usb3 %s", (unsigned)found.cmd, buf_name(found.buf),
+               found.pre11 ? "+pre11" : "", found.blob ? " one-call" : "",
+               found.full ? "on" : "off", found.super ? "on" : "off");
+    TRY("open usb:ds", usbDsInitialize());
+    r = setup_device(&found, true);
+    if (r == TP_OK) {
+        g_up = true;
+        status_log("USB: setup OK");
+        return TP_OK;
     }
+    release_objects();
+    usbDsExit();
     return r;
-}
-
-static void cancel_ep(UsbDsEndpoint *ep, bool *posted)
-{
-    if (!*posted || !ep) return;
-    usbDsEndpoint_Cancel(ep);
-    if (R_SUCCEEDED(eventWait(&ep->CompletionEvent, 500000000ull)))
-        eventClear(&ep->CompletionEvent);
-    UsbDsReportData rep;
-    usbDsEndpoint_GetReportData(ep, &rep);
-    *posted = false;
-}
-
-void tp_abort(void)
-{
-    cancel_ep(g_ep_out, &g_rd_posted);
-    cancel_ep(g_ep_in, &g_wr_posted);
 }
 
 void tp_exit(void)
 {
-    if (!g_up) return;
     tp_abort();
-    usbDsExit(); /* cleanly closes endpoints, interface, and detaches device */
-    g_intf = NULL;
-    g_ep_in = g_ep_out = g_ep_irq = NULL;
+    release_objects();
+    usbDsExit();   /* disables the device, detaches from the host */
     g_up = false;
+    g_setup_info[0] = 0;
     g_logged_speed = 0xFFFFFFFFu;
 }
 
 int tp_is_configured(void)
 {
-    UsbState s = UsbState_Detached;
+    UsbState s;
     return g_up && R_SUCCEEDED(usbDsGetState(&s)) && s == UsbState_Configured;
 }
 
 static void refresh_speed(void)
 {
-    UsbDeviceSpeed sp = UsbDeviceSpeed_High;
-    Result rc = usbDsGetSpeed(&sp);
-    if (R_FAILED(rc)) {
-        g_mps = 512;
-        return;
-    }
-    if ((u32)sp >= (u32)UsbDeviceSpeed_Super) g_mps = 1024;
-    else if (sp == UsbDeviceSpeed_Full)       g_mps = 64;
-    else                                      g_mps = 512;
+    UsbDeviceSpeed sp;
+    if (R_FAILED(usbDsGetSpeed(&sp))) { g_mps = 512; return; }
+    g_mps = sp == UsbDeviceSpeed_Super ? 1024 : sp == UsbDeviceSpeed_Full ? 64 : 512;
     if ((u32)sp != g_logged_speed) {
         g_logged_speed = (u32)sp;
         status_log("USB: %s (mps=%u)",
@@ -303,92 +668,59 @@ int tp_wait_configured(uint32_t timeout_ms)
 
         UsbState st = UsbState_Detached;
         Result src = usbDsGetState(&st);
-        int cur_state = R_SUCCEEDED(src) ? (int)st : -1;
-        const uint64_t now_diag = status_now_ms();
-        if (cur_state != g_last_raw_state) {
+        int cur = R_SUCCEEDED(src) ? (int)st : -1;
+        u64 now = status_now_ms();
+        if (cur != g_last_raw_state) {
             UsbDeviceSpeed sp = 0;
             Result sprc = usbDsGetSpeed(&sp);
-            status_log("usb:ds state %d -> %d (state_rc=0x%08x speed_rc=0x%08x "
-                       "speed=%d configured=%d)",
-                       g_last_raw_state, cur_state, (unsigned)src, (unsigned)sprc,
-                       (int)sp, cur_state == (int)UsbState_Configured ? 1 : 0);
-            g_last_raw_state = cur_state;
-            g_next_heartbeat = now_diag + 5000;
-        } else if (now_diag >= g_next_heartbeat) {
+            status_log("usb:ds state %d -> %d (state_rc=0x%08x speed=%d speed_rc=0x%08x configured=%d)",
+                       g_last_raw_state, cur, (unsigned)src, (int)sp, (unsigned)sprc,
+                       cur == (int)UsbState_Configured ? 1 : 0);
+            g_last_raw_state = cur;
+            g_next_heartbeat = now + 5000;
+        } else if (now >= g_next_heartbeat) {
             UsbDeviceSpeed sp = 0;
             (void)usbDsGetSpeed(&sp);
-            status_log("usb:ds waiting raw_state=%d speed=%d mps=%u up=%d "
-                       "was_configured=%d reinit=%d",
-                       cur_state, (int)sp, (unsigned)g_mps, g_up ? 1 : 0,
-                       g_was_configured ? 1 : 0, g_reinit_count);
-            g_next_heartbeat = now_diag + 5000;
-        }
-        if (cur_state == (int)UsbState_Configured) {
-            g_was_configured = true;
-            g_detached_since_ms = 0;
-            refresh_speed();
-            return TP_OK;
-        }
-        g_logged_speed = 0xFFFFFFFFu;
-
-        /* If the host never configured us, re-open usb:ds instead of idling
-         * forever: this recovers a stuck port without unplugging the cable. */
-        if (!g_was_configured && g_boot_ms && now_diag - g_boot_ms >= 30000 &&
-            g_reinit_count < 3) {
-            g_reinit_count++;
-            status_log("usb:ds no-config for %llu ms -> re-init #%d (raw_state=%d)",
-                       (unsigned long long)(now_diag - g_boot_ms),
-                       g_reinit_count, cur_state);
-            tp_exit();
-            {
-                int rr = tp_init();
-                status_log("usb:ds re-init #%d result=%d step=%s rc=0x%08x",
-                           g_reinit_count, rr,
-                           (tp_last_step() && tp_last_step()[0]) ? tp_last_step() : "-",
-                           (unsigned)tp_last_result());
-                if (rr != TP_OK) return TP_ERROR;
-            }
-            g_boot_ms = status_now_ms();
-            g_last_raw_state = -999;
-            g_next_heartbeat = 0;
-            continue;
+            status_log("usb:ds waiting raw_state=%d speed=%d mps=%u up=%d",
+                       cur, (int)sp, (unsigned)g_mps, g_up ? 1 : 0);
+            g_next_heartbeat = now + 5000;
         }
 
-        /* Only re-register usb:ds after a genuine cable unplug (device was
-         * previously configured AND stayed continuously Detached >= 1.5s).
-         * Never tear down usb:ds during a brief host port reset while Windows
-         * xHCI / WUDFWpdMtp is enumerating USB 3.0! */
-        if (g_was_configured && cur_state == (int)UsbState_Detached) {
-            uint64_t now = status_now_ms();
-            if (g_detached_since_ms == 0) {
-                g_detached_since_ms = now;
-            } else if (now - g_detached_since_ms >= 1500) {
-                tp_exit();
-                if (tp_init() != TP_OK) return TP_ERROR;
-                continue;
-            }
-        } else {
-            g_detached_since_ms = 0;
-        }
+        if (cur == (int)UsbState_Configured) { refresh_speed(); return TP_OK; }
 
         if (timeout_ms && waited >= limit) return TP_TIMEOUT;
         Event *ev = usbDsGetStateChangeEvent();
-        if (R_SUCCEEDED(eventWait(ev, WAIT_SLICE_NS))) eventClear(ev);
+        if (ev && R_SUCCEEDED(eventWait(ev, WAIT_SLICE_NS))) eventClear(ev);
         waited += WAIT_SLICE_NS;
     }
 }
 
 uint32_t tp_max_packet(void) { return g_mps; }
 
+/* Cancels the URB on `ep` and waits (bounded) for its completion so the
+ * buffer is no longer owned by the controller when we return. */
+static void cancel_ep(UsbDsEndpoint *ep, bool *posted)
+{
+    if (!*posted || !ep) return;
+    usbDsEndpoint_Cancel(ep);
+    eventWait(&ep->CompletionEvent, 500000000ull);
+    eventClear(&ep->CompletionEvent);
+    *posted = false;
+}
+
+void tp_abort(void)
+{
+    cancel_ep(g_ep_out, &g_rd_posted);
+    cancel_ep(g_ep_in, &g_wr_posted);
+}
+
 static int post(UsbDsEndpoint *ep, const void *buf, uint32_t size, u32 *urb, bool *posted)
 {
     if (!g_up || !ep || !tp_is_configured()) return TP_DISCONNECTED;
-    void *ptr = (size == 0 && !buf) ? (void *)g_zlp_buf : (void *)buf;
-    Result rc = usbDsEndpoint_PostBufferAsync(ep, ptr, size, urb);
-    if (R_FAILED(rc)) {
-        g_last_rc = rc;
-        return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED;
-    }
+    /* usb:ds DMA needs page-aligned buffers; the cast drops const because
+     * PostBufferAsync is used for both directions. */
+    Result rc = usbDsEndpoint_PostBufferAsync(ep, (void *)buf, size, urb);
+    if (R_FAILED(rc)) { g_last_rc = rc; return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED; }
     *posted = true;
     return TP_OK;
 }
@@ -398,39 +730,28 @@ static int complete(UsbDsEndpoint *ep, u32 urb, bool *posted, uint32_t *transfer
     u64 waited = 0, limit = (u64)timeout_ms * 1000000ull;
     *transferred = 0;
     for (;;) {
-        Result wrc = eventWait(&ep->CompletionEvent, WAIT_SLICE_NS);
-        if (R_SUCCEEDED(wrc)) {
+        if (R_SUCCEEDED(eventWait(&ep->CompletionEvent, WAIT_SLICE_NS))) {
             eventClear(&ep->CompletionEvent);
+
             UsbDsReportData rep;
             u32 got = 0;
             Result rc = usbDsEndpoint_GetReportData(ep, &rep);
             if (R_SUCCEEDED(rc)) rc = usbDsParseReportData(&rep, urb, NULL, &got);
-            if (is_not_found(rc)) continue; /* stale event from an earlier URB */
+            if (rc == MAKERESULT(Module_Libnx, LibnxError_NotFound)) continue; /* stale event from an earlier URB */
             *posted = false;
-            if (R_FAILED(rc)) {
-                g_last_rc = rc;
-                return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED;
-            }
+            if (R_FAILED(rc)) { g_last_rc = rc; return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED; }
             *transferred = got;
             return TP_OK;
-        }
-        if (!is_timeout(wrc)) {
-            g_last_rc = wrc;
-            cancel_ep(ep, posted);
-            return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED;
         }
         waited += WAIT_SLICE_NS;
         int why = stopping() ? TP_STOPPED
                 : !tp_is_configured() ? TP_DISCONNECTED
                 : (timeout_ms && waited >= limit) ? TP_TIMEOUT : TP_OK;
-        if (why != TP_OK) {
-            cancel_ep(ep, posted);
-            return why;
-        }
+        if (why != TP_OK) { cancel_ep(ep, posted); return why; }
     }
 }
 
-int tp_read_begin(void *buf, uint32_t size)        { return post(g_ep_out, buf, size, &g_rd_urb, &g_rd_posted); }
-int tp_write_begin(const void *buf, uint32_t size) { return post(g_ep_in,  buf, size, &g_wr_urb, &g_wr_posted); }
-int tp_read_end(uint32_t *n, uint32_t timeout_ms)  { return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
-int tp_write_end(uint32_t *n, uint32_t timeout_ms) { return complete(g_ep_in,  g_wr_urb, &g_wr_posted, n, timeout_ms); }
+int tp_read_begin(void *buf, uint32_t size)            { return post(g_ep_out, buf, size, &g_rd_urb, &g_rd_posted); }
+int tp_write_begin(const void *buf, uint32_t size)     { return post(g_ep_in, buf, size, &g_wr_urb, &g_wr_posted); }
+int tp_read_end(uint32_t *n, uint32_t timeout_ms)      { return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
+int tp_write_end(uint32_t *n, uint32_t timeout_ms)     { return complete(g_ep_in, g_wr_urb, &g_wr_posted, n, timeout_ms); }
