@@ -38,7 +38,14 @@ static const char     *g_fail_step = "";
 static volatile int   *g_stop;
 static char            g_serial[32] = "KAIMTP3000";
 
-void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
+/* Bring-up diagnostics: every usb:ds state change is logged, and if the host
+ * never configures us we re-open usb:ds (max 3 times) instead of idling. */
+static uint64_t        g_boot_ms;
+static int             g_reinit_count;
+static int             g_last_raw_state = -999;
+static uint64_t        g_next_heartbeat;
+
+void tp_set_stop_flag(volatile int *flag) { g_stop = flag; g_reinit_count = 0; }
 
 void tp_set_serial(const char *serial)
 {
@@ -50,6 +57,21 @@ void tp_set_serial(const char *serial)
 
 u32 tp_last_result(void) { return g_last_rc; }
 const char *tp_last_step(void) { return g_fail_step; }
+
+void tp_diag(char *out, size_t size)
+{
+    if (!out || !size) return;
+    UsbState st = UsbState_Detached;
+    Result rc = usbDsGetState(&st);
+    UsbDeviceSpeed sp = 0;
+    Result sprc = usbDsGetSpeed(&sp);
+    snprintf(out, size,
+             "up=%d raw_state=%d rc=0x%08x speed=%d speed_rc=0x%08x mps=%u "
+             "configured=%d was_configured=%d reinit=%d",
+             g_up ? 1 : 0, R_SUCCEEDED(rc) ? (int)st : -1, (unsigned)rc,
+             (int)sp, (unsigned)sprc, (unsigned)g_mps,
+             tp_is_configured(), g_was_configured ? 1 : 0, g_reinit_count);
+}
 
 void tp_setup_info(char *out, size_t size)
 {
@@ -185,10 +207,17 @@ static int init_inner(void)
 
     TRY("enable usb:ds",    usbDsEnable());
     g_up = true;
+    status_log("usb:ds up vid=%04x pid=%04x intf=%u ep_in=%02x ep_out=%02x "
+               "ep_irq=%02x mps=%u zlt=off",
+               MTP_VID, MTP_PID, num, addr_in, addr_out, addr_intr,
+               (unsigned)g_mps);
     g_rd_posted = g_wr_posted = false;
     g_logged_speed = 0xFFFFFFFFu;
     g_was_configured = false;
     g_detached_since_ms = 0;
+    g_boot_ms = status_now_ms();
+    g_last_raw_state = -999;
+    g_next_heartbeat = 0;
     return TP_OK;
 }
 
@@ -273,7 +302,27 @@ int tp_wait_configured(uint32_t timeout_ms)
         if (!g_up) return TP_ERROR;
 
         UsbState st = UsbState_Detached;
-        int cur_state = R_SUCCEEDED(usbDsGetState(&st)) ? (int)st : -1;
+        Result src = usbDsGetState(&st);
+        int cur_state = R_SUCCEEDED(src) ? (int)st : -1;
+        const uint64_t now_diag = status_now_ms();
+        if (cur_state != g_last_raw_state) {
+            UsbDeviceSpeed sp = 0;
+            Result sprc = usbDsGetSpeed(&sp);
+            status_log("usb:ds state %d -> %d (state_rc=0x%08x speed_rc=0x%08x "
+                       "speed=%d configured=%d)",
+                       g_last_raw_state, cur_state, (unsigned)src, (unsigned)sprc,
+                       (int)sp, cur_state == (int)UsbState_Configured ? 1 : 0);
+            g_last_raw_state = cur_state;
+            g_next_heartbeat = now_diag + 5000;
+        } else if (now_diag >= g_next_heartbeat) {
+            UsbDeviceSpeed sp = 0;
+            (void)usbDsGetSpeed(&sp);
+            status_log("usb:ds waiting raw_state=%d speed=%d mps=%u up=%d "
+                       "was_configured=%d reinit=%d",
+                       cur_state, (int)sp, (unsigned)g_mps, g_up ? 1 : 0,
+                       g_was_configured ? 1 : 0, g_reinit_count);
+            g_next_heartbeat = now_diag + 5000;
+        }
         if (cur_state == (int)UsbState_Configured) {
             g_was_configured = true;
             g_detached_since_ms = 0;
@@ -281,6 +330,29 @@ int tp_wait_configured(uint32_t timeout_ms)
             return TP_OK;
         }
         g_logged_speed = 0xFFFFFFFFu;
+
+        /* If the host never configured us, re-open usb:ds instead of idling
+         * forever: this recovers a stuck port without unplugging the cable. */
+        if (!g_was_configured && g_boot_ms && now_diag - g_boot_ms >= 30000 &&
+            g_reinit_count < 3) {
+            g_reinit_count++;
+            status_log("usb:ds no-config for %llu ms -> re-init #%d (raw_state=%d)",
+                       (unsigned long long)(now_diag - g_boot_ms),
+                       g_reinit_count, cur_state);
+            tp_exit();
+            {
+                int rr = tp_init();
+                status_log("usb:ds re-init #%d result=%d step=%s rc=0x%08x",
+                           g_reinit_count, rr,
+                           (tp_last_step() && tp_last_step()[0]) ? tp_last_step() : "-",
+                           (unsigned)tp_last_result());
+                if (rr != TP_OK) return TP_ERROR;
+            }
+            g_boot_ms = status_now_ms();
+            g_last_raw_state = -999;
+            g_next_heartbeat = 0;
+            continue;
+        }
 
         /* Only re-register usb:ds after a genuine cable unplug (device was
          * previously configured AND stayed continuously Detached >= 1.5s).

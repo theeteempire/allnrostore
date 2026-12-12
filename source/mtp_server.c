@@ -131,7 +131,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.26";
+    g_cfg.version = "4.4.27";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
@@ -185,6 +185,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
         char setup_info[256];
         tp_setup_info(setup_info, sizeof(setup_info));
         usb_log("setup: %s", setup_info);
+        usb_log("root=%s thread=prio-0x2B stack-0x20000", g_root);
     }
     status_log("USB device ready, waiting for the PC");
 

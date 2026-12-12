@@ -1333,6 +1333,8 @@ static void on_disconnect(void)
 bool mtp_init(const mtp_config_t *cfg)
 {
     g_cfg = *cfg;
+    status_log("mtp_init: root=%s ver=%s serial=%s bufsz=%u",
+               cfg->root_path, cfg->version, cfg->serial, (unsigned)BUF_SZ);
     g_buf[0] = aligned_alloc(0x1000, BUF_SZ);
     g_buf[1] = aligned_alloc(0x1000, BUF_SZ);
     g_cmd    = aligned_alloc(0x1000, CMD_BUF_SZ);
@@ -1353,6 +1355,8 @@ void mtp_exit(void)
 void mtp_run(void)
 {
     bool connected = false;
+    int cmd_logged = 0;
+    status_log("mtp_run enter");
     status_set_state(ST_WAITING_CABLE);
 
     while (!stop_requested()) {
@@ -1387,6 +1391,12 @@ void mtp_run(void)
         if (rq.np > 5) rq.np = 5;
         for (int i = 0; i < rq.np; i++) rq.p[i] = rd32(g_cmd + 12 + 4 * i);
 
+        if (cmd_logged < 100) {
+            cmd_logged++;
+            status_log("cmd code=0x%04x tid=%u np=%d len=%u",
+                       (unsigned)rq.code, (unsigned)rq.tid, rq.np, (unsigned)clen);
+        }
+
         resp_t rs;
         memset(&rs, 0, sizeof(rs));
         op_fn fn = lookup_op(rq.code);
@@ -1401,17 +1411,23 @@ void mtp_run(void)
             r = fn(&rq, &rs);
         }
 
-        if (r == TP_OK) r = send_response(&rq, &rs);
+        if (r == TP_OK) {
+            r = send_response(&rq, &rs);
+            if (cmd_logged <= 100)
+                status_log("rsp code=0x%04x tid=%u transport=%d",
+                           (unsigned)rs.code, (unsigned)rq.tid, r);
+        }
 
         if (r == TP_STOPPED) break;
         if (r == TP_DISCONNECTED) { connected = false; on_disconnect(); continue; }
         if (r != TP_OK) {
             /* Stalled or garbled phase: the host has most likely cancelled.
              * Flush our side and wait for its next command. */
+            status_log("usb error r=%d, aborting and resyncing", r);
             tp_abort();
-            status_log("Transfer aborted by host (resync)");
             if (g_session_open) status_set_state(ST_SESSION);
         }
     }
     if (g_session_open) close_session();
+    status_log("mtp_run exit");
 }

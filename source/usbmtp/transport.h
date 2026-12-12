@@ -58,6 +58,7 @@ void     tp_set_serial(const char *serial);   /* call before tp_init */
 uint32_t tp_last_result(void);                /* libnx Result of the last failure */
 const char *tp_last_step(void);               /* setup step that failed ("" if none) */
 void     tp_setup_info(char *out, size_t size); /* last successful descriptor plan */
+void     tp_diag(char *out, size_t size);       /* raw usb:ds state for logging    */
 #endif
 
 /* Convenience synchronous wrappers. */
