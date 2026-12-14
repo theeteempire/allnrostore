@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <switch.h>
 
 #include "transport.h"
 #include "shared_file.h"
@@ -438,8 +439,15 @@ void vendor_srv_run(volatile int *stop)
         uint16_t code = 0;
         int np = 0;
         uint32_t clen = 0;
+        if (!tp_is_configured()) {
+            svcSleepThread(50ull * 1000ull * 1000ull);
+            continue;
+        }
         int r = read_command(&tid, &code, params, &np, &clen);
-        if (r == TP_TIMEOUT) continue;
+        if (r == TP_TIMEOUT || r == TP_DISCONNECTED) {
+            svcSleepThread(20ull * 1000ull * 1000ull);
+            continue;
+        }
         if (r != TP_OK) { status_log("USB vendor: read stopped (%d)", r); break; }
 
         bool handled = false;
