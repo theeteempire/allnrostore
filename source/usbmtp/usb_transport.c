@@ -41,8 +41,14 @@ static u16 g_pid = MTP_PID;    /* 201d = MTP identity, 201e = WinUSB/turbo ident
 
 static UsbDsInterface g_intf_obj;
 static UsbDsEndpoint g_ep_obj[3];
+/* Second interface: vendor class, bulk in/out, for the fast data channel. */
+static UsbDsInterface g_intf_v_obj;
+static UsbDsEndpoint g_ep_v_obj[2];
+static bool g_vendor_ok;
 static UsbDsInterface *g_intf;
 static UsbDsEndpoint *g_ep_in, *g_ep_out, *g_ep_irq;
+static UsbDsInterface *g_intf_v;
+static UsbDsEndpoint *g_v_in, *g_v_out;
 static u8 *g_zlp_buf;
 static bool g_up;
 static bool g_rd_posted, g_wr_posted;
@@ -186,6 +192,26 @@ static Result register_endpoint(UsbDsEndpoint *ep, u8 address, bool *event_step)
     return rc;
 }
 
+/* Same as register_endpoint() but against a chosen interface. */
+static Result register_endpoint_on(UsbDsInterface *intf, UsbDsEndpoint *ep,
+                                   u8 address, bool *event_step)
+{
+    *event_step = false;
+    memset(ep, 0, sizeof(*ep));
+    serviceAssumeDomain(&intf->s);
+    Result rc = serviceDispatchIn(&intf->s, 0, address, .out_num_objects = 1,
+                                  .out_objects = &ep->s);
+    if (R_FAILED(rc)) return rc;
+    ep->initialized = true;
+    *event_step = true;
+    Handle h = INVALID_HANDLE;
+    serviceAssumeDomain(&ep->s);
+    rc = serviceDispatch(&ep->s, 2, .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+                         .out_handles = &h);
+    if (R_SUCCEEDED(rc)) eventLoadRemote(&ep->CompletionEvent, h, false);
+    return rc;
+}
+
 /* Closes the endpoint and interface objects. Must run before usbDsExit(),
  * which closes the session they live in. Harmless after usb:ds has already
  * closed the session itself. */
@@ -213,6 +239,23 @@ static void release_objects(void)
         serviceClose(&g_intf_obj.s);
         g_intf_obj.initialized = false;
     }
+    for (int i = 0; i < 2; i++) {
+        UsbDsEndpoint *ep = &g_ep_v_obj[i];
+        if (!ep->initialized) continue;
+        usbDsEndpoint_Cancel(ep);
+        eventClose(&ep->CompletionEvent);
+        serviceAssumeDomain(&ep->s);
+        serviceClose(&ep->s);
+        ep->initialized = false;
+    }
+    if (g_intf_v_obj.initialized) {
+        serviceAssumeDomain(&g_intf_v_obj.s);
+        serviceClose(&g_intf_v_obj.s);
+        g_intf_v_obj.initialized = false;
+    }
+    g_intf_v = NULL;
+    g_v_in = g_v_out = NULL;
+    g_vendor_ok = false;
     g_intf = NULL;
     g_ep_in = g_ep_out = g_ep_irq = NULL;
     g_rd_posted = g_wr_posted = false;
@@ -323,6 +366,92 @@ static Result append_config(const usb_plan_t *p, UsbDeviceSpeed speed, mtp_descs
     return 0;
 }
 
+typedef struct {
+    struct usb_interface_descriptor intf;
+    struct usb_endpoint_descriptor  in, out;
+} vendor_descs_t;
+
+/* Vendor interface: class 0xFF, two bulk endpoints, no interrupt endpoint.
+ * Windows binds a separate driver to this interface only, so the Still Image
+ * (MTP) interface keeps its own driver and Explorer keeps working. */
+static void fill_descs_vendor(vendor_descs_t *d, u8 slot, u8 iInterface)
+{
+    *d = (vendor_descs_t){
+        .intf = {
+            .bLength            = USB_DT_INTERFACE_SIZE,
+            .bDescriptorType    = USB_DT_INTERFACE,
+            .bInterfaceNumber   = slot,
+            .bNumEndpoints      = 2,
+            .bInterfaceClass    = 0xFF, /* vendor specific */
+            .bInterfaceSubClass = 0x00,
+            .bInterfaceProtocol = 0x00,
+            .iInterface         = iInterface,
+        },
+        .in = {
+            .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+            .bEndpointAddress = USB_ENDPOINT_IN + 3,
+            .bmAttributes = USB_TRANSFER_TYPE_BULK,
+        },
+        .out = {
+            .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+            .bEndpointAddress = USB_ENDPOINT_OUT + 3,
+            .bmAttributes = USB_TRANSFER_TYPE_BULK,
+        },
+    };
+}
+
+static void append_config_vendor(const usb_plan_t *p, UsbDeviceSpeed speed,
+                                 vendor_descs_t *d, u16 bulk_mps)
+{
+    const bool ss = speed == UsbDeviceSpeed_Super;
+    d->in.wMaxPacketSize = d->out.wMaxPacketSize = bulk_mps;
+    UsbDsInterface *saved = g_intf;
+    g_intf = g_intf_v;
+    append_raw(p, speed, &d->intf, USB_DT_INTERFACE_SIZE);
+    append_raw(p, speed, &d->in, USB_DT_ENDPOINT_SIZE);
+    if (ss) append_raw(p, speed, &k_comp_bulk, USB_DT_SS_ENDPOINT_COMPANION_SIZE);
+    append_raw(p, speed, &d->out, USB_DT_ENDPOINT_SIZE);
+    if (ss) append_raw(p, speed, &k_comp_bulk, USB_DT_SS_ENDPOINT_COMPANION_SIZE);
+    g_intf = saved;
+}
+
+/* Registers the vendor interface on the next free slot. Returns false (and
+ * leaves MTP untouched) when the console refuses it. */
+static bool setup_vendor_interface(const usb_plan_t *p, u8 first_slot)
+{
+    static const u16 langs[] = { 0x0409 };
+    Service *ds = usbDsGetServiceSession();
+    u8 slot = first_slot;
+    Result rc = 0;
+    for (; slot < MAX_INTERFACE_SLOTS; slot++) {
+        memset(&g_intf_v_obj, 0, sizeof(g_intf_v_obj));
+        serviceAssumeDomain(ds);
+        rc = serviceDispatchIn(ds, 1, slot, .out_num_objects = 1,
+                               .out_objects = &g_intf_v_obj.s);
+        if (R_SUCCEEDED(rc)) break;
+    }
+    if (R_FAILED(rc)) return false;
+    g_intf_v_obj.initialized = true;
+    g_intf_v_obj.interface_index = slot;
+    g_intf_v = &g_intf_v_obj;
+
+    (void)langs;
+    u8 iInterface = 0;
+    usbDsAddUsbStringDescriptor(&iInterface, "Data");
+    vendor_descs_t d;
+    fill_descs_vendor(&d, slot, iInterface);
+    if (p->full)  append_config_vendor(p, UsbDeviceSpeed_Full, &d, 0x40);
+    append_config_vendor(p, UsbDeviceSpeed_High, &d, 0x200);
+    if (p->super) append_config_vendor(p, UsbDeviceSpeed_Super, &d, 0x400);
+
+    bool ev = false;
+    if (R_FAILED(register_endpoint_on(g_intf_v, &g_ep_v_obj[0], d.in.bEndpointAddress, &ev))) return false;
+    g_v_in = &g_ep_v_obj[0];
+    if (R_FAILED(register_endpoint_on(g_intf_v, &g_ep_v_obj[1], d.out.bEndpointAddress, &ev))) return false;
+    g_v_out = &g_ep_v_obj[1];
+    return true;
+}
+
 static void fill_device_descriptor(struct usb_device_descriptor *dev, u8 iManufacturer, u8 iProduct, u8 iSerial)
 {
     *dev = (struct usb_device_descriptor){
@@ -401,6 +530,11 @@ static int setup_device(usb_plan_t *p, bool quiet)
     rc = register_endpoint(&g_ep_obj[2], d.irq.bEndpointAddress, &ev);
     TRY(ev ? "interrupt endpoint event" : "register interrupt endpoint", rc);
     g_ep_irq = &g_ep_obj[2];
+    /* Optional: vendor interface for the fast data channel. Failure here is
+     * not fatal: MTP keeps working exactly as before. */
+    g_vendor_ok = setup_vendor_interface(p, (u8)(g_intf->interface_index + 1));
+    status_log(g_vendor_ok ? "USB: composite MTP + vendor interface ready"
+                           : "USB: vendor interface refused, MTP only");
     TRY("enable device", usbDsEnable());
 
     g_plan_cmd = p->cmd;
