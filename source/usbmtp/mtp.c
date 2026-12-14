@@ -159,7 +159,7 @@ static const uint16_t k_ops[] = {
     OP_GetDevicePropDesc, OP_GetDevicePropValue, OP_SetDevicePropValue,
     OP_MoveObject, OP_CopyObject, OP_GetPartialObject,
     OP_GetObjectPropsSupported, OP_GetObjectPropDesc, OP_GetObjectPropValue,
-    OP_SetObjectPropValue, OP_GetObjectPropList, OP_SendObjectPropList,
+    OP_SetObjectPropValue, OP_GetObjectPropList,
     OP_GetObjectReferences, OP_SetObjectReferences,
     OP_AndroidGetPartialObject64, OP_AndroidSendPartialObject,
     OP_AndroidTruncateObject, OP_AndroidBeginEditObject, OP_AndroidEndEditObject,
