@@ -528,8 +528,11 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
      * enough to learn the length without risking an over-read. */
     uint32_t post = 0;
     if (!carry) {
+        /* When the size is unknown (>4 GiB) the host streams a large chunk at
+         * once, so posting a single 1 KiB packet makes usb:ds refuse the URB
+         * (observed: r=-4 right after posts=1 last=1024). Post a full buffer. */
         post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
-             : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
+             : g_buf_sz;
         if ((r = tp_read_begin(g_buf[cur], post))) {
             if (track) status_log("!! rx: post %u failed r=%d (before any data)", post, r);
             return r;
