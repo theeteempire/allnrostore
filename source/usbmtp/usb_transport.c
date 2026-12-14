@@ -53,6 +53,10 @@ static u8 *g_zlp_buf;
 static bool g_up;
 static bool g_rd_posted, g_wr_posted;
 static u32 g_rd_urb, g_wr_urb;
+/* Vendor channel (interface 1): its own endpoints and urb state. */
+static bool g_v_rd_posted, g_v_wr_posted;
+static u32 g_v_rd_urb, g_v_wr_urb;
+static u32 g_v_mps = 512;
 static u32 g_mps = 512;
 static u32 g_logged_speed = 0xFFFFFFFFu;
 static Result g_last_rc;
@@ -1084,3 +1088,18 @@ int tp_read_begin(void *buf, uint32_t size)        { g_io_step = "read_begin"; r
 int tp_write_begin(const void *buf, uint32_t size) { g_io_step = "write_begin"; return post(g_ep_in,  buf, size, &g_wr_urb, &g_wr_posted); }
 int tp_read_end(uint32_t *n, uint32_t timeout_ms)  { g_io_step = "read_end"; return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
 int tp_write_end(uint32_t *n, uint32_t timeout_ms) { g_io_step = "write_end"; return complete(g_ep_in,  g_wr_urb, &g_wr_posted, n, timeout_ms); }
+
+/* ---- vendor channel (interface 1) ----------------------------------------
+ * Served by its own thread. Separate endpoints and separate posted/urb state,
+ * so it can run while the MTP responder is blocked inside a transfer. */
+bool tp_vendor_ready(void) { return g_v_in != NULL && g_v_out != NULL; }
+uint32_t tp_vendor_mps(void) { return g_v_mps; }
+
+int tp_vendor_read_begin(void *buf, uint32_t size)
+{ g_io_step = "v_read_begin"; return post(g_v_out, buf, size, &g_v_rd_urb, &g_v_rd_posted); }
+int tp_vendor_read_end(uint32_t *n, uint32_t timeout_ms)
+{ g_io_step = "v_read_end"; return complete(g_v_out, g_v_rd_urb, &g_v_rd_posted, n, timeout_ms); }
+int tp_vendor_write_begin(const void *buf, uint32_t size)
+{ g_io_step = "v_write_begin"; return post(g_v_in, buf, size, &g_v_wr_urb, &g_v_wr_posted); }
+int tp_vendor_write_end(uint32_t *n, uint32_t timeout_ms)
+{ g_io_step = "v_write_end"; return complete(g_v_in, g_v_wr_urb, &g_v_wr_posted, n, timeout_ms); }

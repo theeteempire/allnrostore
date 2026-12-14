@@ -22,6 +22,8 @@
 #include <switch.h>
 
 #include "usbmtp/mtp.h"
+#include "usbmtp/vendor_srv.h"
+#include "usbmtp/transport.h"
 #include "usbmtp/status.h"
 #include "usbmtp/transport.h"
 
@@ -29,6 +31,8 @@
 #define USB_LOG_LIMIT (192 * 1024)
 
 static volatile int g_stop;
+static Thread g_vendor_thread;
+static bool g_vendor_live;
 static Thread g_worker;
 static bool g_thread_live;
 static bool g_initialized;   // mtp_init + tp_init succeeded
@@ -98,6 +102,11 @@ static void read_serial(char* out, size_t size) {
     /* Fixed ASCII serial, matching the working NS2xUSBDirect binary
      * (NS2USBDIRECT001) pattern instead of the console serial. */
     copy_string(out, size, "ALLNROSTORE001");
+}
+
+static void vendor_main(void* arg) {
+    (void)arg;
+    vendor_srv_run(&g_stop);
 }
 
 static void worker_main(void* arg) {
@@ -210,6 +219,17 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
         return -1;
     }
 
+    if (tp_vendor_ready()) {
+        if (R_SUCCEEDED(threadCreate(&g_vendor_thread, vendor_main, NULL, NULL, 0x20000, 0x2B, -2)) &&
+            R_SUCCEEDED(threadStart(&g_vendor_thread))) {
+            g_vendor_live = true;
+            usb_log("vendor interface: responder thread started");
+        } else {
+            usb_log("vendor interface: responder thread failed");
+        }
+    } else {
+        usb_log("vendor interface: not present, MTP only");
+    }
     g_thread_live = true;
     g_initialized = true;
     g_running = true;
@@ -222,6 +242,11 @@ void mtp_server_stop(void) {
         return;
     }
     g_stop = 1;
+    if (g_vendor_live) {
+        threadWaitForExit(&g_vendor_thread);
+        threadClose(&g_vendor_thread);
+        g_vendor_live = false;
+    }
     if (g_thread_live) {
         usb_log("stopping worker");
         threadWaitForExit(&g_worker);

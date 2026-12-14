@@ -43,6 +43,14 @@ int      tp_is_configured(void);
 /* Bulk max packet size of the current connection (512 HS, 1024 SS). */
 uint32_t tp_max_packet(void);
 
+/* Vendor channel (interface 1): false when the console refused interface 1. */
+bool     tp_vendor_ready(void);
+uint32_t tp_vendor_mps(void);
+int      tp_vendor_read_begin(void *buf, uint32_t size);
+int      tp_vendor_read_end(uint32_t *transferred, uint32_t timeout_ms);
+int      tp_vendor_write_begin(const void *buf, uint32_t size);
+int      tp_vendor_write_end(uint32_t *transferred, uint32_t timeout_ms);
+
 int      tp_read_begin(void *buf, uint32_t size);
 int      tp_read_end(uint32_t *transferred, uint32_t timeout_ms);
 int      tp_write_begin(const void *buf, uint32_t size);
