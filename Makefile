@@ -14,9 +14,9 @@ BUILD		:=	build
 SOURCES		:=	source source/usbmtp
 DATA		:=	assets
 INCLUDES	:=	include
-APP_TITLE	:=	All NRO Store 4.4.50
+APP_TITLE	:=	All NRO Store 4.4.51
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.50
+APP_VERSION	:=	4.4.51
 
 #---------------------------------------------------------------------------------
 # options for code generation
