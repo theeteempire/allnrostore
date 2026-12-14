@@ -1,4 +1,4 @@
-/*
+﻿/*
  * OunceMTP - USB file transfer for Switch 2 homebrew
  * SPDX-License-Identifier: ISC
  *
@@ -53,7 +53,7 @@ void     tp_abort(void);
 
 #ifdef __SWITCH__
 /* Console-only extras (usb_transport.c). */
-void     tp_set_stop_flag(volatile int *flag);
+void     tp_set_stop_flag(volatile int *flag);`r`nvoid     tp_set_pid(uint16_t pid);`r`nuint16_t tp_get_pid(void);
 void     tp_set_serial(const char *serial);   /* call before tp_init */
 uint32_t tp_last_result(void);                /* libnx Result of the last failure */
 const char *tp_last_step(void);               /* setup step that failed ("" if none) */
