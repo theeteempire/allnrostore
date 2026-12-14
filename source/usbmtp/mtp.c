@@ -1,10 +1,10 @@
-﻿/*
- * Kai-MTP - MTP responder (portable C, no libnx dependency).
+/*
+ * OunceMTP - MTP responder (portable C, no libnx dependency).
  * SPDX-License-Identifier: ISC
  *
  * Implements the device side of MTP 1.0 over the USB "Still Image" bulk-only
- * transport (PIMA 15740 + MTP 1.1 spec), plus the Android edit extensions
- * that libmtp/gvfs use for random-access writes. One storage is exposed:
+ * transport (PIMA 15740 + MTP 1.1 spec), plus Android 64-bit partial reads.
+ * Uploads are staged instead of edited in place. One storage is exposed:
  * the SD card root.
  *
  * Transaction shape (all little-endian):
@@ -24,7 +24,6 @@
 #include "transport.h"
 #include "objdb.h"
 #include "dataset.h"
-#include "shared_file.h"
 #include "status.h"
 
 #include <errno.h>
@@ -33,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -68,25 +68,10 @@ enum {
     OP_GetObjectPropValue       = 0x9803,
     OP_SetObjectPropValue       = 0x9804,
     OP_GetObjectPropList        = 0x9805,
-    OP_SendObjectPropList       = 0x9808,
     OP_GetObjectReferences      = 0x9810,
     OP_SetObjectReferences      = 0x9811,
     OP_AndroidGetPartialObject64 = 0x95C1,
     OP_AndroidSendPartialObject  = 0x95C2,
-    OP_AndroidTruncateObject     = 0x95C3,
-    OP_AndroidBeginEditObject    = 0x95C4,
-    OP_AndroidEndEditObject      = 0x95C5,
-    /* Kai-MTP Hybrid & Solo-USB Turbo vendor opcodes */
-    OP_TurboWriteChunk           = 0x9F01,
-    OP_TurboReadChunk            = 0x9F02,
-    OP_TurboSetPath              = 0x9F03,
-    OP_TurboOpen                 = 0x9F04,
-    OP_TurboCommit               = 0x9F05,
-    OP_TurboList                 = 0x9F06,
-    OP_TurboInfo                 = 0x9F07,
-    OP_TurboMkdir                = 0x9F08,
-    OP_TurboDelete               = 0x9F09,
-    OP_TurboAbort                = 0x9F0A,
 };
 
 enum {
@@ -142,14 +127,15 @@ enum {
 #define STORAGE_ID      0x00010001u
 #define ALL_HANDLES     0xFFFFFFFFu
 #define LEN_UNKNOWN     UINT64_MAX
-#ifdef __SWITCH__
-#define BUF_SZ_MAX      (8u << 20)   /* 8 MiB USB 3.0 SuperSpeed ping-pong DMA buffers */
-#else
-#define BUF_SZ_MAX      (1u << 20)
+#ifndef NS2USB_BUFFER_MIB
+#define NS2USB_BUFFER_MIB 1
 #endif
-#define ALIGN_BLK       (1u << 20)   /* 1 MiB: fewer, larger fsFileWrite calls -> higher sustained MB/s */
+#if NS2USB_BUFFER_MIB != 1 && NS2USB_BUFFER_MIB != 2 && NS2USB_BUFFER_MIB != 4
+#error NS2USB_BUFFER_MIB must be 1, 2 or 4
+#endif
+#define BUF_SZ          (NS2USB_BUFFER_MIB * (1u << 20))
 #define CMD_BUF_SZ      0x1000u
-#define XFER_TIMEOUT_MS 60000u
+#define XFER_TIMEOUT_MS 20000u
 #define DATASET_CAP     (16u << 20)
 
 static const uint16_t k_ops[] = {
@@ -159,13 +145,9 @@ static const uint16_t k_ops[] = {
     OP_GetDevicePropDesc, OP_GetDevicePropValue, OP_SetDevicePropValue,
     OP_MoveObject, OP_CopyObject, OP_GetPartialObject,
     OP_GetObjectPropsSupported, OP_GetObjectPropDesc, OP_GetObjectPropValue,
-    OP_SetObjectPropValue, OP_GetObjectPropList, OP_SendObjectPropList,
-    OP_GetObjectReferences, OP_SetObjectReferences,
-    OP_AndroidGetPartialObject64, OP_AndroidSendPartialObject,
-    OP_AndroidTruncateObject, OP_AndroidBeginEditObject, OP_AndroidEndEditObject,
-    OP_TurboWriteChunk, OP_TurboReadChunk, OP_TurboSetPath, OP_TurboOpen,
-    OP_TurboCommit, OP_TurboList, OP_TurboInfo, OP_TurboMkdir, OP_TurboDelete,
-    OP_TurboAbort,
+    OP_SetObjectPropValue, OP_GetObjectPropList, OP_GetObjectReferences,
+    OP_SetObjectReferences,
+    OP_AndroidGetPartialObject64,
 };
 
 static const uint16_t k_props[] = {
@@ -196,8 +178,6 @@ typedef struct {
 
 static mtp_config_t g_cfg;
 static uint8_t     *g_buf[2];
-static uint32_t     g_buf_sz = (1u << 20);
-static uint8_t     *g_align_buf;
 static uint8_t     *g_cmd;
 static uint8_t     *g_resp;
 static dbuf_t       g_db;
@@ -209,15 +189,6 @@ static uint32_t g_session_id;
 static bool     g_pend_valid;
 static uint32_t g_pend_handle;
 static uint64_t g_pend_size;
-
-/* Windows sends the SendObject command packet and the first bytes of the
- * following data phase (container header, sometimes payload already) in one
- * bulk transfer. A command is at most 12+5*4 = 32 bytes, so anything beyond
- * that is data-phase content and must not be thrown away: the old code read
- * 1024 bytes, parsed 32, and silently dropped the container header, which is
- * why every >4 GiB copy died before a single payload byte was stored. */
-static uint8_t  g_carry[2048];
-static uint32_t g_carry_len;
 
 static bool stop_requested(void) { return g_cfg.stop && *g_cfg.stop; }
 
@@ -268,11 +239,12 @@ static uint32_t parent_to_mtp(uint32_t internal)
 }
 
 /* Recursive delete. Returns 0 on full success. */
-static int rm_rf(const char *path)
+static int rm_rf_depth(const char *path, unsigned depth)
 {
+    if (depth >= 64 || stop_requested()) return -1;
     struct stat st;
-    if (stat(path, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return S_ISREG(st.st_mode) ? unlink(path) : -1;
 
     DIR *d = opendir(path);
     if (!d) return -1;
@@ -282,8 +254,9 @@ static int rm_rf(const char *path)
     if (!child) { closedir(d); return -1; }
     while ((e = readdir(d)) != NULL) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(child, OBJ_PATH_MAX, "%s/%s", path, e->d_name);
-        if (rm_rf(child) != 0) rc = -1;
+        if (!strncasecmp(e->d_name, ".ns2usb-", 8)) { rc = -1; continue; }
+        int n = snprintf(child, OBJ_PATH_MAX, "%s/%s", path, e->d_name);
+        if (n < 0 || n >= OBJ_PATH_MAX || rm_rf_depth(child, depth + 1) != 0) rc = -1;
     }
     closedir(d);
     free(child);
@@ -291,17 +264,19 @@ static int rm_rf(const char *path)
     return rc;
 }
 
+static int rm_rf(const char *path) { return rm_rf_depth(path, 0); }
+
 static uint64_t g_copy_done;
 
 static int copy_file(const char *src, const char *dst)
 {
     int in = open(src, O_RDONLY);
     if (in < 0) return -1;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (out < 0) { close(in); return -1; }
     int rc = 0;
     for (;;) {
-        ssize_t n = read(in, g_buf[0], g_buf_sz);
+        ssize_t n = read(in, g_buf[0], BUF_SZ);
         if (n < 0) { rc = -1; break; }
         if (n == 0) break;
         if (write(out, g_buf[0], (size_t)n) != n) { rc = -1; break; }
@@ -315,12 +290,13 @@ static int copy_file(const char *src, const char *dst)
     return rc;
 }
 
-static int copy_tree(const char *src, const char *dst)
+static int copy_tree_depth(const char *src, const char *dst, unsigned depth)
 {
+    if (depth >= 64 || stop_requested()) return -1;
     struct stat st;
-    if (stat(src, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode)) return copy_file(src, dst);
-    if (mkdir(dst, 0777) != 0 && errno != EEXIST) return -1;
+    if (lstat(src, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return S_ISREG(st.st_mode) ? copy_file(src, dst) : -1;
+    if (mkdir(dst, 0777) != 0) return -1;
     DIR *d = opendir(src);
     if (!d) return -1;
     int rc = 0;
@@ -328,15 +304,18 @@ static int copy_tree(const char *src, const char *dst)
     struct dirent *e;
     while (a && b && (e = readdir(d)) != NULL) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(a, OBJ_PATH_MAX, "%s/%s", src, e->d_name);
-        snprintf(b, OBJ_PATH_MAX, "%s/%s", dst, e->d_name);
-        if (copy_tree(a, b) != 0) { rc = -1; break; }
+        if (!strncasecmp(e->d_name, ".ns2usb-", 8)) { rc = -1; break; }
+        int na = snprintf(a, OBJ_PATH_MAX, "%s/%s", src, e->d_name);
+        int nb = snprintf(b, OBJ_PATH_MAX, "%s/%s", dst, e->d_name);
+        if (na < 0 || nb < 0 || na >= OBJ_PATH_MAX || nb >= OBJ_PATH_MAX || copy_tree_depth(a, b, depth + 1) != 0) { rc = -1; break; }
     }
     if (!a || !b) rc = -1;
     free(a); free(b);
     closedir(d);
     return rc;
 }
+
+static int copy_tree(const char *src, const char *dst) { return copy_tree_depth(src, dst, 0); }
 
 /* ---- data phase: device -> host ---------------------------------------- */
 
@@ -373,7 +352,7 @@ static int tx_stream(const req_t *rq, uint64_t payload, src_fn src, void *ctx,
             off = 12;
             first = false;
         }
-        uint32_t want = (uint32_t)((remaining < g_buf_sz - off) ? remaining : g_buf_sz - off);
+        uint32_t want = (uint32_t)((remaining < BUF_SZ - off) ? remaining : BUF_SZ - off);
         if (want) {
             if (*src_failed || src(ctx, b + off, want) < 0) {
                 *src_failed = true;
@@ -421,54 +400,15 @@ static int send_dataset(const req_t *rq, const dbuf_t *db)
     return tx_stream(rq, db->len, mem_src, &m, &failed, false);
 }
 
-typedef struct {
-    int      fd;
-    uint32_t pos;
-    uint32_t len;
-} filesrc_t;
-
-static int read_all(int fd, uint8_t *dst, uint32_t want)
-{
-    while (want) {
-        ssize_t n = read(fd, dst, want);
-        if (n <= 0) return -1;      /* file shrank under us or I/O error */
-        dst += n;
-        want -= (uint32_t)n;
-    }
-    return 0;
-}
-
-/* Keeps SD card reads aligned to ALIGN_BLK (64 KiB) despite the 12-byte MTP
- * container header at the start of the first USB buffer. */
+typedef struct { int fd; } filesrc_t;
 static int file_src(void *ctx, uint8_t *dst, uint32_t want)
 {
     filesrc_t *f = ctx;
-    if (f->pos < f->len) {
-        uint32_t avail = f->len - f->pos;
-        uint32_t take = want < avail ? want : avail;
-        memcpy(dst, g_align_buf + f->pos, take);
-        f->pos += take;
-        dst += take;
-        want -= take;
-    }
-    if (!want) return 0;
-
-    uint32_t whole = want & ~(ALIGN_BLK - 1u);
-    if (whole) {
-        if (read_all(f->fd, dst, whole) < 0) return -1;
-        dst += whole;
-        want -= whole;
-    }
-    if (want) {
-        f->pos = 0;
-        f->len = 0;
-        while (f->len < want) {
-            ssize_t n = read(f->fd, g_align_buf + f->len, ALIGN_BLK - f->len);
-            if (n <= 0) return -1;
-            f->len += (uint32_t)n;
-        }
-        memcpy(dst, g_align_buf, want);
-        f->pos = want;
+    while (want) {
+        ssize_t n = read(f->fd, dst, want);
+        if (n <= 0) return -1;      /* file shrank under us or I/O error */
+        dst += n;
+        want -= (uint32_t)n;
     }
     return 0;
 }
@@ -479,10 +419,6 @@ typedef int (*sink_fn)(void *ctx, const uint8_t *data, uint32_t n);
 
 typedef struct {
     uint64_t got;        /* payload bytes received             */
-    uint64_t expected;   /* phase length once the header is in */
-    uint32_t last_n;     /* bytes in the last completed read   */
-    uint32_t last_post;  /* size that read was posted with     */
-    uint32_t posts;      /* completed reads                    */
     bool     complete;   /* got == length announced by header   */
     bool     sink_failed;
 } rx_result_t;
@@ -506,65 +442,24 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
     int cur = 0, r;
 
     memset(res, 0, sizeof(*res));
-    res->expected = LEN_UNKNOWN;
-
-    /* Progress instrumentation: the console log is the only view we have into
-     * a stalled >4 GiB copy from a PC, so report rate and where the time goes. */
-    uint64_t t0 = status_now_ms(), t_sink = 0, next_report = 256ull << 20;
-    bool hdr_logged = false;
-
-    /* Data that arrived glued to the command packet is the start of this
-     * phase; serve it before touching the endpoint. */
-    uint32_t carry = g_carry_len;
-    g_carry_len = 0;
-    if (carry > sizeof(g_carry)) carry = sizeof(g_carry);
-    if (carry) {
-        memcpy(g_buf[cur], g_carry, carry);
-        if (track) status_log("rx: %u bytes arrived with the command (data phase already started)",
-                              (unsigned)carry);
-    }
 
     /* First read: exact size if we know it; otherwise one packet, which is
      * enough to learn the length without risking an over-read. */
-    uint32_t post = 0;
-    if (!carry) {
-        post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
-             : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
-        if ((r = tp_read_begin(g_buf[cur], post))) {
-            if (track) status_log("!! rx: post %u failed r=%d (before any data)", post, r);
-            return r;
-        }
-    }
+    uint32_t post = (hint != LEN_UNKNOWN && hint + 12 < BUF_SZ) ? round_up((uint32_t)hint + 12, mps)
+                  : (hint != LEN_UNKNOWN ? BUF_SZ : mps);
+    if ((r = tp_read_begin(g_buf[cur], post))) return r;
 
     for (;;) {
         uint32_t n;
-        bool from_carry = false;
-        if (carry) {
-            n = carry;
-            carry = 0;
-            from_carry = true;
-        } else if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) {
-            if (track) {
-                status_log("!! rx: read failed r=%d after %llu MiB (%u posts, last %u/%u)",
-                           r, (unsigned long long)(res->got >> 20),
-                           (unsigned)res->posts, (unsigned)res->last_n, (unsigned)post);
-            }
-            return r;
-        }
-        res->last_n = n;
-        res->last_post = post;
-        res->posts++;
-        const bool short_pkt = !from_carry && n < post;
+        if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) return r;
+        const bool short_pkt = n < post;
         uint8_t *b = g_buf[cur];
         uint32_t pos = 0;
         bool header_only = false;
 
         if (hdr_have < 12) {
             if (n == 0 && hdr_have == 0) {           /* stray ZLP: ignore */
-                if ((r = tp_read_begin(b, post))) {
-                    if (track) status_log("!! rx: re-post after ZLP failed r=%d", r);
-                    return r;
-                }
+                if ((r = tp_read_begin(b, post))) return r;
                 continue;
             }
             uint32_t take = 12 - hdr_have < n ? 12 - hdr_have : n;
@@ -577,21 +472,8 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                 if (len != 0xFFFFFFFFu) {
                     if (len < 12) return TP_ERROR;
                     expected = len - 12;
-                } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
-                    /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
-                    expected = hint;
                 }
-                res->expected = expected;
                 header_only = (pos == n);
-                if (track && !hdr_logged) {
-                    hdr_logged = true;
-                    if (len == 0xFFFFFFFFu)
-                        status_log("rx: data phase open-ended (>4 GiB), hint=%s, first read %u",
-                                   hint == LEN_UNKNOWN ? "unknown" : "known", (unsigned)n);
-                    else
-                        status_log("rx: data phase %u bytes in the header, first read %u",
-                                   (unsigned)len, (unsigned)n);
-                }
             }
         }
 
@@ -607,36 +489,19 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
 
         if (!done) {
             /* Post the next read before touching the disk so USB keeps going. */
-            uint32_t next = g_buf_sz;
+            uint32_t next = BUF_SZ;
             if (expected != LEN_UNKNOWN) {
                 uint64_t rem = expected - (res->got + pay);
                 if (rem < next) next = round_up((uint32_t)rem, mps);
             }
-            if ((r = tp_read_begin(g_buf[cur ^ 1], next))) {
-                if (track) status_log("!! rx: post %u failed r=%d after %llu MiB", next, r,
-                                      (unsigned long long)(res->got >> 20));
-                return r;
-            }
+            if ((r = tp_read_begin(g_buf[cur ^ 1], next))) return r;
             post = next;
         }
 
-        if (pay && sink && !res->sink_failed) {
-            uint64_t s0 = status_now_ms();
-            if (sink(ctx, b + pos, pay) < 0) res->sink_failed = true;
-            t_sink += status_now_ms() - s0;
-        }
+        if (pay && sink && !res->sink_failed && sink(ctx, b + pos, pay) < 0)
+            res->sink_failed = true;
         res->got += pay;
-        if (track) {
-            status_xfer_progress(res->got);
-            if (res->got >= next_report) {
-                uint64_t dt = status_now_ms() - t0;
-                status_log("rx: %llu MiB, %llu ms elapsed, %llu ms in SD, %llu MiB/s",
-                           (unsigned long long)(res->got >> 20), (unsigned long long)dt,
-                           (unsigned long long)t_sink,
-                           dt ? (unsigned long long)((res->got >> 20) * 1000 / dt) : 0ull);
-                while (next_report <= res->got) next_report += 256ull << 20;
-            }
-        }
+        if (track) status_xfer_progress(res->got);
 
         if (done) {
             res->complete = (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
@@ -671,60 +536,17 @@ static int recv_dataset(bool *ok)
     return r;
 }
 
-typedef struct {
-    int      fd;
-    int      err;
-    uint32_t carry;
-} filesink_t;
-
-static int write_all(int fd, const uint8_t *data, uint32_t n, int *err)
+typedef struct { int fd; int err; } filesink_t;
+static int file_sink(void *ctx, const uint8_t *data, uint32_t n)
 {
+    filesink_t *f = ctx;
     while (n) {
-        ssize_t w = write(fd, data, n);
-        if (w <= 0) { *err = w < 0 ? errno : ENOSPC; return -1; }
+        ssize_t w = write(f->fd, data, n);
+        if (w <= 0) { f->err = w < 0 ? errno : ENOSPC; return -1; }
         data += w;
         n -= (uint32_t)w;
     }
     return 0;
-}
-
-/* Keeps SD card writes aligned to ALIGN_BLK (64 KiB) despite the 12-byte MTP
- * container header at the start of the first USB buffer. */
-static int file_sink(void *ctx, const uint8_t *data, uint32_t n)
-{
-    filesink_t *f = ctx;
-    if (f->carry) {
-        uint32_t fill = ALIGN_BLK - f->carry;
-        if (n < fill) {
-            memcpy(g_align_buf + f->carry, data, n);
-            f->carry += n;
-            return 0;
-        }
-        memcpy(g_align_buf + f->carry, data, fill);
-        if (write_all(f->fd, g_align_buf, ALIGN_BLK, &f->err) < 0) return -1;
-        f->carry = 0;
-        data += fill;
-        n -= fill;
-    }
-    uint32_t whole = n & ~(ALIGN_BLK - 1u);
-    if (whole) {
-        if (write_all(f->fd, data, whole, &f->err) < 0) return -1;
-        data += whole;
-        n -= whole;
-    }
-    if (n) {
-        memcpy(g_align_buf, data, n);
-        f->carry = n;
-    }
-    return 0;
-}
-
-static int file_sink_flush(filesink_t *f)
-{
-    if (!f->carry) return 0;
-    uint32_t n = f->carry;
-    f->carry = 0;
-    return write_all(f->fd, g_align_buf, n, &f->err);
 }
 
 /* ---- object properties ---------------------------------------------------- */
@@ -786,7 +608,7 @@ static void put_prop_value(dbuf_t *b, const objview_t *v, uint16_t prop)
         case PROP_DateCreated:
         case PROP_DateModified:     fmt_date(v->st_ok ? v->st.st_mtime : 0, date, sizeof(date)); dbuf_str(b, date); break;
         case PROP_ParentObject:     dbuf_u32(b, parent_to_mtp(v->parent)); break;
-        case PROP_PersistentUID:    dbuf_u128(b, v->h, 0x4B41494D54503330ull /* "KAIMTP30" */); break;
+        case PROP_PersistentUID:    dbuf_u128(b, v->h, 0x4F554E43454D5450ull /* "OUNCEMTP" */); break;
     }
 }
 
@@ -987,7 +809,7 @@ static int send_file(const req_t *rq, resp_t *rs, uint64_t offset, uint64_t max_
     snprintf(name, sizeof(name), "%s", o->name);   /* o may move on realloc */
     if (track) status_xfer_begin(DIR_TO_PC, name, len);
 
-    filesrc_t f = { fd, 0, 0 };
+    filesrc_t f = { fd };
     bool failed;
     int r = tx_stream(rq, len, file_src, &f, &failed, track);
     close(fd);
@@ -1020,53 +842,6 @@ static int op_get_partial_object64(const req_t *rq, resp_t *rs)
     return send_file(rq, rs, (uint64_t)rq->p[1] | (uint64_t)rq->p[2] << 32, rq->p[3], true);
 }
 
-/* ---- recoverable deletes --------------------------------------------------
- * Windows Explorer removes the destination before it writes the replacement.
- * If that write then fails, the file is gone. Keep every removed object in a
- * trash folder for three days instead, so an interrupted overwrite is safe.
- */
-#define TRASH_DIR   "sdmc:/allnrostore/trash"
-#define TRASH_DAYS  3
-
-static void trash_purge(void)
-{
-    DIR *d = opendir(TRASH_DIR);
-    if (!d) return;
-    const time_t now = time(NULL);
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        char p[OBJ_PATH_MAX];
-        snprintf(p, sizeof(p), "%s/%s", TRASH_DIR, e->d_name);
-        struct stat st;
-        if (stat(p, &st) != 0) continue;
-        if (now - st.st_mtime > (time_t)(TRASH_DAYS * 24 * 3600)) rm_rf(p);
-    }
-    closedir(d);
-}
-
-static bool trash_take(const char *path, const char *name)
-{
-    struct stat st;
-    if (stat(TRASH_DIR, &st) != 0 && mkdir(TRASH_DIR, 0777) != 0) return false;
-    trash_purge();
-
-    const time_t now = time(NULL);
-    char dest[OBJ_PATH_MAX];
-    bool moved = false;
-    for (int attempt = 0; attempt < 100 && !moved; attempt++) {
-        if (attempt == 0)
-            snprintf(dest, sizeof(dest), "%s/%ld-%s", TRASH_DIR, (long)now, name);
-        else
-            snprintf(dest, sizeof(dest), "%s/%ld-%d-%s", TRASH_DIR, (long)now, attempt, name);
-        if (access(dest, F_OK) == 0) continue;
-        moved = rename(path, dest) == 0;
-        if (!moved && errno == EEXIST) continue;
-        if (!moved) break; /* not the same volume / permission: caller falls back */
-    }
-    return moved;
-}
-
 static int op_delete_object(const req_t *rq, resp_t *rs)
 {
     char path[OBJ_PATH_MAX];
@@ -1078,10 +853,7 @@ static int op_delete_object(const req_t *rq, resp_t *rs)
     char name[STATUS_LINE_LEN];
     snprintf(name, sizeof(name), "%s", o->name);
 
-    /* Prefer a reversible move; fall back to a real delete only if rename
-     * is impossible (different volume, read-only medium). */
-    bool trashed = !o->is_dir ? trash_take(path, name) : false;
-    int rc = trashed ? 0 : rm_rf(path);
+    int rc = rm_rf(path);
     struct stat st;
     bool gone = stat(path, &st) != 0;
     if (gone) {
@@ -1092,72 +864,9 @@ static int op_delete_object(const req_t *rq, resp_t *rs)
         if (objdb_list(h, &tmp) >= 0) free(tmp);
     }
 
-    if (rc == 0 && gone) {
-        status_log(trashed ? "Deleted %s (kept in trash)" : "Deleted %s", name);
-        rs->code = RC_OK;
-    }
+    if (rc == 0 && gone) { status_log("Deleted %s", name); rs->code = RC_OK; }
     else                 { status_log("!! delete %s failed", name); rs->code = gone ? RC_OK : RC_PartialDeletion; }
     return TP_OK;
-}
-
-/* Shared by SendObjectInfo and SendObjectPropList to create a new file/folder
- * entry and arm the pending SendObject handoff. */
-static void create_object(const req_t *rq, resp_t *rs, uint32_t parent,
-                          char *name, bool is_dir, uint64_t size)
-{
-    char path[OBJ_PATH_MAX];
-    if (!sanitize_name(name) || !objdb_child_path(parent, name, path, sizeof(path))) {
-        rs->code = RC_InvalidParameter;
-        return;
-    }
-
-    struct stat st;
-    bool exists = stat(path, &st) == 0;
-
-    if (is_dir) {
-        if (exists && !S_ISDIR(st.st_mode)) { rs->code = RC_GeneralError; return; }
-        if (!exists && mkdir(path, 0777) != 0) { rs->code = RC_AccessDenied; return; }
-        status_log("New folder %s", name);
-    } else {
-        if (exists && S_ISDIR(st.st_mode)) { rs->code = RC_GeneralError; return; }
-        /* Refuse up front if it obviously won't fit. */
-        if (size != LEN_UNKNOWN) {
-            char root[OBJ_PATH_MAX];
-            struct statvfs vfs;
-            objdb_path(OBJ_ROOT, root, sizeof(root));
-            if (statvfs(root, &vfs) == 0 && (uint64_t)vfs.f_bavail * vfs.f_frsize < size) {
-                rs->code = RC_StoreFull;
-                return;
-            }
-        }
-        /* Like NS2xUSBDirect: create nothing yet. The file appears only after
-         * SendObject completes, so a 4+ GiB upload never truncates the old
-         * name and an aborted transfer cannot leave a truncated file. */
-        if (exists) {
-            char trash[OBJ_PATH_MAX];
-            snprintf(trash, sizeof(trash), "sdmc:/allnrostore/trash/%s", name);
-            mkdir("sdmc:/allnrostore", 0777);
-            mkdir("sdmc:/allnrostore/trash", 0777);
-            remove(trash);
-            rename(path, trash);
-            uint32_t old_h = objdb_find(parent, name);
-            if (old_h) objdb_remove(old_h);
-        }
-    }
-
-    uint32_t h = objdb_add(parent, name, is_dir);
-    if (h == OBJ_INVALID) { rs->code = RC_GeneralError; return; }
-
-    if (!is_dir) {
-        g_pend_valid = true;
-        g_pend_handle = h;
-        g_pend_size = size;
-    }
-    rs->code = RC_OK;
-    rs->p[0] = STORAGE_ID;
-    rs->p[1] = rq->np >= 2 ? rq->p[1] : 0;   /* echo the host's root convention */
-    rs->p[2] = h;
-    rs->np = 3;
 }
 
 static int op_send_object_info(const req_t *rq, resp_t *rs)
@@ -1165,6 +874,7 @@ static int op_send_object_info(const req_t *rq, resp_t *rs)
     bool ok;
     int r = recv_dataset(&ok);
     if (r) return r;
+    if (g_pend_valid) objdb_remove(g_pend_handle);
     g_pend_valid = false;
     if (!ok) { rs->code = RC_InvalidParameter; return TP_OK; }
 
@@ -1185,147 +895,48 @@ static int op_send_object_info(const req_t *rq, resp_t *rs)
     dparse_skip(&d, 4 + 4);                  /* assoc desc, seq   */
     char name[512];
     dparse_str(&d, name, sizeof(name));
-    if (d.err) { rs->code = RC_InvalidParameter; return TP_OK; }
+    if (d.err || !sanitize_name(name)) { rs->code = RC_InvalidParameter; return TP_OK; }
 
-    uint64_t size = (csize == 0xFFFFFFFFu) ? LEN_UNKNOWN : (uint64_t)csize;
-    create_object(rq, rs, parent, name, format == FMT_Association, size);
-    return TP_OK;
-}
+    char path[OBJ_PATH_MAX];
+    if (!objdb_child_path(parent, name, path, sizeof(path))) { rs->code = RC_InvalidParameter; return TP_OK; }
 
-static void skip_prop_value(dparse_t *d, uint16_t type)
-{
-    switch (type) {
-        case 0x0001: case 0x0002: dparse_skip(d, 1); break;
-        case 0x0003: case 0x0004: dparse_skip(d, 2); break;
-        case 0x0005: case 0x0006: dparse_skip(d, 4); break;
-        case 0x0007: case 0x0008: dparse_skip(d, 8); break;
-        case 0x0009: case 0x000A: dparse_skip(d, 16); break;
-        case DT_STR: {
-            uint8_t n = dparse_u8(d);
-            dparse_skip(d, (size_t)n * 2);
-            break;
-        }
-        default:
-            if (type >= 0x4001 && type <= 0x400A) {
-                static const uint8_t esz[10] = { 1, 1, 2, 2, 4, 4, 8, 8, 16, 16 };
-                uint32_t cnt = dparse_u32(d);
-                size_t step = esz[type - 0x4001];
-                if (cnt > d->len / step) d->err = true;
-                else dparse_skip(d, (size_t)cnt * step);
-            } else {
-                d->err = true;
+    const bool is_dir = (format == FMT_Association);
+    struct stat st;
+    bool exists = stat(path, &st) == 0;
+
+    if (is_dir) {
+        if (exists && !S_ISDIR(st.st_mode)) { rs->code = RC_GeneralError; return TP_OK; }
+        if (!exists && mkdir(path, 0777) != 0) { rs->code = RC_AccessDenied; return TP_OK; }
+        status_log("New folder %s", name);
+    } else {
+        if (exists) { rs->code = RC_AccessDenied; return TP_OK; }
+        /* Refuse up front if it obviously won't fit. */
+        if (csize != 0xFFFFFFFFu) {
+            char root[OBJ_PATH_MAX];
+            struct statvfs vfs;
+            objdb_path(OBJ_ROOT, root, sizeof(root));
+            if (statvfs(root, &vfs) == 0 && (uint64_t)vfs.f_bavail * vfs.f_frsize < csize) {
+                rs->code = RC_StoreFull;
+                return TP_OK;
             }
-            break;
-    }
-}
-
-/*
- * SendObjectPropList(storage, parent, format, size_hi, size_lo):
- * MTP 1.1 spec §E.2.7: Parameter 4 (p[3]) is the MOST significant 32 bits of
- * ObjectSize, and Parameter 5 (p[4]) is the LEAST significant 32 bits!
- * Used by Windows (File Explorer, WPD) and Android for all file uploads,
- * including >4 GiB files so the exact 64-bit size is known up front.
- */
-static int op_send_object_prop_list(const req_t *rq, resp_t *rs)
-{
-    bool ok;
-    int r = recv_dataset(&ok);
-    if (r) return r;
-    g_pend_valid = false;
-    if (!ok) { rs->code = RC_InvalidParameter; return TP_OK; }
-
-    if (rq->np >= 1 && rq->p[0] != STORAGE_ID && rq->p[0] != 0 && rq->p[0] != ALL_HANDLES) {
-        rs->code = RC_InvalidStorageID;
-        return TP_OK;
-    }
-    uint32_t parent = parent_from_mtp(rq->np >= 2 ? rq->p[1] : 0);
-    obj_t *po = objdb_get(parent);
-    if (!po || !po->is_dir) { rs->code = RC_InvalidParentObject; return TP_OK; }
-
-    uint16_t format = rq->np >= 3 ? (uint16_t)rq->p[2] : FMT_Undefined;
-    uint64_t size = 0;
-    if (rq->np >= 5) size = ((uint64_t)rq->p[3] << 32) | (uint64_t)rq->p[4];
-    else if (rq->np >= 4) size = (uint64_t)rq->p[3];
-
-    dparse_t d;
-    dparse_init(&d, g_db.data, g_db.len);
-    uint32_t count = dparse_u32(&d);
-    char filename[512] = {0};
-    char fallback_name[512] = {0};
-
-    for (uint32_t i = 0; i < count && !d.err; i++) {
-        dparse_u32(&d);                         /* object handle (0) */
-        uint16_t prop = dparse_u16(&d);
-        uint16_t type = dparse_u16(&d);
-        if (prop == PROP_ObjectFileName && type == DT_STR) {
-            dparse_str(&d, filename, sizeof(filename));
-        } else if (prop == PROP_Name && type == DT_STR) {
-            dparse_str(&d, fallback_name, sizeof(fallback_name));
-        } else if (prop == PROP_ObjectSize && type == DT_UINT64) {
-            uint64_t ps = dparse_u64(&d);
-            if (size == 0) size = ps;
-        } else {
-            skip_prop_value(&d, type);
         }
+        /* Reserve only a handle; no final file until upload completes. */
     }
-    if (d.err) { rs->code = RC_InvalidObjectPropValue; return TP_OK; }
 
-    char *chosen = filename[0] ? filename : fallback_name;
-    if (!chosen[0]) { rs->code = RC_InvalidParameter; return TP_OK; }
+    uint32_t h = objdb_add(parent, name, is_dir);
+    if (h == OBJ_INVALID) { rs->code = RC_GeneralError; return TP_OK; }
 
-    create_object(rq, rs, parent, chosen, format == FMT_Association, size);
+    if (!is_dir) {
+        g_pend_valid = true;
+        g_pend_handle = h;
+        g_pend_size = (csize == 0xFFFFFFFFu) ? LEN_UNKNOWN : csize;
+    }
+    rs->code = RC_OK;
+    rs->p[0] = STORAGE_ID;
+    rs->p[1] = rq->np >= 2 ? rq->p[1] : 0;   /* echo the host's root convention */
+    rs->p[2] = h;
+    rs->np = 3;
     return TP_OK;
-}
-
-typedef struct {
-    int      slot;
-    uint64_t offset;
-    int      err;
-    uint32_t carry;
-} mtp_sfsink_t;
-
-static int mtp_sf_sink(void *ctx, const uint8_t *data, uint32_t n)
-{
-    mtp_sfsink_t *f = ctx;
-    if (f->carry) {
-        uint32_t fill = ALIGN_BLK - f->carry;
-        if (n < fill) {
-            memcpy(g_align_buf + f->carry, data, n);
-            f->carry += n;
-            return 0;
-        }
-        memcpy(g_align_buf + f->carry, data, fill);
-        int e = sf_write_at(f->slot, f->offset, g_align_buf, ALIGN_BLK);
-        if (e != 0) { f->err = e; return -1; }
-        f->offset += ALIGN_BLK;
-        f->carry = 0;
-        data += fill;
-        n -= fill;
-    }
-    uint32_t whole = n & ~(ALIGN_BLK - 1u);
-    if (whole) {
-        int e = sf_write_at(f->slot, f->offset, data, whole);
-        if (e != 0) { f->err = e; return -1; }
-        f->offset += whole;
-        data += whole;
-        n -= whole;
-    }
-    if (n) {
-        memcpy(g_align_buf, data, n);
-        f->carry = n;
-    }
-    return 0;
-}
-
-static int mtp_sf_flush(mtp_sfsink_t *f)
-{
-    if (!f->carry) return 0;
-    uint32_t n = f->carry;
-    f->carry = 0;
-    int e = sf_write_at(f->slot, f->offset, g_align_buf, n);
-    if (e != 0) { f->err = e; return -1; }
-    f->offset += n;
-    return 0;
 }
 
 static int op_send_object(const req_t *rq, resp_t *rs)
@@ -1334,6 +945,8 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     char path[OBJ_PATH_MAX], sz[32], name[STATUS_LINE_LEN];
 
     if (!g_pend_valid || !objdb_valid(g_pend_handle) || !objdb_path(g_pend_handle, path, sizeof(path))) {
+        if (g_pend_valid) objdb_remove(g_pend_handle);
+        g_pend_valid = false;
         int r = drain_data();
         rs->code = RC_NoValidObjectInfo;
         return r;
@@ -1343,45 +956,45 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     g_pend_valid = false;
     snprintf(name, sizeof(name), "%s", objdb_get(h)->name);
 
-    /* Uses shared_file's native Switch 2 FsFile backend (instant pre-allocation
-     * at final size + direct offset writes -> ~120 MiB/s SD writes!). */
-    uint64_t open_t0 = status_now_ms();
-    int slot = sf_open(path, (hint == LEN_UNKNOWN) ? 0ull : hint, false, NULL);
-    uint64_t open_ms = status_now_ms() - open_t0;
-    mtp_sfsink_t f = { slot, 0, 0, 0 };
-
-    status_log("<- PC   %s: %s %llu bytes, slot %d, open %llu ms", name,
-               hint == LEN_UNKNOWN ? "unknown" : "declared",
-               (unsigned long long)(hint == LEN_UNKNOWN ? 0 : hint), slot,
-               (unsigned long long)open_ms);
-
-    if (hint != LEN_UNKNOWN && hint >= (4ull << 30))
-        status_log("!! %s is %.2f GiB: Windows aborts MTP copies above 4 GiB; "
-                   "use the Wi-Fi page (7777) for this file",
-                   name, (double)hint / 1073741824.0);
-    status_xfer_begin(DIR_TO_SWITCH, name, hint);
-    uint64_t t_xfer = status_now_ms();
-    rx_result_t res;
-    int r = rx_stream(hint, (slot >= 0) ? mtp_sf_sink : NULL, &f, &res, true);
-
-    if (slot >= 0 && r == TP_OK && !f.err && !res.sink_failed && res.complete) {
-        if (mtp_sf_flush(&f) < 0) res.sink_failed = true;
+    char stage[OBJ_PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    filesink_t f = { -1, 0 };
+    for (unsigned attempt = 0; attempt < 128; ++attempt) {
+        int n = snprintf(stage, sizeof(stage), "%.*s/.ns2usb-%08x-%03u.part", (int)(slash-path), path, h, attempt);
+        if (n < 0 || (size_t)n >= sizeof(stage)) break;
+        f.fd = open(stage, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        if (f.fd >= 0 || errno != EEXIST) break;
     }
-    bool ok = (r == TP_OK) && slot >= 0 && !f.err && !res.sink_failed && res.complete;
-    if (slot >= 0) {
-        if (ok) {
-            if (!sf_commit_slot(slot, NULL, NULL, 0)) ok = false;
-        } else {
-            sf_abort_slot(slot);
-        }
+    bool owned = f.fd >= 0;
+    if (f.fd >= 0 && hint != LEN_UNKNOWN && hint > 0) {
+        /* Pre-size the file: one FAT cluster-chain allocation instead of
+         * thousands, and an early, clean StoreFull. */
+        if (ftruncate(f.fd, (off_t)hint) != 0) { f.err = ENOSPC; }
+        lseek(f.fd, 0, SEEK_SET);
+    }
+
+    status_xfer_begin(DIR_TO_SWITCH, name, hint);
+    rx_result_t res;
+    int r = rx_stream(hint, (f.fd >= 0 && !f.err) ? file_sink : NULL, &f, &res, true);
+
+    bool ok = (r == TP_OK) && f.fd >= 0 && !f.err && !res.sink_failed && res.complete;
+    if (f.fd >= 0) {
+        /* Trim the pre-allocation if the host sent less than announced. */
+        if (r == TP_OK && !res.sink_failed && res.got != hint && ftruncate(f.fd, (off_t)res.got) != 0) ok = false;
+        if (ok && fsync(f.fd) != 0) ok = false;
+        if (close(f.fd) != 0) ok = false;
+    }
+    if (ok && hint != LEN_UNKNOWN && res.got != hint) ok = false;
+    if (ok) {
+        struct stat existing;
+        if (stat(path, &existing) == 0 || errno != ENOENT || rename(stage, path) != 0) ok = false;
     }
     status_xfer_end(ok);
 
     if (!ok) {
-        /* Never leave a truncated file that looks complete. */
-        unlink(path);
+        if (owned) unlink(stage);
         objdb_remove(h);
-        if (slot < 0 || f.err) {
+        if (f.fd < 0 || f.err) {
             status_log("!! SD   %s: write failed (%s)", name,
                        f.err == EFBIG ? "file > 4 GiB on FAT32?" : f.err == ENOSPC ? "SD full" : "I/O error");
             rs->code = (f.err == ENOSPC) ? RC_StoreFull : (f.err == EFBIG ? RC_ObjectTooLarge : RC_GeneralError);
@@ -1389,23 +1002,10 @@ static int op_send_object(const req_t *rq, resp_t *rs)
             status_log("!! SD   %s: transfer incomplete", name);
             rs->code = RC_IncompleteTransfer;
         }
-        /* Why it stopped: transport result, byte counts, and the read shape of
-         * the last completed URB (a short read mid-phase means the host gave
-         * up on us; a failed post means usb:ds refused the buffer). */
-        status_log("!! rx   r=%d got=%llu expected=%llu complete=%d sink_err=%d posts=%u last=%u/%u",
-                   r, (unsigned long long)res.got, (unsigned long long)res.expected,
-                   (int)res.complete, f.err, (unsigned)res.posts,
-                   (unsigned)res.last_n, (unsigned)res.last_post);
-#ifdef __SWITCH__
-        status_log("!! usb  step=%s rc=0x%08X",
-                   tp_last_step()[0] ? tp_last_step() : "-",
-                   (unsigned)tp_last_result());
-#endif
         return r;
     }
     fmt_size(res.got, sz, sizeof(sz));
-    status_log("<- PC   %s (%s, %llu ms)", name, sz,
-               (unsigned long long)(status_now_ms() - t_xfer));
+    status_log("<- PC   %s (%s)", name, sz);
     rs->code = RC_OK;
     return TP_OK;
 }
@@ -1454,7 +1054,7 @@ static int op_copy_object(const req_t *rq, resp_t *rs)
     g_copy_done = 0;
     int rc = copy_tree(from, to);
     status_xfer_end(rc == 0);
-    if (rc != 0) { rm_rf(to); rs->code = RC_StoreFull; status_log("!! copy %s failed", name); return TP_OK; }
+    if (rc != 0) { /* Preserve uncertain destination ownership on failure. */ rs->code = RC_StoreFull; status_log("!! copy %s failed", name); return TP_OK; }
     uint32_t nh = objdb_add(np, name, is_dir);
     status_log("Copied %s", name);
     rs->code = RC_OK;
@@ -1646,436 +1246,14 @@ static int op_set_device_prop_value(const req_t *rq, resp_t *rs)
     return r;
 }
 
-/* Android extensions: in-place edits (gvfs / Android File Transfer). */
-
-static int op_send_partial_object(const req_t *rq, resp_t *rs)
+/* Android partial reads are supported. Stale host clients may still send an
+ * in-place write; consume its data without touching the SD card. */
+static int op_write_unsupported(const req_t *rq, resp_t *rs)
 {
-    char path[OBJ_PATH_MAX];
-    obj_t *o = objdb_get(rq->p[0]);
-    if (rq->np < 4 || !o || rq->p[0] == OBJ_ROOT || o->is_dir || !objdb_path(rq->p[0], path, sizeof(path))) {
-        int r = drain_data();
-        rs->code = rq->np < 4 ? RC_InvalidParameter : RC_InvalidObjectHandle;
-        return r;
-    }
-    uint64_t off = (uint64_t)rq->p[1] | (uint64_t)rq->p[2] << 32;
-    filesink_t f = { open(path, O_WRONLY), 0, 0 };
-    if (f.fd >= 0 && lseek(f.fd, (off_t)off, SEEK_SET) < 0) { close(f.fd); f.fd = -1; }
-    rx_result_t res;
-    int r = rx_stream(rq->p[3], f.fd >= 0 ? file_sink : NULL, &f, &res, false);
-    if (f.fd >= 0 && r == TP_OK && !f.err && !res.sink_failed) {
-        if (file_sink_flush(&f) < 0) res.sink_failed = true;
-    }
-    if (f.fd >= 0 && close(f.fd) != 0) f.err = EIO;
-    if (r) return r;
-    if (f.fd < 0 || f.err || res.sink_failed) rs->code = f.err == ENOSPC ? RC_StoreFull : RC_GeneralError;
-    else rs->code = res.complete ? RC_OK : RC_IncompleteTransfer;
-    rs->p[0] = (uint32_t)res.got;
-    rs->np = 1;
-    return TP_OK;
-}
-
-static int op_truncate_object(const req_t *rq, resp_t *rs)
-{
-    char path[OBJ_PATH_MAX];
-    obj_t *o = objdb_get(rq->p[0]);
-    if (rq->np < 3 || !o || rq->p[0] == OBJ_ROOT || o->is_dir || !objdb_path(rq->p[0], path, sizeof(path))) {
-        rs->code = rq->np < 3 ? RC_InvalidParameter : RC_InvalidObjectHandle;
-        return TP_OK;
-    }
-    int fd = open(path, O_WRONLY);
-    bool ok = fd >= 0 && ftruncate(fd, (off_t)((uint64_t)rq->p[1] | (uint64_t)rq->p[2] << 32)) == 0;
-    if (fd >= 0 && close(fd) != 0) ok = false;
-    rs->code = ok ? RC_OK : RC_GeneralError;
-    return TP_OK;
-}
-
-static int op_edit_object(const req_t *rq, resp_t *rs)
-{
-    /* Begin/EndEditObject: each partial op opens the file itself, so there is
-     * no edit state to keep; just validate the handle. */
-    obj_t *o = objdb_get(rq->p[0]);
-    rs->code = (!o || rq->p[0] == OBJ_ROOT || o->is_dir) ? RC_InvalidObjectHandle : RC_OK;
-    return TP_OK;
-}
-
-/* ---- Kai-MTP Hybrid & Solo-USB Turbo vendor operations -------------------- */
-
-static char g_turbo_rel[OBJ_PATH_MAX] = "/";
-
-static bool turbo_resolve_path(const char *rel, char *out, size_t out_sz, bool sanitize_chars)
-{
-    char clean[OBJ_PATH_MAX];
-    size_t co = 0;
-    const char *p = rel ? rel : "";
-    while (*p == '/' || *p == '\\') p++;
-
-    while (*p) {
-        const char *end = p;
-        while (*end && *end != '/' && *end != '\\') end++;
-        size_t clen = (size_t)(end - p);
-        if (clen > 0) {
-            if (clen == 2 && p[0] == '.' && p[1] == '.') return false;
-            if (!(clen == 1 && p[0] == '.')) {
-                if (co + 1 + clen + 1 >= sizeof(clean)) return false;
-                clean[co++] = '/';
-                size_t seg_start = co;
-                for (size_t i = 0; i < clen; i++) {
-                    unsigned char c = (unsigned char)p[i];
-                    if (sanitize_chars && (c == ':' || c == '*' || c == '?' ||
-                        c == '"' || c == '<' || c == '>' || c == '|' || c < 0x20))
-                        c = '_';
-                    clean[co++] = (char)c;
-                }
-                if (sanitize_chars) {
-                    while (co > seg_start && (clean[co - 1] == '.' || clean[co - 1] == ' '))
-                        co--;
-                    if (co == seg_start) return false;
-                }
-            }
-        }
-        p = *end ? end + 1 : end;
-    }
-    clean[co] = 0;
-
-    char root[OBJ_PATH_MAX];
-    if (!objdb_path(OBJ_ROOT, root, sizeof(root))) return false;
-    size_t rl = strlen(root);
-    while (rl > 0 && root[rl - 1] == '/') root[--rl] = 0;
-    int w = snprintf(out, out_sz, "%s%s", root, co ? clean : "/");
-    return w > 0 && (size_t)w < out_sz;
-}
-
-static void turbo_mkdir_parents(const char *full)
-{
-    char root[OBJ_PATH_MAX];
-    if (!objdb_path(OBJ_ROOT, root, sizeof(root))) return;
-    size_t rl = strlen(root);
-    while (rl > 0 && root[rl - 1] == '/') root[--rl] = 0;
-    char tmp[OBJ_PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", full);
-    for (char *p = tmp + rl + 1; *p; p++) {
-        if (*p == '/') {
-            *p = 0;
-            mkdir(tmp, 0777);
-            *p = '/';
-        }
-    }
-}
-
-static void dbuf_json_str(dbuf_t *b, const char *s)
-{
-    dbuf_u8(b, '"');
-    for (; s && *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') { dbuf_u8(b, '\\'); dbuf_u8(b, c); }
-        else if (c == '\n')        { dbuf_put(b, "\\n", 2); }
-        else if (c == '\r')        { dbuf_put(b, "\\r", 2); }
-        else if (c == '\t')        { dbuf_put(b, "\\t", 2); }
-        else if (c < 0x20)         { char e[8]; int n = snprintf(e, sizeof(e), "\\u%04x", c); dbuf_put(b, e, (size_t)n); }
-        else                       { dbuf_u8(b, c); }
-    }
-    dbuf_u8(b, '"');
-}
-
-typedef struct {
-    int      slot;
-    uint64_t offset;
-    int      err;
-    uint32_t carry;
-} turbo_io_t;
-
-/* Aligns USB chunk writes to 64 KiB boundaries using g_align_buf so the
- * 12-byte MTP container header never misaligns SD card cluster writes. */
-static int turbo_sf_sink(void *ctx, const uint8_t *data, uint32_t n)
-{
-    turbo_io_t *t = ctx;
-    if (t->carry) {
-        uint32_t fill = ALIGN_BLK - t->carry;
-        if (n < fill) {
-            memcpy(g_align_buf + t->carry, data, n);
-            t->carry += n;
-            return 0;
-        }
-        memcpy(g_align_buf + t->carry, data, fill);
-        int e = sf_write_at(t->slot, t->offset, g_align_buf, ALIGN_BLK);
-        if (e != 0) { t->err = e; return -1; }
-        t->offset += ALIGN_BLK;
-        status_usb_add_bytes(DIR_TO_SWITCH, ALIGN_BLK);
-        t->carry = 0;
-        data += fill;
-        n -= fill;
-    }
-    uint32_t whole = n & ~(ALIGN_BLK - 1u);
-    if (whole) {
-        int e = sf_write_at(t->slot, t->offset, data, whole);
-        if (e != 0) { t->err = e; return -1; }
-        t->offset += whole;
-        status_usb_add_bytes(DIR_TO_SWITCH, whole);
-        data += whole;
-        n -= whole;
-    }
-    if (n) {
-        memcpy(g_align_buf, data, n);
-        t->carry = n;
-    }
-    return 0;
-}
-
-static int turbo_sf_flush(turbo_io_t *t)
-{
-    if (!t->carry) return 0;
-    uint32_t n = t->carry;
-    t->carry = 0;
-    int e = sf_write_at(t->slot, t->offset, g_align_buf, n);
-    if (e != 0) { t->err = e; return -1; }
-    t->offset += n;
-    status_usb_add_bytes(DIR_TO_SWITCH, n);
-    return 0;
-}
-
-static int turbo_sf_src(void *ctx, uint8_t *dst, uint32_t want)
-{
-    turbo_io_t *t = ctx;
-    uint32_t got = 0;
-    int e = sf_read_at(t->slot, t->offset, dst, want, &got);
-    if (e != 0 || got != want) { t->err = e ? e : EIO; return -1; }
-    t->offset += got;
-    status_usb_add_bytes(DIR_TO_PC, got);
-    return 0;
-}
-
-/* OP_TurboWriteChunk(slot, offset_lo, offset_hi [, hint_len]) */
-static int op_turbo_write_chunk(const req_t *rq, resp_t *rs)
-{
-    bool is_ro = true;
-    uint64_t fsize = UINT64_MAX;
-    char name[STATUS_LINE_LEN] = {0};
-    int slot = rq->np >= 3 ? (int)rq->p[0] : -1;
-    if (rq->np < 3 || !sf_info(slot, &is_ro, &fsize, name, sizeof(name)) || is_ro) {
-        int r = drain_data();
-        rs->code = RC_InvalidParameter;
-        return r;
-    }
-    uint64_t off = (uint64_t)rq->p[1] | ((uint64_t)rq->p[2] << 32);
-    uint64_t hint = rq->np >= 4 ? (uint64_t)rq->p[3] : LEN_UNKNOWN;
-
-    turbo_io_t t = { slot, off, 0, 0 };
-    status_net_begin(DIR_TO_SWITCH, name, fsize);
-    rx_result_t res;
-    int r = rx_stream(hint, turbo_sf_sink, &t, &res, false);
-    if (r == TP_OK && !t.err && !res.sink_failed && res.complete) {
-        if (turbo_sf_flush(&t) < 0) res.sink_failed = true;
-    }
-    status_net_end(DIR_TO_SWITCH, r == TP_OK && !t.err && !res.sink_failed && res.complete, false);
-    if (r) return r;
-    if (t.err || res.sink_failed)
-        rs->code = (t.err == ENOSPC) ? RC_StoreFull : (t.err == EFBIG ? RC_ObjectTooLarge : RC_GeneralError);
-    else
-        rs->code = res.complete ? RC_OK : RC_IncompleteTransfer;
-    rs->p[0] = (uint32_t)res.got;
-    rs->np = 1;
-    return TP_OK;
-}
-
-/* OP_TurboReadChunk(slot, offset_lo, offset_hi, length) */
-static int op_turbo_read_chunk(const req_t *rq, resp_t *rs)
-{
-    uint64_t fsize = 0;
-    char name[STATUS_LINE_LEN] = {0};
-    int slot = rq->np >= 4 ? (int)rq->p[0] : -1;
-    if (rq->np < 4 || !sf_info(slot, NULL, &fsize, name, sizeof(name))) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    uint64_t off = (uint64_t)rq->p[1] | ((uint64_t)rq->p[2] << 32);
-    if (off > fsize) off = fsize;
-    uint64_t len = fsize - off;
-    if (len > rq->p[3]) len = rq->p[3];
-
-    turbo_io_t t = { slot, off, 0, 0 };
-    status_net_begin(DIR_TO_PC, name, fsize);
-    bool failed = false;
-    int r = tx_stream(rq, len, turbo_sf_src, &t, &failed, false);
-    status_net_end(DIR_TO_PC, r == TP_OK && !failed, false);
-    rs->code = failed ? RC_IncompleteTransfer : RC_OK;
-    rs->p[0] = (uint32_t)len;
-    rs->np = 1;
+    (void)rq;
+    int r = drain_data();
+    rs->code = RC_OperationNotSupported;
     return r;
-}
-
-/* OP_TurboSetPath(): data-out = UTF-8 path (stored in g_turbo_rel for next op) */
-static int op_turbo_set_path(const req_t *rq, resp_t *rs)
-{
-    (void)rq;
-    bool ok;
-    int r = recv_dataset(&ok);
-    if (r) return r;
-    if (!ok || g_db.len >= sizeof(g_turbo_rel)) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    memcpy(g_turbo_rel, g_db.data, g_db.len);
-    g_turbo_rel[g_db.len] = 0;
-    if (!g_turbo_rel[0]) { g_turbo_rel[0] = '/'; g_turbo_rel[1] = 0; }
-    rs->code = RC_OK;
-    return TP_OK;
-}
-
-/* OP_TurboOpen(mode [0=w,1=r], total_lo, total_hi) -> [slot, size_lo, size_hi] */
-static int op_turbo_open(const req_t *rq, resp_t *rs)
-{
-    bool read_only = rq->np >= 1 && rq->p[0] != 0;
-    uint64_t total = rq->np >= 3 ? ((uint64_t)rq->p[1] | ((uint64_t)rq->p[2] << 32)) : UINT64_MAX;
-    char full[OBJ_PATH_MAX];
-    if (!turbo_resolve_path(g_turbo_rel, full, sizeof(full), !read_only)) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    if (!read_only) turbo_mkdir_parents(full);
-    uint64_t fsize = 0;
-    int slot = sf_open(full, total, read_only, &fsize);
-    if (slot < 0) {
-        rs->code = read_only ? RC_InvalidObjectHandle : RC_AccessDenied;
-        return TP_OK;
-    }
-    rs->code = RC_OK;
-    rs->p[0] = (uint32_t)slot;
-    rs->p[1] = (uint32_t)(fsize & 0xFFFFFFFFull);
-    rs->p[2] = (uint32_t)(fsize >> 32);
-    rs->np = 3;
-    return TP_OK;
-}
-
-/* OP_TurboCommit(slot) */
-static int op_turbo_commit(const req_t *rq, resp_t *rs)
-{
-    int slot = rq->np >= 1 ? (int)rq->p[0] : -1;
-    bool is_ro = false;
-    sf_info(slot, &is_ro, NULL, NULL, 0);
-    uint64_t done = 0;
-    char name[STATUS_LINE_LEN] = {0};
-    if (!sf_commit_slot(slot, &done, name, sizeof(name))) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    char sz[32];
-    fmt_size(done, sz, sizeof(sz));
-    xfer_dir_t dir = is_ro ? DIR_TO_PC : DIR_TO_SWITCH;
-    status_net_begin(dir, name, 0);
-    status_net_end(dir, true, true);
-    status_log(is_ro ? "USB ->  %s (%s)" : "USB <-  %s (%s)", name, sz);
-    rs->code = RC_OK;
-    return TP_OK;
-}
-
-/* OP_TurboList(): returns JSON directory listing of g_turbo_rel */
-static int op_turbo_list(const req_t *rq, resp_t *rs)
-{
-    char full[OBJ_PATH_MAX];
-    if (!turbo_resolve_path(g_turbo_rel, full, sizeof(full), false)) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    DIR *d = opendir(full);
-    if (!d) { rs->code = RC_InvalidObjectHandle; return TP_OK; }
-
-    dbuf_reset(&g_db);
-    dbuf_u8(&g_db, '[');
-    bool first = true;
-    char *cp = malloc(OBJ_PATH_MAX);
-    struct dirent *e;
-    while (cp && (e = readdir(d)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        size_t fl = strlen(full);
-        int cw = snprintf(cp, OBJ_PATH_MAX, "%s%s%s", full, (fl && full[fl - 1] == '/') ? "" : "/", e->d_name);
-        if (cw <= 0 || cw >= OBJ_PATH_MAX) continue;
-        struct stat st;
-        if (stat(cp, &st) != 0) continue;
-        if (!first) dbuf_u8(&g_db, ',');
-        first = false;
-        dbuf_put(&g_db, "{\"name\":", 8);
-        dbuf_json_str(&g_db, e->d_name);
-        char tail[128];
-        int tn = snprintf(tail, sizeof(tail), ",\"is_dir\":%s,\"size\":%llu,\"mtime\":%lld}",
-                          S_ISDIR(st.st_mode) ? "true" : "false",
-                          (unsigned long long)(S_ISDIR(st.st_mode) ? 0 : st.st_size),
-                          (long long)st.st_mtime);
-        dbuf_put(&g_db, tail, (size_t)tn);
-    }
-    free(cp);
-    closedir(d);
-    dbuf_u8(&g_db, ']');
-    rs->code = RC_OK;
-    return send_dataset(rq, &g_db);
-}
-
-/* OP_TurboInfo(): returns JSON with SD space, USB speed, Net URL, and UI mode */
-static int op_turbo_info(const req_t *rq, resp_t *rs)
-{
-    struct statvfs vfs;
-    uint64_t total = 0, avail = 0;
-    char root[OBJ_PATH_MAX];
-    if (objdb_path(OBJ_ROOT, root, sizeof(root)) && statvfs(root, &vfs) == 0) {
-        total = (uint64_t)vfs.f_blocks * vfs.f_frsize;
-        avail = (uint64_t)vfs.f_bavail * vfs.f_frsize;
-    }
-    app_status_t st;
-    status_snapshot(&st);
-    dbuf_reset(&g_db);
-    char part[256];
-    int n = snprintf(part, sizeof(part),
-                     "{\"version\":\"3.0.0\",\"sd_free\":%llu,\"sd_total\":%llu,"
-                     "\"usb_mps\":%u,\"mode\":%u,\"net_active\":%s,\"net_url\":",
-                     (unsigned long long)avail, (unsigned long long)total,
-                     (unsigned)st.usb_speed_mps, (unsigned)st.mode,
-                     st.net_active ? "true" : "false");
-    dbuf_put(&g_db, part, (size_t)n);
-    dbuf_json_str(&g_db, st.net_url);
-    dbuf_put(&g_db, ",\"tcp_profile\":", 15);
-    dbuf_json_str(&g_db, st.tcp_profile);
-    dbuf_u8(&g_db, '}');
-    rs->code = RC_OK;
-    return send_dataset(rq, &g_db);
-}
-
-/* OP_TurboMkdir(): creates g_turbo_rel */
-static int op_turbo_mkdir(const req_t *rq, resp_t *rs)
-{
-    (void)rq;
-    char full[OBJ_PATH_MAX];
-    if (!turbo_resolve_path(g_turbo_rel, full, sizeof(full), true)) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    turbo_mkdir_parents(full);
-    rs->code = (mkdir(full, 0777) == 0 || errno == EEXIST) ? RC_OK : RC_AccessDenied;
-    return TP_OK;
-}
-
-/* OP_TurboDelete(): recursively deletes g_turbo_rel */
-static int op_turbo_delete(const req_t *rq, resp_t *rs)
-{
-    (void)rq;
-    char full[OBJ_PATH_MAX], root[OBJ_PATH_MAX];
-    if (!turbo_resolve_path(g_turbo_rel, full, sizeof(full), false) ||
-        !objdb_path(OBJ_ROOT, root, sizeof(root))) {
-        rs->code = RC_InvalidParameter;
-        return TP_OK;
-    }
-    size_t rl = strlen(root);
-    while (rl > 0 && root[rl - 1] == '/') root[--rl] = 0;
-    if (strlen(full) <= rl + 1) { rs->code = RC_ObjectWriteProtected; return TP_OK; }
-    rs->code = (rm_rf(full) == 0) ? RC_OK : RC_GeneralError;
-    return TP_OK;
-}
-
-/* OP_TurboAbort(slot): closes slot & unlinks partial write file */
-static int op_turbo_abort(const req_t *rq, resp_t *rs)
-{
-    int slot = rq->np >= 1 ? (int)rq->p[0] : -1;
-    sf_abort_slot(slot);
-    rs->code = RC_OK;
-    return TP_OK;
 }
 
 /* ---- dispatch ------------------------------------------------------------- */
@@ -2108,24 +1286,10 @@ static op_fn lookup_op(uint16_t code)
         case OP_GetObjectPropValue:        return op_get_object_prop_value;
         case OP_SetObjectPropValue:        return op_set_object_prop_value;
         case OP_GetObjectPropList:         return op_get_object_prop_list;
-        case OP_SendObjectPropList:        return op_send_object_prop_list;
         case OP_GetObjectReferences:       return op_get_object_references;
         case OP_SetObjectReferences:       return op_set_object_references;
         case OP_AndroidGetPartialObject64: return op_get_partial_object64;
-        case OP_AndroidSendPartialObject:  return op_send_partial_object;
-        case OP_AndroidTruncateObject:     return op_truncate_object;
-        case OP_AndroidBeginEditObject:    return op_edit_object;
-        case OP_AndroidEndEditObject:      return op_edit_object;
-        case OP_TurboWriteChunk:           return op_turbo_write_chunk;
-        case OP_TurboReadChunk:            return op_turbo_read_chunk;
-        case OP_TurboSetPath:              return op_turbo_set_path;
-        case OP_TurboOpen:                 return op_turbo_open;
-        case OP_TurboCommit:               return op_turbo_commit;
-        case OP_TurboList:                 return op_turbo_list;
-        case OP_TurboInfo:                 return op_turbo_info;
-        case OP_TurboMkdir:                return op_turbo_mkdir;
-        case OP_TurboDelete:               return op_turbo_delete;
-        case OP_TurboAbort:                return op_turbo_abort;
+        case OP_AndroidSendPartialObject:  return op_write_unsupported;
         default:                           return NULL;
     }
 }
@@ -2134,10 +1298,9 @@ static op_fn lookup_op(uint16_t code)
  * reject them before looking at it (e.g. no session). */
 static bool has_data_out(uint16_t code)
 {
-    return code == OP_SendObjectInfo || code == OP_SendObjectPropList || code == OP_SendObject ||
-           code == OP_SetObjectPropValue || code == OP_SetObjectReferences ||
-           code == OP_SetDevicePropValue || code == OP_AndroidSendPartialObject ||
-           code == OP_TurboWriteChunk || code == OP_TurboSetPath;
+    return code == OP_SendObjectInfo || code == OP_SendObject || code == OP_SetObjectPropValue ||
+           code == OP_SetObjectReferences || code == OP_SetDevicePropValue ||
+           code == OP_AndroidSendPartialObject;
 }
 
 static int send_response(const req_t *rq, const resp_t *rs)
@@ -2162,29 +1325,12 @@ static void on_disconnect(void)
 bool mtp_init(const mtp_config_t *cfg)
 {
     g_cfg = *cfg;
-    /* Try 8 MiB USB 3.0 SuperSpeed ping-pong DMA buffers first, then 4 MiB -> 1 MiB. */
-    static const uint32_t k_sizes[] = { BUF_SZ_MAX, (4u << 20), (1u << 20) };
-    g_buf[0] = g_buf[1] = NULL;
-    g_buf_sz = 0;
-    for (size_t i = 0; i < sizeof(k_sizes) / sizeof(k_sizes[0]); i++) {
-        uint32_t sz = k_sizes[i];
-        if (sz > BUF_SZ_MAX) continue;
-        uint8_t *a = aligned_alloc(0x1000, sz);
-        uint8_t *b = a ? aligned_alloc(0x1000, sz) : NULL;
-        if (a && b) {
-            g_buf[0] = a;
-            g_buf[1] = b;
-            g_buf_sz = sz;
-            break;
-        }
-        free(a);
-        free(b);
-    }
-    g_align_buf = aligned_alloc(0x1000, ALIGN_BLK);
-    g_cmd       = aligned_alloc(0x1000, CMD_BUF_SZ);
-    g_resp      = aligned_alloc(0x1000, CMD_BUF_SZ);
+    g_buf[0] = aligned_alloc(0x1000, BUF_SZ);
+    g_buf[1] = aligned_alloc(0x1000, BUF_SZ);
+    g_cmd    = aligned_alloc(0x1000, CMD_BUF_SZ);
+    g_resp   = aligned_alloc(0x1000, CMD_BUF_SZ);
     dbuf_init(&g_db);
-    if (!g_buf[0] || !g_buf[1] || !g_align_buf || !g_cmd || !g_resp) return false;
+    if (!g_buf[0] || !g_buf[1] || !g_cmd || !g_resp) return false;
     return objdb_init(cfg->root_path);
 }
 
@@ -2192,8 +1338,8 @@ void mtp_exit(void)
 {
     objdb_free();
     dbuf_free(&g_db);
-    free(g_buf[0]); free(g_buf[1]); free(g_align_buf); free(g_cmd); free(g_resp);
-    g_buf[0] = g_buf[1] = g_align_buf = g_cmd = g_resp = NULL;
+    free(g_buf[0]); free(g_buf[1]); free(g_cmd); free(g_resp);
+    g_buf[0] = g_buf[1] = g_cmd = g_resp = NULL;
 }
 
 void mtp_run(void)
@@ -2216,9 +1362,7 @@ void mtp_run(void)
         }
 
         uint32_t n;
-        uint32_t cmd_max = tp_max_packet();
-        if (cmd_max == 0 || cmd_max > CMD_BUF_SZ) cmd_max = CMD_BUF_SZ;
-        r = tp_read(g_cmd, cmd_max, &n, TP_NO_TIMEOUT);
+        r = tp_read(g_cmd, CMD_BUF_SZ, &n, TP_NO_TIMEOUT);
         if (r == TP_STOPPED) break;
         if (r == TP_DISCONNECTED) { connected = false; on_disconnect(); continue; }
         if (r != TP_OK) { tp_abort(); continue; }
@@ -2227,14 +1371,6 @@ void mtp_run(void)
         const uint32_t clen = rd32(g_cmd);
         if (rd16(g_cmd + 4) != CT_COMMAND || clen < 12 || clen > n) continue;
 
-        /* Anything the host glued to the command belongs to the data phase the
-         * command starts (or to nothing, in which case it is discarded below). */
-        uint32_t extra = n - clen;
-        if (extra > sizeof(g_carry)) extra = sizeof(g_carry);
-        if (extra) memcpy(g_carry, g_cmd + clen, extra);
-        g_carry_len = extra;
-        if (extra && rd16(g_cmd + 6) == OP_SendObject)
-            status_log("cmd: SendObject carried %u data-phase bytes", (unsigned)extra);
         req_t rq;
         memset(&rq, 0, sizeof(rq));
         rq.code = rd16(g_cmd + 6);
@@ -2256,7 +1392,6 @@ void mtp_run(void)
         } else {
             r = fn(&rq, &rs);
         }
-        g_carry_len = 0;   /* the operation either consumed it or it is junk */
 
         if (r == TP_OK) r = send_response(&rq, &rs);
 
@@ -2266,12 +1401,7 @@ void mtp_run(void)
             /* Stalled or garbled phase: the host has most likely cancelled.
              * Flush our side and wait for its next command. */
             tp_abort();
-            status_log("Transfer aborted by host (resync) r=%d", r);
-#ifdef __SWITCH__
-            status_log("!! usb  step=%s rc=0x%08X",
-                       tp_last_step()[0] ? tp_last_step() : "-",
-                       (unsigned)tp_last_result());
-#endif
+            status_log("Transfer aborted by host (resync)");
             if (g_session_open) status_set_state(ST_SESSION);
         }
     }
