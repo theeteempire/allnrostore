@@ -260,12 +260,22 @@ def find_device(vid=None, pid=None, verbose=True):
                     if ep.bmAttributes == 2:
                         ep_in = ep
             if ep_in and ep_out:
-                candidates.append((d, intf, ep_out, ep_in))
+                # Interface 1 (vendor, class 0xFF) is the fast data channel; the
+                # Still Image interface 0 belongs to Explorer/MTP.
+                if intf.bInterfaceNumber == 1:
+                    pref = 0
+                elif intf.bInterfaceClass == 0xFF:
+                    pref = 1
+                else:
+                    pref = 2
+                candidates.append((pref, d, intf, ep_out, ep_in))
     if not candidates:
-        raise SystemExit("No Switch 2 MTP interface found. Is USB mode on in All NRO Store?")
-    if len(candidates) > 1 and verbose:
-        print(f"{len(candidates)} candidate interfaces; using the first.")
-    d, intf, ep_out, ep_in = candidates[0]
+        raise SystemExit("No Switch 2 interface found. Is USB mode on in All NRO Store?")
+    candidates.sort(key=lambda c: c[0])
+    if verbose:
+        print("interfaces: " + ", ".join("MI_%02d" % c[2].bInterfaceNumber for c in candidates)
+              + " -> using MI_%02d" % candidates[0][2].bInterfaceNumber)
+    _pref, d, intf, ep_out, ep_in = candidates[0]
     mps = ep_in.wMaxPacketSize
     usb.util.claim_interface(d, intf.bInterfaceNumber)
     return Mtp(d, intf, ep_out.bEndpointAddress, ep_in.bEndpointAddress, mps)
