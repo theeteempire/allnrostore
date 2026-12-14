@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+﻿// SPDX-License-Identifier: MIT
 // All NRO Store: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub releases/archives, verifies optional SHA-256, and installs
 // them under sdmc:/switch (or an explicit /iz2s module path). No NSP/NAND content.
@@ -42,7 +42,7 @@
 
 /* Public brand. The on-disk folder, catalog name and update repository stay
  * "allnrostore" is the canonical name. Legacy "sw2store" paths are migrated. */
-#define APP_BRAND "All NRO Store"
+#define APP_BRAND "All NRO Store v" APP_VERSION
 #define APP_BRAND_TOP "ALL NRO"
 #define APP_BRAND_BOTTOM "STORE"
 
