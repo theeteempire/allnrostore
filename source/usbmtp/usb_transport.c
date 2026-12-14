@@ -33,7 +33,8 @@
 #include <switch.h>
 
 #define MTP_VID 0x057e
-#define MTP_PID 0x201d`r`nstatic u16 g_pid = MTP_PID;    /* 201d = MTP identity, 201e = WinUSB/turbo identity */
+#define MTP_PID 0x201d
+static u16 g_pid = MTP_PID;    /* 201d = MTP identity, 201e = WinUSB/turbo identity */
 #define WAIT_SLICE_NS 100000000ull /* 100 ms */
 #define MAX_INTERFACE_SLOTS 4      /* libnx's TOTAL_INTERFACES */
 #define RC_SESSION_CLOSED 0xF601u  /* KernelError_ConnectionClosed: 2001-0123 */
@@ -67,7 +68,9 @@ static bool g_prefer_generic;   /* the libnx form is the one that enumerates her
 static bool g_fallback_tried;   /* this session already fell back once */
 static uint64_t g_attached_since_ms; /* host attached but not configured since */
 
-void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }`r`nvoid tp_set_pid(uint16_t pid) { if (pid) g_pid = pid; }`r`nuint16_t tp_get_pid(void) { return g_pid; }
+void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
+void tp_set_pid(uint16_t pid) { if (pid) g_pid = pid; }
+uint16_t tp_get_pid(void) { return g_pid; }
 
 void tp_set_serial(const char *serial)
 {
