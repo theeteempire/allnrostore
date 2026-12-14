@@ -1130,10 +1130,19 @@ static void create_object(const req_t *rq, resp_t *rs, uint32_t parent,
                 return;
             }
         }
-        /* Create it now so the handle is real even before SendObject. */
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd < 0) { rs->code = RC_AccessDenied; return; }
-        close(fd);
+        /* Like NS2xUSBDirect: create nothing yet. The file appears only after
+         * SendObject completes, so a 4+ GiB upload never truncates the old
+         * name and an aborted transfer cannot leave a truncated file. */
+        if (exists) {
+            char trash[OBJ_PATH_MAX];
+            snprintf(trash, sizeof(trash), "sdmc:/allnrostore/trash/%s", name);
+            mkdir("sdmc:/allnrostore", 0777);
+            mkdir("sdmc:/allnrostore/trash", 0777);
+            remove(trash);
+            rename(path, trash);
+            uint32_t old_h = objdb_find(parent, name);
+            if (old_h) objdb_remove(old_h);
+        }
     }
 
     uint32_t h = objdb_add(parent, name, is_dir);
@@ -1337,7 +1346,7 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     /* Uses shared_file's native Switch 2 FsFile backend (instant pre-allocation
      * at final size + direct offset writes -> ~120 MiB/s SD writes!). */
     uint64_t open_t0 = status_now_ms();
-    int slot = sf_open(path, hint, false, NULL);
+    int slot = sf_open(path, (hint == LEN_UNKNOWN) ? 0ull : hint, false, NULL);
     uint64_t open_ms = status_now_ms() - open_t0;
     mtp_sfsink_t f = { slot, 0, 0, 0 };
 
