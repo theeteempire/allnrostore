@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+﻿// SPDX-License-Identifier: MIT
 // Vendor-channel responder (interface 1): the Turbo command set only.
 //
 // It runs on its own endpoints and its own thread, so the MTP responder on
@@ -216,7 +216,7 @@ static int write_sink(const uint8_t *data, uint32_t len, void *ctx)
     return 0;
 }
 
-static int op_write_chunk(const uint8_t *p, int np, uint32_t tid, bool *handled)
+static int op_write_chunk(const uint32_t *p, int np, uint32_t tid, bool *handled)
 {
     *handled = true;
     if (np < 4) { send_response(tid, RC_BAD_PARAM, NULL, 0); return TP_OK; }
@@ -232,7 +232,7 @@ static int op_write_chunk(const uint8_t *p, int np, uint32_t tid, bool *handled)
     return TP_OK;
 }
 
-static int op_read_chunk(const uint8_t *p, int np, uint32_t tid, bool *handled)
+static int op_read_chunk(const uint32_t *p, int np, uint32_t tid, bool *handled)
 {
     *handled = true;
     if (np < 4) { send_response(tid, RC_BAD_PARAM, NULL, 0); return TP_OK; }
@@ -270,7 +270,7 @@ static int op_read_chunk(const uint8_t *p, int np, uint32_t tid, bool *handled)
     return r;
 }
 
-static int op_set_path(const uint8_t *p, int np, uint32_t tid, bool *handled)
+static int op_set_path(const uint32_t *p, int np, uint32_t tid, bool *handled)
 {
     (void)p; (void)np;
     *handled = true;
@@ -288,7 +288,7 @@ static int op_set_path(const uint8_t *p, int np, uint32_t tid, bool *handled)
     return TP_OK;
 }
 
-static int op_open(const uint8_t *p, int np, uint32_t tid, bool *handled)
+static int op_open(const uint32_t *p, int np, uint32_t tid, bool *handled)
 {
     *handled = true;
     if (np < 3) { send_response(tid, RC_BAD_PARAM, NULL, 0); return TP_OK; }
@@ -305,7 +305,7 @@ static int op_open(const uint8_t *p, int np, uint32_t tid, bool *handled)
     return TP_OK;
 }
 
-static int op_commit(const uint8_t *p, int np, uint32_t tid, bool *handled)
+static int op_commit(const uint32_t *p, int np, uint32_t tid, bool *handled)
 {
     *handled = true;
     if (np < 1) { send_response(tid, RC_BAD_PARAM, NULL, 0); return TP_OK; }
