@@ -393,12 +393,12 @@ static void fill_descs_vendor(vendor_descs_t *d, u8 slot, u8 iInterface)
         },
         .in = {
             .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-            .bEndpointAddress = USB_ENDPOINT_IN + 3,
+            .bEndpointAddress = USB_ENDPOINT_IN + 4,
             .bmAttributes = USB_TRANSFER_TYPE_BULK,
         },
         .out = {
             .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-            .bEndpointAddress = USB_ENDPOINT_OUT + 3,
+            .bEndpointAddress = USB_ENDPOINT_OUT + 4,
             .bmAttributes = USB_TRANSFER_TYPE_BULK,
         },
     };
