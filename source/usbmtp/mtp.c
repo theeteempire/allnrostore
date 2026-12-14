@@ -143,7 +143,7 @@ enum {
 #define ALL_HANDLES     0xFFFFFFFFu
 #define LEN_UNKNOWN     UINT64_MAX
 #ifdef __SWITCH__
-#define BUF_SZ_MAX      (8u << 20)   /* 8 MiB USB 3.0 SuperSpeed ping-pong DMA buffers */
+#define BUF_SZ_MAX      (16u << 20)  /* 16 MiB USB 3.0 SuperSpeed ping-pong DMA buffers */
 #else
 #define BUF_SZ_MAX      (1u << 20)
 #endif
@@ -2154,7 +2154,7 @@ bool mtp_init(const mtp_config_t *cfg)
 {
     g_cfg = *cfg;
     /* Try 8 MiB USB 3.0 SuperSpeed ping-pong DMA buffers first, then 4 MiB -> 1 MiB. */
-    static const uint32_t k_sizes[] = { BUF_SZ_MAX, (4u << 20), (1u << 20) };
+    static const uint32_t k_sizes[] = { BUF_SZ_MAX, (16u << 20), (8u << 20), (4u << 20), (1u << 20) };
     g_buf[0] = g_buf[1] = NULL;
     g_buf_sz = 0;
     for (size_t i = 0; i < sizeof(k_sizes) / sizeof(k_sizes[0]); i++) {
