@@ -573,17 +573,17 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
             pos = take;
             if (hdr_have == 12) {
                 uint32_t len = rd32(hdr);
-                if (rd16(hdr + 4) != CT_DATA) return TP_ERROR;   /* host skipped the data phase */
+                if (rd16(hdr + 4) != CT_DATA) {                  /* host skipped the data phase */
+                    status_log("!! rx: unexpected container type %u (len %u) at data phase; "
+                               "hdr %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                               (unsigned)rd16(hdr + 4), (unsigned)rd32(hdr),
+                               hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5],
+                               hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11]);
+                    return TP_ERROR;
+                }
                 if (len != 0xFFFFFFFFu) {
                     if (len < 12) return TP_ERROR;
                     expected = len - 12;
-                } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
-                    /* Explorer sends a 4+ GiB object with the data-phase header
-                     * at 0xFFFFFFFF ("unknown") even though SendObjectInfo
-                     * carried the real 64-bit size. NS2xUSBDirect trusts the
-                     * dataset here; without this the stream looks unbounded and
-                     * the copy dies after the first post. */
-                    expected = hint;
                 } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
                     /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
                     expected = hint;
