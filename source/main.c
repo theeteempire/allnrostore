@@ -42,7 +42,7 @@
 
 /* Public brand. The on-disk folder, catalog name and update repository stay
  * "allnrostore" is the canonical name. Legacy "sw2store" paths are migrated. */
-#define APP_BRAND "All NRO Store"
+#define APP_BRAND "All NRO Store v" APP_VERSION
 #define APP_BRAND_TOP "ALL NRO"
 #define APP_BRAND_BOTTOM "STORE"
 
