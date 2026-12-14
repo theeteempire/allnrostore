@@ -578,6 +578,13 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                     if (len < 12) return TP_ERROR;
                     expected = len - 12;
                 } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
+                    /* Explorer sends a 4+ GiB object with the data-phase header
+                     * at 0xFFFFFFFF ("unknown") even though SendObjectInfo
+                     * carried the real 64-bit size. NS2xUSBDirect trusts the
+                     * dataset here; without this the stream looks unbounded and
+                     * the copy dies after the first post. */
+                    expected = hint;
+                } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
                     /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
                     expected = hint;
                 }
