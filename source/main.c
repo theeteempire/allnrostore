@@ -3173,20 +3173,25 @@ static void toggle_usb_mode(void) {
             set_status("USB transfer stopped.");
         }
     } else {
-        /* V5 NEXUS: keep Wi-Fi (7777) available together with USB when possible.
-         * This preserves remote control/status and chunked Wi-Fi uploads while
-         * USB MTP/Turbo is active. User can still stop Wi-Fi manually from panel. */
-        if (!g_transfer_server && g_transfer_enabled) {
-            ensure_transfer_server();
+        /* Safe default: pause Wi-Fi while USB MTP is active.
+         * The old stable path avoids CPU/SD/socket contention on Switch2.
+         * (NEXUS keeps APIs/UI; Wi-Fi resumes automatically when USB stops.) */
+        if (g_transfer_server && g_transfer_enabled) {
+            transfer_server_stop(g_transfer_server);
+            g_transfer_server = NULL;
+            g_wifi_paused_for_usb = true;
         }
-        g_wifi_paused_for_usb = false;
         char usb_error[160] = "";
         if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
+            if (g_wifi_paused_for_usb) {
+                g_wifi_paused_for_usb = false;
+                ensure_transfer_server();
+            }
             set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
         } else {
             usb_meter_reset();
-            set_status(g_transfer_server
-                           ? "USB mode on. Wi-Fi 7777 stays available (NEXUS)."
+            set_status(g_wifi_paused_for_usb
+                           ? "USB mode on. Wi-Fi paused for stability (auto-resumes on Stop USB)."
                            : "USB mode on. Connect the bottom USB-C port to your PC.");
         }
     }

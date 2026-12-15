@@ -1247,25 +1247,36 @@ static void handle_client(TransferServer* s, int fd) {
     if (strcmp(path, "/api/login") == 0 || strcmp(path, "/api/logout") == 0) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }
-    if (strcmp(path, "/api/jobs") == 0) {
+        if (strcmp(path, "/api/jobs") == 0) {
         char body[8192]; size_t off=0;
-        off += snprintf(body+off, sizeof(body)-off, "{\"ok\":true,\"count\":%d,\"jobs\":[", s->job_count);
+        int n = 0;
+        Job snap[TS_MAX_JOBS];
+        memset(snap, 0, sizeof(snap));
         mutexLock(&s->jobs_lock);
-        int n = s->job_count;
-        for (int i=0;i<n && off + 280 < sizeof(body); i++) {
-            Job* j=&s->jobs[i];
+        n = s->job_count;
+        if (n > TS_MAX_JOBS) n = TS_MAX_JOBS;
+        for (int i=0;i<n;i++) snap[i] = s->jobs[i];
+        mutexUnlock(&s->jobs_lock);
+        off += snprintf(body+off, sizeof(body)-off, "{\"ok\":true,\"count\":%d,\"jobs\":[", n);
+        for (int i=0;i<n && off + 320 < sizeof(body); i++) {
+            Job* j=&snap[i];
+            char name[sizeof(j->name)]; char pathbuf[sizeof(j->path)];
+            snprintf(name,sizeof(name),"%s",j->name); name[sizeof(name)-1]=0;
+            snprintf(pathbuf,sizeof(pathbuf),"%s",j->path); pathbuf[sizeof(pathbuf)-1]=0;
+            /* minimal escaping for quotes/backslashes */
+            for (char *p=name; *p; ++p) { if (*p=='"' || *p=='\\') *p='_'; }
+            for (char *p=pathbuf; *p; ++p) { if (*p=='"' || *p=='\\') *p='_'; }
             off += snprintf(body+off, sizeof(body)-off,
                 "%s{\"name\":\"%s\",\"path\":\"%s\",\"direction\":%d,\"active\":%s,\"done\":%s,\"failed\":%s,\"bytes_done\":%llu,\"bytes_total\":%llu,\"bps\":%llu}",
-                (i?",":""), j->name, j->path, j->direction,
+                (i?",":""), name, pathbuf, j->direction,
                 j->active?"true":"false", j->done?"true":"false", j->failed?"true":"false",
                 (unsigned long long)j->bytes_done, (unsigned long long)j->bytes_total, (unsigned long long)j->bps);
         }
-        mutexUnlock(&s->jobs_lock);
-        off += snprintf(body+off, sizeof(body)-off, "]}");
+        if (off + 8 < sizeof(body)) off += snprintf(body+off, sizeof(body)-off, "]}");
+        else snprintf(body,sizeof(body),"{\"ok\":true,\"jobs\":[]}");
         send_simple(fd, 200, "OK", "application/json", body); return;
     }
-
-    if (strcmp(path, "/api/cancel") == 0) {
+if (strcmp(path, "/api/cancel") == 0) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }
     if (strcmp(path, "/api/copy") == 0) {
