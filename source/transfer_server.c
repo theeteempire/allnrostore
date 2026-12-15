@@ -1213,7 +1213,7 @@ static void handle_client(TransferServer* s, int fd) {
         if (statvfs("sdmc:/", &vfs) == 0) {
             free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
         }
-        char b[512];
+        char b[768];
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
 #endif
@@ -1248,30 +1248,28 @@ static void handle_client(TransferServer* s, int fd) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }
         if (strcmp(path, "/api/jobs") == 0) {
-        char body[8192]; size_t off=0;
-        int n = 0;
-        Job snap[TS_MAX_JOBS];
-        memset(snap, 0, sizeof(snap));
+        /* Stack-light response: avoid large Job[N] copy on limited thread stack. */
+        char body[4096]; size_t off=0;
+        off += snprintf(body+off, sizeof(body)-off, "{\"ok\":true,\"jobs\":[");
         mutexLock(&s->jobs_lock);
-        n = s->job_count;
+        int n = s->job_count;
         if (n > TS_MAX_JOBS) n = TS_MAX_JOBS;
-        for (int i=0;i<n;i++) snap[i] = s->jobs[i];
-        mutexUnlock(&s->jobs_lock);
-        off += snprintf(body+off, sizeof(body)-off, "{\"ok\":true,\"count\":%d,\"jobs\":[", n);
-        for (int i=0;i<n && off + 320 < sizeof(body); i++) {
-            Job* j=&snap[i];
-            char name[sizeof(j->name)]; char pathbuf[sizeof(j->path)];
-            snprintf(name,sizeof(name),"%s",j->name); name[sizeof(name)-1]=0;
-            snprintf(pathbuf,sizeof(pathbuf),"%s",j->path); pathbuf[sizeof(pathbuf)-1]=0;
-            /* minimal escaping for quotes/backslashes */
-            for (char *p=name; *p; ++p) { if (*p=='"' || *p=='\\') *p='_'; }
-            for (char *p=pathbuf; *p; ++p) { if (*p=='"' || *p=='\\') *p='_'; }
+        int emitted = 0;
+        for (int i=0;i<n && off + 300 < sizeof(body); i++) {
+            Job* j=&s->jobs[i];
+            char name[96]; char pathbuf[192];
+            snprintf(name,sizeof(name),"%.*s", (int)sizeof(j->name)-1, j->name);
+            snprintf(pathbuf,sizeof(pathbuf),"%.*s", (int)sizeof(j->path)-1, j->path);
+            for (char *p=name; *p; ++p) { if (*p=='"' || *p=='\\' || (unsigned char)*p < 32) *p='_'; }
+            for (char *p=pathbuf; *p; ++p) { if (*p=='"' || *p=='\\' || (unsigned char)*p < 32) *p='_'; }
             off += snprintf(body+off, sizeof(body)-off,
                 "%s{\"name\":\"%s\",\"path\":\"%s\",\"direction\":%d,\"active\":%s,\"done\":%s,\"failed\":%s,\"bytes_done\":%llu,\"bytes_total\":%llu,\"bps\":%llu}",
-                (i?",":""), name, pathbuf, j->direction,
+                (emitted?",":""), name, pathbuf, j->direction,
                 j->active?"true":"false", j->done?"true":"false", j->failed?"true":"false",
                 (unsigned long long)j->bytes_done, (unsigned long long)j->bytes_total, (unsigned long long)j->bps);
+            emitted++;
         }
+        mutexUnlock(&s->jobs_lock);
         if (off + 8 < sizeof(body)) off += snprintf(body+off, sizeof(body)-off, "]}");
         else snprintf(body,sizeof(body),"{\"ok\":true,\"jobs\":[]}");
         send_simple(fd, 200, "OK", "application/json", body); return;
