@@ -1,4 +1,14 @@
-﻿# All NRO Store (v4.0.3)
+# All NRO Store V5 (NEXUS)
+
+V5 (NEXUS) is a major UI/transfer refresh for **Nintendo Switch 2 + kaiHEN**: unified Transfer Nexus (USB + Wi-Fi), smarter large-file guidance, and a PC companion bridge for fast USB transfers.
+
+## V5 highlights (foundation)
+- Rebranded V5 NEXUS shell and transfer panel.
+- Unified transfer status/capabilities API (/api/status, /api/capabilities) for Wi-Fi/USB companion flows.
+- USB Turbo bridge (PC companion) positioned as the >4 GiB Windows path (MTP/Explorer remains for compatibility).
+- Wi-Fi transfer keeps chunked offset uploads (/api/create + /ul?offset=) for resumable/large transfers.
+
+## Previous (v4.0.3)
 
 All NRO Store is a homebrew store app for **Nintendo Switch 2 + kaiHEN**.
 

@@ -1,27 +1,17 @@
-﻿# جسر USB-للمتصفح — المواصفة التنفيذية (Ready to build)
+# NEXUS USB/Wi-Fi Companion (V5)
 
-## الهدف
-صفحة محلية في المتصفح على الكمبيوتر، تنقل الملفات إلى/من السويتش عبر USB بسرعة ~195 MiB/s، بدل Wi-Fi.
+Local PC companion for All NRO Store V5 (NEXUS).
 
-## المعمارية
-1. bridge.py: خادم HTTP على 127.0.0.1:8099 + واجهة ويب (سحب وإفلات).
-2. النقل عبر libusb (pyusb) إلى نقاط Turbo على السويتش (0x81/0x01، بروتوكول 0x9F01..0x9F0A) — نفسه المستخدم في tools/turbo-client.
-3. تنزيل: /dl/<path> يرحّل عبر ReadChunk؛ رفع: /ul/<path> عبر WriteChunk+Commit.
-4. شريط تقدم حقيقي من العميل (المتصفح يطلب /progress كل 500 ms).
+## Use
+```bash
+python bridge.py --open
+```
+Then open http://127.0.0.1:8099.
 
-## تجربة المستخدم
-- bridge.cmd: يشغل python bridge.py ويفتح http://127.0.0.1:8099 تلقائياً.
-- اختصار في Startup ليعمل مع الويندوز (اختياري).
-- أول استخدام فقط: تثبيت pyusb تلقائياً إن لم يوجد + نقرة Zadig (إن لم يكن WinUSB مربوطاً).
+## Modes
+- **USB Turbo (recommended):** best for very large files; avoids Windows Explorer MTP >4GiB failures.
+- **Wi-Fi (7777):** uses `/api/create` + `/ul?offset=` chunked upload, can resume by existing file size, verifies with `/api/hash`.
 
-## اختبار القبول
-1. أفتح الصفحة → أرى مساحة البطاقة والملفات.
-2. أسحب ملف 4 GiB → يعرض السرعة الحقيقية → يكتمل.
-3. أنزّل ملف 6 GiB → يكتمل.
-4. لا استخدام Wi-Fi إطلاقاً (وضع USB فقط).
-5. رسالة واضحة إن لم يكن WinUSB مربوطاً: زر يشرح خطوة Zadig.
-
-## الملفات
-- tools/bridge/bridge.py
-- tools/bridge/bridge.cmd
-- tools/bridge/README-عربي.md
+## Notes
+- USB mode needs `pyusb` + libusb/WinUSB binding for turbo_client.
+- This tool does not bypass DRM or unsupported install flows.

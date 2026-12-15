@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 // All NRO Store: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub releases/archives, verifies optional SHA-256, and installs
 // them under sdmc:/switch (or an explicit /iz2s module path). No NSP/NAND content.
@@ -42,9 +42,9 @@
 
 /* Public brand. The on-disk folder, catalog name and update repository stay
  * "allnrostore" is the canonical name. Legacy "sw2store" paths are migrated. */
-#define APP_BRAND "All NRO Store v" APP_VERSION
+#define APP_BRAND "All NRO Store v" APP_VERSION " (NEXUS)"
 #define APP_BRAND_TOP "ALL NRO"
-#define APP_BRAND_BOTTOM "STORE"
+#define APP_BRAND_BOTTOM "NEXUS"
 
 #define BREWSTORE_ROOT "sdmc:/allnrostore"
 #define LEGACY_SW2STORE_ROOT "sdmc:/sw2store"
@@ -3156,7 +3156,7 @@ static void open_transfer_panel(int tab) {
     if (g_transfer_tab == 1)
         set_status("USB panel. Y starts device mode. B closes, + exits.");
     else
-        set_status("Transfer panel. Port 7777 is open. B closes, + exits.");
+        set_status("Transfer Nexus (V5). Wi-Fi 7777 ready. USB Turbo recommended for >4 GiB. B closes, + exits.");
 }
 
 /// Starts/stops the vendored OunceMTP worker. The panel calls this from the
@@ -3168,30 +3168,25 @@ static void toggle_usb_mode(void) {
         if (g_wifi_paused_for_usb) {
             g_wifi_paused_for_usb = false;
             ensure_transfer_server();
-            set_status("USB stopped. Wi-Fi 7777 is available again.");
+            set_status("USB stopped. Wi-Fi 7777 remains available.");
         } else {
             set_status("USB transfer stopped.");
         }
     } else {
-        /* The reference USB app runs with no HTTP server at all. Pausing :7777
-         * hands the whole CPU and the SD queue to the MTP worker, then it is
-         * restored as soon as USB mode stops. */
-        if (g_transfer_server && g_transfer_enabled) {
-            transfer_server_stop(g_transfer_server);
-            g_transfer_server = NULL;
-            g_wifi_paused_for_usb = true;
+        /* V5 NEXUS: keep Wi-Fi (7777) available together with USB when possible.
+         * This preserves remote control/status and chunked Wi-Fi uploads while
+         * USB MTP/Turbo is active. User can still stop Wi-Fi manually from panel. */
+        if (!g_transfer_server && g_transfer_enabled) {
+            ensure_transfer_server();
         }
+        g_wifi_paused_for_usb = false;
         char usb_error[160] = "";
         if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
-            if (g_wifi_paused_for_usb) {
-                g_wifi_paused_for_usb = false;
-                ensure_transfer_server();
-            }
             set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
         } else {
             usb_meter_reset();
-            set_status(g_wifi_paused_for_usb
-                           ? "USB mode on, Wi-Fi paused. Plug the bottom USB-C port into the PC."
+            set_status(g_transfer_server
+                           ? "USB mode on. Wi-Fi 7777 stays available (NEXUS)."
                            : "USB mode on. Connect the bottom USB-C port to your PC.");
         }
     }
@@ -3355,19 +3350,19 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     ui_circle(ui, x + 24, y + 30, 9, (accent & 0x00ffffffu) | (64u << 24));
     ui_circle(ui, x + 24, y + 30, 5, accent);
     ui_text(ui, x + 42, y + 16, label, 17, COLOR_TEXT);
-    char link[128];
+    char link[160];
     if (!s->running)
-        snprintf(link, sizeof(link), "USB MTP · SD card appears as a drive");
+        snprintf(link, sizeof(link), "USB MTP (compat) - use Turbo for >4 GiB on Windows");
     else if (s->link_mps >= 1024)
-        snprintf(link, sizeof(link), "%s link · 5 Gbps",
+        snprintf(link, sizeof(link), "%s link - 5 Gbps (MTP compat; Turbo best for >4 GiB)",
                  mtp_server_link_label(s->link_mps));
     else if (s->link_mps >= 512)
-        snprintf(link, sizeof(link), "%s link · 480 Mbps",
+        snprintf(link, sizeof(link), "%s link - 480 Mbps (MTP compat; Turbo best for >4 GiB)",
                  mtp_server_link_label(s->link_mps));
     else
         snprintf(link, sizeof(link), "No USB link yet - check the cable");
-    ui_text(ui, x + 16, y + 46, link, 11,
-            s->link_mps ? COLOR_REINSTALL : COLOR_MUTED);
+    ui_text_truncated(ui, x + 16, y + 46, link, 10,
+                      s->link_mps ? COLOR_REINSTALL : COLOR_MUTED, left_w - 32);
     const int btn_w = 138;
     const int btn_h = 34;
     const int btn_x = x + left_w - btn_w - 16;
@@ -3657,7 +3652,7 @@ static void draw_shop_content(Ui* ui) {
     }
 
     if (g_show_transfer_panel) {
-        /* Transfer panel: flat surface with Wi-Fi and USB tabs. */
+        /* Transfer Nexus (V5): unified Wi-Fi + USB transfer panel. */
         const int panel_x = CONTENT_X + 8;
         const int panel_y = CONTENT_TOP - 6;
         const int panel_w = (UI_WIDTH - 18) - panel_x;
@@ -4541,15 +4536,10 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    const char* target = g_self_nro_path[0] ? g_self_nro_path : SELF_NRO_PATH;
-    /* Create the app folder when the running NRO lives in one. */
-    char parent[MAX_NRO_PATH];
-    snprintf(parent, sizeof(parent), "%s", target);
-    char* slash = strrchr(parent, '/');
-    if (slash && slash != parent) {
-        *slash = '\0';
-        path_mkdirs(parent);
-    }
+    /* V5 rule: self-update must always overwrite the canonical app NRO path. */
+    const char* target = SELF_NRO_PATH;
+    /* Ensure canonical app folder exists. */
+    path_mkdirs("sdmc:/switch/allnrostore");
     /* Write to temp then rename for safety. */
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", target);
@@ -9393,7 +9383,7 @@ int main(int argc, char** argv) {
                 changed = true;
             }
         } else if ((down & HidNpadButton_L) || key_test) {
-            /* L toggles the transfer panel; press again returns to All */
+            /* L toggles the Transfer Nexus panel; press again returns to All */
             if (g_show_transfer_panel) {
                 g_show_transfer_panel = false;
                 g_filter = FILTER_ALL;

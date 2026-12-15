@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <netinet/tcp.h>
 #include <sys/statvfs.h>
+#include <switch/crypto/sha256.h>
 
 #define TS_MAX_CLIENTS 4
 #define TS_MAX_CONN 24
@@ -978,7 +979,7 @@ static void handle_screen(TransferServer* s, int fd) {
 
 static const char REMOTE_HTML[] =
 "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>All NRO Store - Remote</title>"
+"<title>All NRO Store V5 NEXUS - Remote</title>"
 "<style>"
 "body{margin:0;background:#141720;color:#d9dbe8;font:14px system-ui,sans-serif}"
 ".top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#1d2233;border-bottom:1px solid #333a55;flex-wrap:wrap}"
@@ -1161,6 +1162,21 @@ static void handle_client(TransferServer* s, int fd) {
         char b[256]; snprintf(b,sizeof(b),"{\"ok\":true,\"exists\":true,\"size\":%llu,\"dir\":%s}",(unsigned long long)st.st_size,S_ISDIR(st.st_mode)?"true":"false");
         send_simple(fd,200,"OK","application/json",b); return;
     }
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/hash") == 0) {
+        char req[TS_MAX_PATH]={0}, fs[TS_MAX_PATH]={0}; query_get(query, "path", req, sizeof(req));
+        if (!req[0] || !safe_path(req, fs, sizeof(fs))) { send_json_error(fd,400,"bad path"); return; }
+        struct stat st; if (stat(fs,&st)!=0 || S_ISDIR(st.st_mode)) { send_json_error(fd,404,"not found"); return; }
+        FILE* f = fopen(fs, "rb");
+        if (!f) { send_json_error(fd,500,"open failed"); return; }
+        Sha256Context sha; sha256ContextCreate(&sha);
+        unsigned char bufh[65536]; size_t n; unsigned long long total=0;
+        while ((n=fread(bufh,1,sizeof(bufh),f))>0) { sha256ContextUpdate(&sha, bufh, (u32)n); total += (unsigned long long)n; }
+        fclose(f);
+        u8 digest[SHA256_HASH_SIZE]; sha256ContextGetHash(&sha, digest);
+        char hex[65]; for(int i=0;i<SHA256_HASH_SIZE;i++) snprintf(hex+i*2,3,"%02x",digest[i]); hex[64]=0;
+        char b[320]; snprintf(b,sizeof(b),"{\"ok\":true,\"path\":\"%s\",\"size\":%llu,\"sha256\":\"%s\"}", req, total, hex);
+        send_simple(fd,200,"OK","application/json",b); return;
+    }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
     if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
@@ -1197,12 +1213,15 @@ static void handle_client(TransferServer* s, int fd) {
         if (statvfs("sdmc:/", &vfs) == 0) {
             free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
         }
-        char b[384];
+        char b[512];
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
 #endif
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"" APP_VERSION "\"}",
+                 "{\"ok\":true,\"running\":true,\"nexus\":true,\"name\":\"All NRO Store\",\"product\":\"NEXUS\",\"version\":\"" APP_VERSION "\","
+                 "\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,"
+                 "\"transports\":{\"wifi_http\":true,\"usb_mtp\":true,\"usb_turbo_companion\":true},"
+                 "\"large_file_windows\":{\"recommended\":\"usb_turbo_companion\",\"mtp_explorer_over_4gib\":false}}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
@@ -1210,12 +1229,42 @@ static void handle_client(TransferServer* s, int fd) {
                  (unsigned long long)free_bytes);
         send_simple(fd, 200, "OK", "application/json", b); return;
     }
+    if (strcmp(path, "/api") == 0 || strcmp(path, "/api/capabilities") == 0 || strcmp(path, "/api/nexus") == 0) {
+        char b[640];
+#ifndef APP_VERSION
+#define APP_VERSION "dev"
+#endif
+        snprintf(b, sizeof(b),
+                 "{\"ok\":true,\"nexus\":true,\"name\":\"All NRO Store\",\"version\":\"" APP_VERSION "\","
+                 "\"api\":[\"/api/status\",\"/api/capabilities\",\"/api/list\",\"/api/stat\",\"/api/hash\",\"/api/mkdir\",\"/api/delete\",\"/api/rename\",\"/api/move\",\"/api/create\",\"/ul/{path}?offset=\",\"/dl/{path}\",\"/api/screen.bmp\",\"/api/remote\",\"/api/input\",\"/api/touch\"],"
+                 "\"transports\":{\"wifi_http\":{\"enabled\":true,\"port\":%u,\"chunked_upload\":true,\"offset_bytes\":true,\"resume_model\":\"offset\"},"
+                 "\"usb_mtp\":{\"enabled\":true,\"mode\":\"compatibility\",\"windows_explorer_over_4gib\":false},"
+                 "\"usb_turbo_companion\":{\"enabled\":true,\"mode\":\"recommended_for_large_files\",\"offset_64bit\":true,\"requires_pc_companion\":true}},"
+                 "\"notes\":{\"windows_large_files\":\"Use USB Turbo PC companion for files over 4 GiB. Windows Explorer MTP may abort >4 GiB.\"}}",
+                 (unsigned)s->port);
+        send_simple(fd, 200, "OK", "application/json", b); return;
+    }
     if (strcmp(path, "/api/login") == 0 || strcmp(path, "/api/logout") == 0) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }
     if (strcmp(path, "/api/jobs") == 0) {
-        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true,\"jobs\":[]}"); return;
+        char body[8192]; size_t off=0;
+        off += snprintf(body+off, sizeof(body)-off, "{\"ok\":true,\"count\":%d,\"jobs\":[", s->job_count);
+        mutexLock(&s->jobs_lock);
+        int n = s->job_count;
+        for (int i=0;i<n && off + 280 < sizeof(body); i++) {
+            Job* j=&s->jobs[i];
+            off += snprintf(body+off, sizeof(body)-off,
+                "%s{\"name\":\"%s\",\"path\":\"%s\",\"direction\":%d,\"active\":%s,\"done\":%s,\"failed\":%s,\"bytes_done\":%llu,\"bytes_total\":%llu,\"bps\":%llu}",
+                (i?",":""), j->name, j->path, j->direction,
+                j->active?"true":"false", j->done?"true":"false", j->failed?"true":"false",
+                (unsigned long long)j->bytes_done, (unsigned long long)j->bytes_total, (unsigned long long)j->bps);
+        }
+        mutexUnlock(&s->jobs_lock);
+        off += snprintf(body+off, sizeof(body)-off, "]}");
+        send_simple(fd, 200, "OK", "application/json", body); return;
     }
+
     if (strcmp(path, "/api/cancel") == 0) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }

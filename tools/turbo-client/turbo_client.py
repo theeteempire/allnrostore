@@ -10,7 +10,7 @@ talks to it directly through libusb. Measured on the console: ~306 MiB/s for a
 
 Setup (Windows, once):
   1. pip install pyusb libusb-package
-  2. On the console: All NRO Store -> Transfer panel -> USB tab -> press Y.
+  2. On the console: All NRO Store V5 (NEXUS) -> Transfer Nexus -> USB tab -> press Y.
   3. Plug the bottom USB-C port into the PC.
   4. Run:  python turbo_client.py devices
      It prints the Switch 2 MTP interface.
