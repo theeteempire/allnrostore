@@ -3329,7 +3329,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
                 break;
             case ST_SESSION:
                 label = "Connected - idle";
-                hint = "Browse All NRO Store from your PC file manager.";
+                hint = "Explorer works now. For top speed run the USB bridge: allnrostore-bridge.zip from the release.";
                 accent = COLOR_GREEN;
                 break;
             case ST_TRANSFER:
