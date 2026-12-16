@@ -6286,6 +6286,11 @@ static void remove_package(const HbPackage* package) {
            after a normal file-list uninstall. */
         char canonical[MAX_NRO_PATH] = "";
         package_canonical_nro(package, canonical, sizeof(canonical));
+        /* Packages installed by file name may not have a canonical path; fall
+         * back to the file we actually installed so the app folder is still
+         * removed as a whole instead of only losing the file list entries. */
+        if (!canonical[0] && installed_file[0])
+            snprintf(canonical, sizeof(canonical), "%s", installed_file);
         if (canonical[0]) {
             char app_dir[512];
             snprintf(app_dir, sizeof(app_dir), "%s", canonical);
