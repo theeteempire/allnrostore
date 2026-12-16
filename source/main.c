@@ -6116,6 +6116,34 @@ static void prune_empty_parents(char* path) {
     }
 }
 
+/* Removes every empty folder directly under /switch, so a half-removed app
+ * cannot leave a blank entry in hbMenu. rmdir() only succeeds on empty dirs,
+ * so a folder that still holds files is never touched. */
+static int remove_empty_child_dirs(const char* root) {
+    DIR* dir = opendir(root);
+    if (!dir)
+        return 0;
+    int removed = 0;
+    struct dirent* entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.')
+            continue;
+        char path[1024];
+        const int n = snprintf(path, sizeof(path), "%s/%s", root, entry->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path))
+            continue;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        if (is_protected_path(path))
+            continue;
+        if (rmdir(path) == 0)
+            removed++;
+    }
+    closedir(dir);
+    return removed;
+}
+
 static bool is_safe_app_dir(const char* path) {
     if (!path || strncmp(path, "sdmc:/switch/", 13) != 0)
         return false;
@@ -6289,6 +6317,13 @@ static void remove_package(const HbPackage* package) {
     char path[512];
     if (state_path(package, path, sizeof(path)) == 0)
         remove(path);
+    /* A folder that lost its files can survive (a stray file, a busy handle)
+     * and then shows up as an empty entry in hbMenu. Drop empty folders now. */
+    {
+        const int swept = remove_empty_child_dirs("sdmc:/switch");
+        if (swept > 0)
+            log_event("cleanup empty folders after delete: %d", swept);
+    }
     invalidate_visible();
     shortcuts_remove(SHORTCUTS_PATH, package->name);
     clamp_selection();
