@@ -367,7 +367,10 @@ int kaihen_plugins_scan(KaihenPluginInfo* out, int max, KaihenSha256Fn sha256_fn
         if (!is_dir_path(subdir))
             continue;
         KaihenPluginInfo* info = &out[count];
-        snprintf(info->name, sizeof(info->name), "%s", entry->d_name);
+        const size_t name_length = strlen(entry->d_name);
+        if (name_length == 0 || name_length >= sizeof(info->name))
+            continue;
+        memcpy(info->name, entry->d_name, name_length + 1);
         if (kaihen_plugin_paths(info->name, info->dir, sizeof(info->dir),
                                 info->nso_path, sizeof(info->nso_path),
                                 info->toolbox_path, sizeof(info->toolbox_path)) != 0)
@@ -381,8 +384,11 @@ int kaihen_plugins_scan(KaihenPluginInfo* out, int max, KaihenSha256Fn sha256_fn
                 struct dirent* se;
                 while ((se = readdir(sub)) != NULL) {
                     if (ends_with_ci_local(se->d_name, ".nso")) {
-                        snprintf(info->nso_path, sizeof(info->nso_path), "%s/%s", subdir, se->d_name);
-                        found = true;
+                        const size_t needed = strlen(subdir) + 1 + strlen(se->d_name) + 1;
+                        if (needed <= sizeof(info->nso_path)) {
+                            snprintf(info->nso_path, sizeof(info->nso_path), "%s/%s", subdir, se->d_name);
+                            found = true;
+                        }
                         break;
                     }
                 }
