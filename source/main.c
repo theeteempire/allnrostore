@@ -2433,7 +2433,6 @@ enum {
     SIDEBAR_NAV_SEARCH,
     SIDEBAR_NAV_VIEW,
     SIDEBAR_NAV_SETTINGS,
-    SIDEBAR_NAV_PLUGINS,
     SIDEBAR_NAV_COUNT
 };
 
@@ -2456,6 +2455,15 @@ static int sidebar_count(int category, int filter) {
         if (filter == FILTER_NOT_INSTALLED && installed)
             continue;
         total++;
+    }
+    return total;
+}
+
+static int plugins_sidebar_count(void) {
+    int total = 0;
+    for (int i = 0; i < g_manifest.count; i++) {
+        if (g_manifest.items[i].kaihen_plugin)
+            total++;
     }
     return total;
 }
@@ -2588,9 +2596,17 @@ static void draw_sidebar(Ui* ui) {
     ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
     y += 20;
     for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
-        draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
-                          g_category == i, kCategoryColors[i], TCH_CATEGORY, i,
-                          SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
+        if (i == CAT_OTHER) {
+            /* Plugins takes the last category slot (Other) so it reads as a
+             * first-class sidebar entry instead of a small footer button. */
+            draw_sidebar_item(ui, y, "Plugins", plugins_sidebar_count(),
+                              g_plugins_screen, kCategoryColors[i], TCH_NAV_PLUGINS, 0,
+                              SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
+        } else {
+            draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
+                              g_category == i, kCategoryColors[i], TCH_CATEGORY, i,
+                              SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
+        }
         y += 40;
     }
 
@@ -2599,11 +2615,9 @@ static void draw_sidebar(Ui* ui) {
     draw_sidebar_action(ui, 10, 562, SIDEBAR_WIDTH - 20, 34,
                         g_search[0] ? "Search *" : "Search", false,
                         SIDEBAR_NAV_SEARCH, TCH_FOOTER_FIND, 0);
-    draw_sidebar_action(ui, 10, 602, 52, 32, g_list_view ? "List" : "Grid", false,
+    draw_sidebar_action(ui, 10, 602, 70, 32, g_list_view ? "List" : "Grid", false,
                         SIDEBAR_NAV_VIEW, TCH_FOOTER_VIEW, 0);
-    draw_sidebar_action(ui, 66, 602, 62, 32, "Plugins", false,
-                        SIDEBAR_NAV_PLUGINS, TCH_NAV_PLUGINS, 0);
-    draw_sidebar_action(ui, 132, 602, 52, 32, "Settings", false,
+    draw_sidebar_action(ui, 88, 602, 70, 32, "Settings", false,
                         SIDEBAR_NAV_SETTINGS, TCH_NAV_SETTINGS, 0);
 
     ui_text(ui, 14, 646, "v" APP_VERSION, 10, RGBA8(104, 116, 146, 255));
@@ -8220,6 +8234,11 @@ static void activate_sidebar_index(int index) {
         draw_shop(g_ui);
         return;
     }
+    if (index == SIDEBAR_NAV_CATEGORY_LAST) {
+        /* The Other slot in the rail is Plugins (see draw_sidebar). */
+        open_plugins_screen();
+        return;
+    }
     if (index >= SIDEBAR_NAV_CATEGORY_FIRST && index <= SIDEBAR_NAV_CATEGORY_LAST) {
         g_category = CAT_SYSTEM + (index - SIDEBAR_NAV_CATEGORY_FIRST);
         g_filter = FILTER_ALL;
@@ -8253,10 +8272,6 @@ static void activate_sidebar_index(int index) {
         g_settings_screen = true;
         g_setting_row = 0;
         draw_settings(g_ui);
-        return;
-    }
-    if (index == SIDEBAR_NAV_PLUGINS) {
-        open_plugins_screen();
         return;
     }
 }
@@ -8300,7 +8315,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_settings(g_ui);
             return true;
         case TCH_NAV_PLUGINS:
-            sidebar_set_focus(SIDEBAR_NAV_PLUGINS);
+            sidebar_set_focus(SIDEBAR_NAV_CATEGORY_LAST);
             open_plugins_screen();
             return true;
         case TCH_ITEM:
