@@ -2195,6 +2195,7 @@ bool mtp_init(const mtp_config_t *cfg)
     g_resp      = aligned_alloc(0x1000, CMD_BUF_SZ);
     dbuf_init(&g_db);
     if (!g_buf[0] || !g_buf[1] || !g_align_buf || !g_cmd || !g_resp) return false;
+    status_log("USB DMA buffers: ping-pong %u MiB x2 (8 MiB target for USB 3)", (unsigned)(g_buf_sz >> 20));
     return objdb_init(cfg->root_path);
 }
 
