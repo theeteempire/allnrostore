@@ -289,6 +289,17 @@ int kaihen_plugin_paths(const char* name, char* dir, size_t dir_size,
     return 0;
 }
 
+static int join_path(char* out, size_t out_size, const char* left, const char* right) {
+    const size_t left_length = strlen(left);
+    const size_t right_length = strlen(right);
+    if (left_length + 1 + right_length + 1 > out_size)
+        return -1;
+    memcpy(out, left, left_length);
+    out[left_length] = '/';
+    memcpy(out + left_length + 1, right, right_length + 1);
+    return 0;
+}
+
 static bool is_dir_path(const char* path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
@@ -314,12 +325,24 @@ static int copy_tree_into(const char* src, const char* dst, FILE* manifest,
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
         char s[640], d[640], rel[512];
-        snprintf(s, sizeof(s), "%s/%s", src, entry->d_name);
-        snprintf(d, sizeof(d), "%s/%s", dst, entry->d_name);
-        if (rel_prefix && rel_prefix[0])
-            snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, entry->d_name);
-        else
-            snprintf(rel, sizeof(rel), "%s", entry->d_name);
+        if (join_path(s, sizeof(s), src, entry->d_name) != 0 ||
+            join_path(d, sizeof(d), dst, entry->d_name) != 0) {
+            closedir(dir);
+            return -1;
+        }
+        if (rel_prefix && rel_prefix[0]) {
+            if (join_path(rel, sizeof(rel), rel_prefix, entry->d_name) != 0) {
+                closedir(dir);
+                return -1;
+            }
+        } else {
+            const size_t rel_length = strlen(entry->d_name);
+            if (rel_length + 1 > sizeof(rel)) {
+                closedir(dir);
+                return -1;
+            }
+            memcpy(rel, entry->d_name, rel_length + 1);
+        }
         if (is_dir_path(s)) {
             const int sub = copy_tree_into(s, d, manifest, sha256_fn, rel);
             if (sub < 0) {
@@ -384,11 +407,8 @@ int kaihen_plugins_scan(KaihenPluginInfo* out, int max, KaihenSha256Fn sha256_fn
                 struct dirent* se;
                 while ((se = readdir(sub)) != NULL) {
                     if (ends_with_ci_local(se->d_name, ".nso")) {
-                        const size_t needed = strlen(subdir) + 1 + strlen(se->d_name) + 1;
-                        if (needed <= sizeof(info->nso_path)) {
-                            snprintf(info->nso_path, sizeof(info->nso_path), "%s/%s", subdir, se->d_name);
+                        if (join_path(info->nso_path, sizeof(info->nso_path), subdir, se->d_name) == 0)
                             found = true;
-                        }
                         break;
                     }
                 }
