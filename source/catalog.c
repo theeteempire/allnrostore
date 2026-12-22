@@ -2,6 +2,7 @@
 #include "catalog.h"
 
 #include "json_util.h"
+#include "kaihen_plugins.h"
 #include "path_safe.h"
 
 #include <ctype.h>
@@ -144,7 +145,15 @@ static int valid_member(const char* member) {
     if (member[0] == '/' || strstr(member, "..") || strchr(member, '\\') ||
         strchr(member, ':'))
         return 0;
-    return ends_with_ci(member, ".nro") ? 1 : 0;
+    return (ends_with_ci(member, ".nro") || ends_with_ci(member, ".nso")) ? 1 : 0;
+}
+
+static int valid_plugin_target(const char* target, const char* plugin_name) {
+    char expected[320];
+    if (!kaihen_plugin_name_valid(plugin_name))
+        return 0;
+    snprintf(expected, sizeof(expected), "%s/%s", KAIHEN_PLUGINS_ROOT, plugin_name);
+    return strcasecmp(target, expected) == 0;
 }
 
 static int valid_variant(const char* variant) {
@@ -249,8 +258,21 @@ static int parse_entry(const char* json, const jsmntok_t* tokens, int count, int
         get_optional(json, tokens, count, object, "archive_sha256", pkg->archive_sha256,
                      sizeof(pkg->archive_sha256)) != 0 ||
         get_optional(json, tokens, count, object, "source", pkg->source, sizeof(pkg->source)) != 0 ||
+        get_optional(json, tokens, count, object, "kind", pkg->kind, sizeof(pkg->kind)) != 0 ||
+        get_optional(json, tokens, count, object, "plugin_name", pkg->plugin_name,
+                     sizeof(pkg->plugin_name)) != 0 ||
         get_optional(json, tokens, count, object, "category", pkg->category, sizeof(pkg->category)) != 0)
         return fail(err, err_size, "field is too long");
+    if (!pkg->kind[0] && json_object_has(json, tokens, count, object, "type"))
+        (void)get_optional(json, tokens, count, object, "type", pkg->kind, sizeof(pkg->kind));
+    pkg->kaihen_plugin = strcasecmp(pkg->kind, "kaihen-plugin") == 0 ||
+                         strcasecmp(pkg->kind, "kaihen_plugin") == 0;
+    if (pkg->kaihen_plugin) {
+        if (!pkg->plugin_name[0])
+            snprintf(pkg->plugin_name, sizeof(pkg->plugin_name), "%s", pkg->name);
+        if (!kaihen_plugin_name_valid(pkg->plugin_name))
+            return fail(err, err_size, "invalid kaihen plugin name");
+    }
     if (!pkg->category[0])
         strcpy(pkg->category, "other");
     if (!valid_category(pkg->category))
@@ -285,8 +307,22 @@ static int parse_entry(const char* json, const jsmntok_t* tokens, int count, int
         return fail(err, err_size, "icon is not https");
     if (!pkg->local_only && !plain_asset(pkg->asset))
         return fail(err, err_size, "invalid asset");
-    if (has_target && !valid_target(pkg->target))
+    if (pkg->kaihen_plugin) {
+        if (!has_target)
+            snprintf(pkg->target, sizeof(pkg->target), "%s/%s",
+                     KAIHEN_PLUGINS_ROOT, pkg->plugin_name);
+        if (!valid_plugin_target(pkg->target, pkg->plugin_name))
+            return fail(err, err_size, "invalid kaihen plugin target");
+        pkg->target_explicit = true;
+        if (!pkg->local_only &&
+            !kaihen_plugin_package_ok(pkg->asset, pkg->download_url, pkg->description,
+                                      pkg->sha256, pkg->member))
+            return fail(err, err_size, "kaihen plugin must be a Switch 2 .nso with SHA-256");
+        if (!pkg->local_only && !pkg->member[0] && !ends_with_ci(pkg->asset, ".nso"))
+            return fail(err, err_size, "kaihen plugin needs an .nso member or asset");
+    } else if (has_target && !valid_target(pkg->target)) {
         return fail(err, err_size, "invalid target");
+    }
     if (pkg->install_as[0] && !valid_install_path(pkg->install_as))
         return fail(err, err_size, "invalid install_as");
     if (pkg->alias[0] &&

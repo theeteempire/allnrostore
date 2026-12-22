@@ -16,6 +16,8 @@ jobs:
           ./test_text_util
           cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_version.c source/version.c -o test_version
           ./test_version
+          cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_kaihen_plugins.c source/kaihen_plugins.c -o test_kaihen_plugins
+          ./test_kaihen_plugins
 
   build:
     runs-on: ubuntu-latest

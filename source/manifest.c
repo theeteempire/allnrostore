@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.h"
+#include "kaihen_plugins.h"
 #include "path_safe.h"
 #include "json_util.h"
 
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define MANIFEST_MAX_BYTES (256 * 1024)
 #define MANIFEST_MAX_TOKENS 4096
@@ -335,7 +337,30 @@ int manifest_load(const char* path, HbManifest* manifest, char* err, size_t err_
             free(text);
             return fail(err, err_size, "marker must be a safe sdmc path");
         }
-        if (!valid_target(pkg->target)) {
+        {
+            char kind[32] = "";
+            object_get(text, tokens, count, object, "kind", kind, sizeof(kind));
+            if (!kind[0])
+                object_get(text, tokens, count, object, "type", kind, sizeof(kind));
+            pkg->kaihen_plugin = strcasecmp(kind, "kaihen-plugin") == 0 ||
+                                 strcasecmp(kind, "kaihen_plugin") == 0;
+            snprintf(pkg->kind, sizeof(pkg->kind), "%s", kind);
+            if (object_get(text, tokens, count, object, "plugin_name", pkg->plugin_name,
+                           sizeof(pkg->plugin_name)) != 0 || !pkg->plugin_name[0])
+                snprintf(pkg->plugin_name, sizeof(pkg->plugin_name), "%s", pkg->name);
+        }
+        if (pkg->kaihen_plugin) {
+            char expected[320];
+            snprintf(expected, sizeof(expected), "%s/%s", KAIHEN_PLUGINS_ROOT, pkg->plugin_name);
+            if (!kaihen_plugin_name_valid(pkg->plugin_name) ||
+                (pkg->target_explicit && strcasecmp(pkg->target, expected) != 0)) {
+                free(tokens);
+                free(text);
+                return fail(err, err_size, "invalid kaihen plugin target");
+            }
+            if (!pkg->target_explicit)
+                snprintf(pkg->target, sizeof(pkg->target), "%s", expected);
+        } else if (!valid_target(pkg->target)) {
             free(tokens);
             free(text);
             return fail(err, err_size, "target must be under sdmc:/switch/");

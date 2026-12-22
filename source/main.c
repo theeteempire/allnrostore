@@ -28,6 +28,7 @@
 #include "mtp_server.h"
 #include "usbmtp/status.h"
 #include "json_util.h"
+#include "kaihen_plugins.h"
 #include "manifest.h"
 #include "release.h"
 #include "readme.h"
@@ -185,10 +186,11 @@ static void apply_ui_theme(int index) {
 #define CARD_ICON_SIZE 88
 
 static bool is_protected_path(const char* path) {
+    /* Protect only core boot/self paths. Other apps (including SW2Transfer)
+     * must remain installable/updatable like normal catalog entries. */
     static const char* const protected_paths[] = {
         "sdmc:/hbmenu.nro",
         "sdmc:/switch/ounceshell/ounceshell.nro",
-        "sdmc:/switch/sw2transfer/sw2transfer.nro",
         "sdmc:/switch/allnrostore/allnrostore.nro",
     };
     for (size_t i = 0; i < sizeof(protected_paths) / sizeof(protected_paths[0]); i++) {
@@ -259,6 +261,7 @@ static int g_version_count;
 static ReleaseChoice g_version_choices[RELEASE_CHOICES_MAX];
 static HbPackage* g_version_package;
 static bool g_settings_screen;
+static bool g_plugins_screen;
 static int g_setting_row;
 static char g_search[96];
 enum {
@@ -406,6 +409,9 @@ typedef enum {
     TCH_CATEGORY,
     TCH_FILTER,
     TCH_NAV_SETTINGS,
+    TCH_NAV_PLUGINS,
+    TCH_PLUGIN_ROW,
+    TCH_PLUGIN_BACK,
     TCH_TRANSFER_TOGGLE,
     TCH_TRANSFER_TAB_NET,
     TCH_TRANSFER_TAB_USB,
@@ -1605,7 +1611,7 @@ static void rebuild_visible(void) {
         HbPackage* package = &g_manifest.items[i];
         const bool in_category = g_category == CAT_ALL ||
                                  package_category_index(package) == g_category;
-        if (in_category && package_matches_status(package) &&
+        if (!package->kaihen_plugin && in_category && package_matches_status(package) &&
             package_matches_search(package))
             g_visible[g_visible_count++] = package;
     }
@@ -2427,6 +2433,7 @@ enum {
     SIDEBAR_NAV_SEARCH,
     SIDEBAR_NAV_VIEW,
     SIDEBAR_NAV_SETTINGS,
+    SIDEBAR_NAV_PLUGINS,
     SIDEBAR_NAV_COUNT
 };
 
@@ -2436,6 +2443,8 @@ static int sidebar_count(int category, int filter) {
     int total = 0;
     for (int i = 0; i < g_manifest.count; i++) {
         const HbPackage* package = &g_manifest.items[i];
+        if (package->kaihen_plugin)
+            continue;
         if (category != CAT_ALL && package_category_index(package) != category)
             continue;
         const InstalledState* state = package_state(package);
@@ -2590,9 +2599,11 @@ static void draw_sidebar(Ui* ui) {
     draw_sidebar_action(ui, 10, 562, SIDEBAR_WIDTH - 20, 34,
                         g_search[0] ? "Search *" : "Search", false,
                         SIDEBAR_NAV_SEARCH, TCH_FOOTER_FIND, 0);
-    draw_sidebar_action(ui, 10, 602, 70, 32, g_list_view ? "List" : "Grid", false,
+    draw_sidebar_action(ui, 10, 602, 52, 32, g_list_view ? "List" : "Grid", false,
                         SIDEBAR_NAV_VIEW, TCH_FOOTER_VIEW, 0);
-    draw_sidebar_action(ui, 88, 602, 70, 32, "Settings", false,
+    draw_sidebar_action(ui, 66, 602, 62, 32, "Plugins", false,
+                        SIDEBAR_NAV_PLUGINS, TCH_NAV_PLUGINS, 0);
+    draw_sidebar_action(ui, 132, 602, 52, 32, "Settings", false,
                         SIDEBAR_NAV_SETTINGS, TCH_NAV_SETTINGS, 0);
 
     ui_text(ui, 14, 646, "v" APP_VERSION, 10, RGBA8(104, 116, 146, 255));
@@ -4944,6 +4955,295 @@ static void draw_settings(Ui* ui) {
         x += width + 8;
     }
     ui_end(ui);
+}
+
+/* ---------------- kaiHEN Plugins (Switch 2 only) ----------------
+ * Plugins live in /kaihen/plugins/<name>/<name>.nso (+ toolbox.json), the
+ * layout added by kaiHEN 20261219.1. This screen never moves/deletes
+ * anything outside that root: loose /kaihen/plugins/*.nso files are left
+ * for kaiHEN's own auto-migration, and /switch/* is never touched here. */
+typedef struct {
+    bool installed;
+    int installed_index;
+    int package_index;
+    char name[64];
+} PluginRow;
+
+static KaihenPluginInfo g_plugins_installed[KAIHEN_PLUGIN_MAX];
+static int g_plugins_installed_count;
+static PluginRow g_plugin_rows[160];
+static int g_plugin_row_count;
+static int g_plugin_selected;
+static int g_plugin_scroll;
+
+static void plugins_refresh(void) {
+    g_plugins_installed_count = kaihen_plugins_scan(
+        g_plugins_installed, KAIHEN_PLUGIN_MAX, file_sha256);
+    if (g_plugins_installed_count < 0)
+        g_plugins_installed_count = 0;
+    g_plugin_row_count = 0;
+    for (int i = 0; i < g_plugins_installed_count && g_plugin_row_count < 160; i++) {
+        PluginRow* row = &g_plugin_rows[g_plugin_row_count++];
+        memset(row, 0, sizeof(*row));
+        row->installed = true;
+        row->installed_index = i;
+        row->package_index = -1;
+        snprintf(row->name, sizeof(row->name), "%s", g_plugins_installed[i].name);
+    }
+    for (int i = 0; i < g_manifest.count && g_plugin_row_count < 160; i++) {
+        const HbPackage* pkg = &g_manifest.items[i];
+        if (!pkg->kaihen_plugin)
+            continue;
+        bool already = false;
+        for (int j = 0; j < g_plugins_installed_count; j++) {
+            if (strcasecmp(g_plugins_installed[j].name, pkg->plugin_name) == 0) {
+                already = true;
+                break;
+            }
+        }
+        if (already)
+            continue;
+        PluginRow* row = &g_plugin_rows[g_plugin_row_count++];
+        memset(row, 0, sizeof(*row));
+        row->installed = false;
+        row->installed_index = -1;
+        row->package_index = i;
+        snprintf(row->name, sizeof(row->name), "%s", pkg->plugin_name);
+    }
+    if (g_plugin_selected >= g_plugin_row_count)
+        g_plugin_selected = g_plugin_row_count ? g_plugin_row_count - 1 : 0;
+    if (g_plugin_selected < 0)
+        g_plugin_selected = 0;
+}
+
+static void draw_plugins(Ui* ui) {
+    if (!ui)
+        return;
+    touch_targets_clear();
+    touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_PLUGIN_BACK, 0);
+    ui_begin(ui);
+    ui_clear(ui, COLOR_BACKGROUND);
+    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
+    ui_text(ui, 24, 14, "kaiHEN Plugins (Switch 2)", 24, COLOR_TEXT);
+    ui_text_truncated(ui, 24, 62,
+                      "Folder layout needs kaiHEN 20261219.1+  |  /kaihen/plugins/<name>/<name>.nso",
+                      13, COLOR_MUTED, UI_WIDTH - 48);
+    const int visible_rows = 8;
+    if (g_plugin_scroll > g_plugin_row_count - visible_rows)
+        g_plugin_scroll = g_plugin_row_count > visible_rows ? g_plugin_row_count - visible_rows : 0;
+    if (g_plugin_scroll < 0)
+        g_plugin_scroll = 0;
+    if (g_plugin_selected < g_plugin_scroll)
+        g_plugin_scroll = g_plugin_selected;
+    if (g_plugin_selected >= g_plugin_scroll + visible_rows)
+        g_plugin_scroll = g_plugin_selected - visible_rows + 1;
+    if (!g_plugin_row_count) {
+        ui_text(ui, 40, 120, "No kaiHEN plugins found in the catalog or on the SD card.", 16, COLOR_MUTED);
+        ui_text(ui, 40, 150, "Installed plugins appear here automatically from /kaihen/plugins/.", 13, COLOR_MUTED);
+    }
+    for (int slot = 0; slot < visible_rows; slot++) {
+        const int index = g_plugin_scroll + slot;
+        if (index >= g_plugin_row_count)
+            break;
+        const PluginRow* row = &g_plugin_rows[index];
+        const int y = 92 + slot * 66;
+        const bool selected = index == g_plugin_selected;
+        if (selected)
+            ui_rect(ui, 24, y, UI_WIDTH - 48, 60, COLOR_CARD_HOVER);
+        touch_add(24, y, UI_WIDTH - 48, 60, TCH_PLUGIN_ROW, index);
+        char line[384];
+        if (row->installed) {
+            const KaihenPluginInfo* info = &g_plugins_installed[row->installed_index];
+            ui_text(ui, 40, y + 8, info->name, 17, COLOR_TEXT);
+            snprintf(line, sizeof(line), "installed  auto_start:%s  priority:%d  reboot:%s%s%s%s",
+                     info->auto_start ? "On" : "Off", info->load_priority,
+                     info->requires_reboot ? "Yes" : "No",
+                     info->status[0] ? "  kaiHEN: " : "", info->status,
+                     info->has_toolbox ? "" : "  (no toolbox.json)");
+            ui_text_truncated(ui, 40, y + 34, line, 13, COLOR_ACCENT, UI_WIDTH - 80);
+        } else {
+            const HbPackage* pkg = &g_manifest.items[row->package_index];
+            ui_text(ui, 40, y + 8, pkg->title[0] ? pkg->title : pkg->name, 17, COLOR_TEXT);
+            snprintf(line, sizeof(line), "%s  by %s  v%s  %s", pkg->plugin_name,
+                     pkg->author, pkg->version,
+                     pkg->published[0] ? pkg->published : "");
+            ui_text_truncated(ui, 40, y + 34, line, 13, COLOR_ACCENT, UI_WIDTH - 80);
+        }
+    }
+    ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
+    if (g_status[0])
+        ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
+    const char* labels[] = {"A install / toggle auto_start", "X refresh", "B close"};
+    const TouchKind kinds[] = {TCH_PLUGIN_ROW, TCH_PLUGIN_ROW, TCH_PLUGIN_BACK};
+    int x = 24;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const int width = ui_text_width(ui, labels[i], 12) + 16;
+        ui_rect(ui, x, 688, width, 24, COLOR_CARD);
+        ui_text(ui, x + 8, 694, labels[i], 12, COLOR_MUTED);
+        touch_add(x, 688, width, 24, kinds[i], i == 0 ? g_plugin_selected : (i == 1 ? -2 : 0));
+        x += width + 8;
+    }
+    ui_end(ui);
+}
+
+static void plugins_rollback(const char* backup_dir, const char* reason) {
+    if (backup_dir && backup_dir[0])
+        kaihen_plugins_restore(backup_dir);
+    plugins_refresh();
+    log_event("FAIL kaihen-plugin: %s (restored backup %s)", reason,
+              backup_dir && backup_dir[0] ? backup_dir : "(none)");
+    set_status("Plugin install failed (%s). Backup restored.", reason);
+}
+
+static void install_kaihen_plugin(const HbPackage* pkg) {
+    char dir[512], nso_path[512], toolbox_path[512];
+    if (!pkg->kaihen_plugin || pkg->local_only ||
+        kaihen_plugin_paths(pkg->plugin_name, dir, sizeof(dir), nso_path, sizeof(nso_path),
+                            toolbox_path, sizeof(toolbox_path)) != 0 ||
+        !kaihen_plugin_package_ok(pkg->asset, pkg->download_url, pkg->description,
+                                  pkg->sha256, pkg->member)) {
+        set_status("%s is not a verified Switch 2 kaiHEN plugin.", pkg->title);
+        draw_plugins(g_ui);
+        return;
+    }
+    if (!g_network_ready) {
+        set_status("Network is unavailable.");
+        draw_plugins(g_ui);
+        return;
+    }
+    /* Backup first; nothing is written until download + SHA-256 both pass. */
+    char backup_dir[640] = "";
+    if (kaihen_plugins_backup(backup_dir, sizeof(backup_dir), file_sha256) != 0) {
+        set_status("Could not back up /kaihen/plugins; nothing installed.");
+        draw_plugins(g_ui);
+        return;
+    }
+    path_mkdirs(CACHE_DIR);
+    char cache[640];
+    snprintf(cache, sizeof(cache), "%s/plugin-download", CACHE_DIR);
+    set_status("Downloading plugin %s ...", pkg->plugin_name);
+    draw_plugins(g_ui);
+    char hash[65] = "";
+    char error[256] = "";
+    if (http_download(pkg->download_url, cache, hash, error, sizeof(error)) != 0) {
+        plugins_rollback(backup_dir, "download failed");
+        draw_plugins(g_ui);
+        return;
+    }
+    const char* expected_archive = pkg->member[0] && pkg->archive_sha256[0]
+                                       ? pkg->archive_sha256
+                                       : pkg->sha256;
+    if (strcasecmp(hash, expected_archive) != 0) {
+        remove(cache);
+        plugins_rollback(backup_dir, "archive SHA-256 mismatch");
+        draw_plugins(g_ui);
+        return;
+    }
+    if (path_mkdirs(dir) != 0) {
+        plugins_rollback(backup_dir, "cannot create plugin folder");
+        draw_plugins(g_ui);
+        return;
+    }
+    char out_name[128];
+    snprintf(out_name, sizeof(out_name), "%s.nso", pkg->plugin_name);
+    int extract_ok;
+    if (pkg->member[0])
+        extract_ok = zip_extract(cache, dir, "", pkg->member, out_name,
+                                 error, sizeof(error), NULL, NULL) == 0;
+    else
+        extract_ok = path_copy_file(cache, nso_path) == 0;
+    if (!extract_ok) {
+        plugins_rollback(backup_dir, "extract failed");
+        draw_plugins(g_ui);
+        return;
+    }
+    char installed_hash[65] = "";
+    if (!file_sha256(nso_path, installed_hash) ||
+        strcasecmp(installed_hash, pkg->sha256) != 0) {
+        plugins_rollback(backup_dir, ".nso SHA-256 mismatch");
+        draw_plugins(g_ui);
+        return;
+    }
+    if (access(toolbox_path, F_OK) != 0) {
+        bool got_toolbox = false;
+        if (pkg->member[0]) {
+            char candidates[3][320];
+            snprintf(candidates[0], sizeof(candidates[0]), "kaihen/plugins/%s/toolbox.json",
+                     pkg->plugin_name);
+            snprintf(candidates[1], sizeof(candidates[1]), "%s/toolbox.json", pkg->plugin_name);
+            snprintf(candidates[2], sizeof(candidates[2]), "toolbox.json");
+            for (int i = 0; i < 3 && !got_toolbox; i++) {
+                char tb_error[128] = "";
+                got_toolbox = zip_extract(cache, dir, "", candidates[i], "toolbox.json",
+                                          tb_error, sizeof(tb_error), NULL, NULL) == 0 &&
+                              access(toolbox_path, F_OK) == 0;
+            }
+        }
+        if (!got_toolbox && kaihen_toolbox_write_default(toolbox_path) != 0) {
+            plugins_rollback(backup_dir, "toolbox.json write failed");
+            draw_plugins(g_ui);
+            return;
+        }
+    }
+    remove(cache);
+    plugins_refresh();
+    log_event("OK install kaihen-plugin %s -> %s (backup %s)", pkg->plugin_name,
+              nso_path, backup_dir);
+    set_status("%s installed in %s. Reboot the console to apply it.",
+               pkg->plugin_name, dir);
+    draw_plugins(g_ui);
+}
+
+static void activate_plugin_row(int index) {
+    if (index < 0 || index >= g_plugin_row_count)
+        return;
+    g_plugin_selected = index;
+    const PluginRow* row = &g_plugin_rows[index];
+    if (row->installed) {
+        KaihenPluginInfo* info = &g_plugins_installed[row->installed_index];
+        const bool enabled = !info->auto_start;
+        if (kaihen_toolbox_set_auto_start(info->toolbox_path, enabled) != 0) {
+            set_status("Could not update toolbox.json for %s.", info->name);
+        } else {
+            plugins_refresh();
+            set_status("%s auto_start %s. Reboot the console to apply it.",
+                       row->name, enabled ? "On" : "Off");
+        }
+        draw_plugins(g_ui);
+        return;
+    }
+    install_kaihen_plugin(&g_manifest.items[row->package_index]);
+}
+
+static bool handle_plugins_touch(const TouchRegion* region) {
+    if (!region)
+        return false;
+    switch (region->kind) {
+        case TCH_PLUGIN_BACK:
+            g_plugins_screen = false;
+            g_ignore_b = true;
+            draw_shop(g_ui);
+            return true;
+        case TCH_PLUGIN_ROW:
+            if (region->index == -2) {
+                plugins_refresh();
+                draw_plugins(g_ui);
+                return true;
+            }
+            activate_plugin_row(region->index);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void open_plugins_screen(void) {
+    g_settings_screen = false;
+    g_plugins_screen = true;
+    g_plugin_selected = 0;
+    g_plugin_scroll = 0;
+    plugins_refresh();
+    draw_plugins(g_ui);
 }
 
 static void cycle_button_theme(int delta) {
@@ -7955,6 +8255,10 @@ static void activate_sidebar_index(int index) {
         draw_settings(g_ui);
         return;
     }
+    if (index == SIDEBAR_NAV_PLUGINS) {
+        open_plugins_screen();
+        return;
+    }
 }
 
 static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
@@ -7994,6 +8298,10 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             g_settings_screen = true;
             g_setting_row = 0;
             draw_settings(g_ui);
+            return true;
+        case TCH_NAV_PLUGINS:
+            sidebar_set_focus(SIDEBAR_NAV_PLUGINS);
+            open_plugins_screen();
             return true;
         case TCH_ITEM:
             g_sidebar_focus = false;
@@ -8732,7 +9040,7 @@ int main(int argc, char** argv) {
 
         if (!self_update_checked && g_network_ready && now_tick >= self_update_check_at &&
             !g_catalog_sync.running &&
-            !g_settings_screen && !g_repo_manager && !g_log_screen && !g_versions_screen &&
+            !g_settings_screen && !g_plugins_screen && !g_repo_manager && !g_log_screen && !g_versions_screen &&
             !g_context_menu && !g_confirm_action && !g_batch_active && !g_icon_load_all_screen) {
             self_update_checked = true;
             check_self_update();
@@ -8750,7 +9058,7 @@ int main(int argc, char** argv) {
         if (g_auto_sync_elapsed_ms >= (float)AUTO_SYNC_INTERVAL_MS &&
             g_network_ready && !g_catalog_sync.running && !g_batch_active &&
             g_confirm_action == CONFIRM_NONE && !g_context_menu &&
-            !g_versions_screen && !g_settings_screen && !g_repo_manager) {
+            !g_versions_screen && !g_settings_screen && !g_plugins_screen && !g_repo_manager) {
             if (catalog_sync_start())
                 set_status("Auto-syncing catalog...");
         }
@@ -8758,7 +9066,7 @@ int main(int argc, char** argv) {
         {
             const int swipe = touch_take_category_swipe();
             if (swipe && !g_confirm_action && !g_context_menu &&
-                !g_versions_screen && !g_settings_screen && !g_repo_manager) {
+                !g_versions_screen && !g_settings_screen && !g_plugins_screen && !g_repo_manager) {
                 cycle_category(swipe);
                 draw_shop(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
@@ -8921,6 +9229,35 @@ int main(int argc, char** argv) {
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             if (changed)
                 draw_versions(&ui);
+            continue;
+        }
+
+        if (g_plugins_screen) {
+            if (touch_region && handle_plugins_touch(touch_region)) {
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            bool changed = false;
+            if ((down & HidNpadButton_B) || key_exit) {
+                g_ignore_b = true;
+                g_plugins_screen = false;
+                draw_shop(&ui);
+            } else if (((down & HidNpadButton_Up) || key_up) && g_plugin_selected > 0) {
+                g_plugin_selected--;
+                changed = true;
+            } else if (((down & HidNpadButton_Down) || key_down) &&
+                       g_plugin_selected + 1 < g_plugin_row_count) {
+                g_plugin_selected++;
+                changed = true;
+            } else if ((down & HidNpadButton_X) || key_context) {
+                plugins_refresh();
+                changed = true;
+            } else if ((down & HidNpadButton_A) || key_accept) {
+                activate_plugin_row(g_plugin_selected);
+            }
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            if (changed)
+                draw_plugins(&ui);
             continue;
         }
 

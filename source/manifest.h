@@ -43,6 +43,9 @@ typedef struct {
     bool activity_known;
     bool target_explicit;
     bool readme_fallback;
+    bool kaihen_plugin;
+    char kind[32];
+    char plugin_name[64];
     bool shortcut;
     bool local_only;
     bool protected_entry;
