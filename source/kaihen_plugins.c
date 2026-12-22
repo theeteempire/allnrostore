@@ -437,10 +437,17 @@ int kaihen_plugins_backup(char* backup_dir, size_t backup_dir_size,
         return -1;
     plugins_mkdirs(KAIHEN_PLUGIN_BACKUP_ROOT);
     const unsigned long long stamp = (unsigned long long)time(NULL);
-    const int written = snprintf(backup_dir, backup_dir_size, "%s/%llu",
-                                 KAIHEN_PLUGIN_BACKUP_ROOT, stamp);
+    int written = snprintf(backup_dir, backup_dir_size, "%s/%llu",
+                           KAIHEN_PLUGIN_BACKUP_ROOT, stamp);
     if (written <= 0 || (size_t)written >= backup_dir_size)
         return -1;
+    /* Back-to-back installs within one second (update-all) must not merge. */
+    for (int suffix = 1; access(backup_dir, F_OK) == 0; suffix++) {
+        written = snprintf(backup_dir, backup_dir_size, "%s/%llu-%d",
+                           KAIHEN_PLUGIN_BACKUP_ROOT, stamp, suffix);
+        if (written <= 0 || (size_t)written >= backup_dir_size)
+            return -1;
+    }
     if (access(KAIHEN_PLUGINS_ROOT, F_OK) != 0) {
         /* Nothing installed yet: an empty backup records that fact. */
         if (plugins_mkdirs(backup_dir) != 0)
