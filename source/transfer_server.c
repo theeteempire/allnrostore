@@ -954,13 +954,22 @@ static void handle_screen(TransferServer* s, int fd) {
     uint16_t planes=1; memcpy(hdr+26,&planes,2);
     uint16_t bpp=32; memcpy(hdr+28,&bpp,2);
     memcpy(hdr+34, &pixel_bytes, 4);
+    /* Snapshot the frame under the lock (a fast memcpy), then send without
+     * holding it. Holding frame_lock across the whole network send froze the
+     * UI thread in transfer_server_capture_frame() for as long as a slow
+     * browser took to drain the BMP -- the app appeared stopped while the
+     * remote page was open. */
+    u32* snapshot = (u32*)malloc(pixel_bytes);
+    if (!snapshot) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "oom"); return; }
+    memcpy(snapshot, s->frame, pixel_bytes);
+    mutexUnlock(&s->frame_lock);
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %u\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", (unsigned)file_size);
     send_all(fd, hdr, sizeof(hdr));
     /* bottom-up rows, convert RGBA->BGRA */
     unsigned char* row = (unsigned char*)malloc(row_bytes);
     if (row) {
         for (int y = (int)h - 1; y >= 0; y--) {
-            const u32* src = s->frame + (size_t)y * s->frame_stride / 4;
+            const u32* src = snapshot + (size_t)y * w;
             for (uint32_t x = 0; x < w; x++) {
                 u32 px = src[x];
                 row[x*4+0] = (unsigned char)(px & 0xFF);          /* B */
@@ -972,7 +981,7 @@ static void handle_screen(TransferServer* s, int fd) {
         }
         free(row);
     }
-    mutexUnlock(&s->frame_lock);
+    free(snapshot);
 }
 
 #include "transfer_page.h"
