@@ -177,6 +177,8 @@ static void identity_key(const char* left, const char* variant, char* out, size_
 
 static void package_install_path(const HbPackage* package, char* out, size_t out_size) {
     out[0] = '\0';
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) { snprintf(out,out_size,"%s",plugin); return; }
     if (package->alias[0]) {
         snprintf(out, out_size, "%s", package->alias);
         return;
@@ -219,6 +221,30 @@ static int plain_asset(const char* name) {
     if (strchr(name, '/') || strchr(name, '\\') || strchr(name, ':') || strstr(name, ".."))
         return 0;
     return 1;
+}
+
+const char* catalog_plugin_path(const HbPackage* p) {
+    if (!p || strcmp(p->variant, "kaihen-plugin") || p->local_only ||
+        p->shortcut || p->install_as[0] || p->alias[0] || p->marker[0] ||
+        p->strip_prefix[0] || !valid_sha(p->sha256) || !valid_sha(p->archive_sha256) ||
+        !ends_with_ci(p->asset, ".zip") || !plain_asset(p->asset)) return NULL;
+    static const struct { const char *name,*repo,*member,*target,*path; } approved[] = {
+        {"kaihen-ftpd-plugin","https://github.com/NerdsMcGee/kaihen-ftpd-plugin",
+         "kaihen/plugins/ftpd.nso","sdmc:/kaihen/plugins/ftpd","sdmc:/kaihen/plugins/ftpd/ftpd.nso"},
+        {"kaihen-webmanager-plugin","https://github.com/OverkillLabs3/webmanager-nx2",
+         "kaihen/plugins/webfm.nso","sdmc:/kaihen/plugins/webfm","sdmc:/kaihen/plugins/webfm/webfm.nso"}
+    };
+    for (size_t i=0;i<sizeof approved/sizeof approved[0];i++) {
+        if(strcmp(p->name,approved[i].name)||strcmp(p->url,approved[i].repo)||
+           strcmp(p->member,approved[i].member)||strcmp(p->target,approved[i].target)) continue;
+        if(!safe_name(p->release_tag)) return NULL;
+        char expected[1024];
+        int n=snprintf(expected,sizeof expected,"%s/releases/download/%s/%s",
+                       p->url,p->release_tag,p->asset);
+        if(n<0||(size_t)n>=sizeof expected||strcmp(expected,p->download_url)) return NULL;
+        return approved[i].path;
+    }
+    return NULL;
 }
 
 static int parse_entry(const char* json, const jsmntok_t* tokens, int count, int object,
@@ -285,7 +311,12 @@ static int parse_entry(const char* json, const jsmntok_t* tokens, int count, int
         return fail(err, err_size, "icon is not https");
     if (!pkg->local_only && !plain_asset(pkg->asset))
         return fail(err, err_size, "invalid asset");
-    if (has_target && !valid_target(pkg->target))
+    if (json_object_get_bool(json, tokens, count, object, "shortcut", &pkg->shortcut) != 0)
+        pkg->shortcut = true;
+    bool plugin = catalog_plugin_path(pkg) != NULL;
+    if (!plugin && (strcmp(pkg->variant, "kaihen-plugin") == 0 || ends_with_ci(pkg->member, ".nso")))
+        return fail(err, err_size, "unapproved plugin");
+    if (has_target && !plugin && !valid_target(pkg->target))
         return fail(err, err_size, "invalid target");
     if (pkg->install_as[0] && !valid_install_path(pkg->install_as))
         return fail(err, err_size, "invalid install_as");
@@ -293,7 +324,7 @@ static int parse_entry(const char* json, const jsmntok_t* tokens, int count, int
         (strncmp(pkg->alias, "sdmc:/", 6) != 0 || !ends_with_ci(pkg->alias, ".nro") ||
          strstr(pkg->alias, "..") || strchr(pkg->alias, '\\')))
         return fail(err, err_size, "invalid alias");
-    if (pkg->member[0] && !valid_member(pkg->member))
+    if (pkg->member[0] && !plugin && !valid_member(pkg->member))
         return fail(err, err_size, "invalid member");
     if (pkg->variant[0] && !valid_variant(pkg->variant))
         return fail(err, err_size, "invalid variant");

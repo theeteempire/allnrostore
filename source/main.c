@@ -22,6 +22,7 @@
 
 #include "archive.h"
 #include "favorites.h"
+#include "file_browser.h"
 #include "safe_update.h"
 #include "catalog.h"
 #include "github.h"
@@ -339,6 +340,9 @@ static bool g_transfer_enabled = false;
 /* Set while the HTTP server is paused so USB device mode gets the whole CPU. */
 static bool g_wifi_paused_for_usb;
 static bool g_show_transfer_panel = false;
+static int g_workspace_view; /* 1 queue, 2 files, 3 diagnostics */
+static int g_workspace_selected;
+static FileBrowser g_files;
 static MtpServerStatus g_mtp_status;
 static int g_transfer_scroll = 0;
 /* 0 = Wi-Fi (HTTP, port 7777), 1 = USB device mode (MTP). */
@@ -454,6 +458,7 @@ typedef enum {
     TCH_FOOTER_ICONS,
     TCH_FOOTER_UPDATE_ALL,
     TCH_FOOTER_EXIT,
+    TCH_WORKSPACE, TCH_WORKSPACE_TAB, TCH_WORKSPACE_ROW, TCH_WORKSPACE_ACTION,
 } TouchKind;
 
 static TouchKind g_touch_start_kind = TCH_NONE;
@@ -783,6 +788,8 @@ static bool hbmenu_visible_nro_path(const char* path) {
 }
 
 static void package_canonical_nro(const HbPackage* package, char* out, size_t out_size) {
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) { snprintf(out,out_size,"%s",plugin); return; }
     out[0] = '\0';
     if (package->install_as[0] && strncmp(package->install_as, "sdmc:/", 6) == 0) {
         if (hbmenu_visible_nro_path(package->install_as) || ends_with_ci(package->install_as, ".nro")) {
@@ -1276,6 +1283,7 @@ static bool find_installed_nro(const HbPackage* package, char* out, size_t out_s
         snprintf(out, out_size, "%s", expected);
         return true;
     }
+    if (catalog_plugin_path(package)) return false;
     if (!g_nro_index_ready)
         rebuild_nro_index();
     int best = 0;
@@ -1300,6 +1308,8 @@ static bool find_installed_nro(const HbPackage* package, char* out, size_t out_s
 }
 
 static bool is_installed(const HbPackage* package) {
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) return access(plugin,F_OK)==0;
     char path[512];
     const bool has_state =
         state_path(package, path, sizeof(path)) == 0 && access(path, F_OK) == 0;
@@ -1325,6 +1335,7 @@ static bool is_installed(const HbPackage* package) {
 }
 
 static bool is_installed_deep(const HbPackage* package) {
+    if (catalog_plugin_path(package)) return is_installed(package);
     if (is_installed(package))
         return true;
     char path[512];
@@ -1351,6 +1362,7 @@ static bool package_delete_target(const HbPackage* package, char* out, size_t ou
         snprintf(out, out_size, "%s", expected);
         return true;
     }
+    if (catalog_plugin_path(package)) return false;
     char version[64];
     char hash[65];
     char file[512];
@@ -2439,6 +2451,7 @@ enum {
     SIDEBAR_NAV_SEARCH,
     SIDEBAR_NAV_VIEW,
     SIDEBAR_NAV_SETTINGS,
+    SIDEBAR_NAV_WORKSPACE,
     SIDEBAR_NAV_COUNT
 };
 
@@ -2619,13 +2632,11 @@ static void draw_sidebar(Ui* ui) {
     draw_sidebar_action(ui, 88, 602, 70, 32, "Settings", false,
                         SIDEBAR_NAV_SETTINGS, TCH_NAV_SETTINGS, 0);
 
-    ui_text(ui, 14, 646, "v" APP_VERSION, 10, RGBA8(104, 116, 146, 255));
-    ui_text(ui, 14, 662, "A select  RS move", 10, RGBA8(104, 116, 146, 255));
-    {
-        char frame[32];
-        snprintf(frame, sizeof(frame), "frame %.1f ms", (double)ui->last_frame_ms);
-        ui_text(ui, 14, 684, frame, 10, RGBA8(84, 96, 126, 255));
-    }
+    char workspace_label[48];
+    snprintf(workspace_label,sizeof workspace_label,"Workspace (%d)",g_marked_count);
+    draw_sidebar_action(ui,10,642,SIDEBAR_WIDTH-20,32,workspace_label,false,
+                        SIDEBAR_NAV_WORKSPACE,TCH_WORKSPACE,0);
+    ui_text(ui,14,686,"v" APP_VERSION,10,COLOR_MUTED);
 }
 
 static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selected,
@@ -2988,7 +2999,9 @@ static bool catalog_sync_active(void);
 static volatile bool g_state_scan_running;
 static Thread g_state_scan_thread;
 
+static void draw_workspace(Ui* ui);
 static void draw_shop(Ui* ui) {
+    if (g_workspace_view) {draw_workspace(ui);return;}
     if (!ui)
         return;
     ui_begin(ui);
@@ -5791,8 +5804,79 @@ static void install_redraw(void) {
         draw_shop(g_ui);
 }
 
+static bool plugin_install_from_cache(const HbPackage* package, const char* cache) {
+    const char* target = catalog_plugin_path(package);
+    if (!target || !verify_update_file(cache,package->archive_sha256)) {
+        set_status("Plugin archive digest mismatch."); return false;
+    }
+    const char* slash = strrchr(target,'/');
+    char parent[256], stage[384], staged[512], rollback[512], flag_dir[384], flag[512], flat[256];
+    snprintf(parent,sizeof parent,"%.*s",(int)(slash-target),target);
+    snprintf(flat,sizeof flat,"sdmc:/kaihen/plugins/%s",slash+1);
+    if (access(flat,F_OK)==0) { set_status("Legacy flat plugin exists. Let kaiHEN migrate it first."); return false; }
+    if (path_mkdirs(parent)!=0) {set_status("Cannot create plugin folder.");return false;}
+    unsigned long long tick=(unsigned long long)svcGetSystemTick();
+    snprintf(stage,sizeof stage,"%s/.allnro-stage-%llu",parent,tick);
+    snprintf(staged,sizeof staged,"%s/%s",stage,slash+1);
+    snprintf(rollback,sizeof rollback,"%s.rollback-%llu",target,tick);
+    if(mkdir(stage,0777)!=0) {set_status("Cannot create exclusive plugin staging folder.");return false;}
+    char err[192]=""; bool ok=false;
+    if(archive_extract(cache,package->asset,stage,"",package->member,slash+1,err,sizeof err,NULL,NULL)!=0) {
+        set_status("Plugin extraction failed: %s",err);goto done;
+    }
+    if(!verify_update_file(staged,package->sha256)) {set_status("Plugin member digest mismatch.");goto done;}
+    FILE* fp=fopen(staged,"rb");char magic[4];
+    bool good=fp&&fread(magic,1,4,fp)==4&&!memcmp(magic,"NSO0",4);
+    if(fp) fclose(fp);
+    if(!good) {set_status("Invalid NSO header.");goto done;}
+    if(access(target,F_OK)==0) {
+        if(update_swap(target,staged,rollback,package->sha256,verify_update_file)!=0) {
+            set_status("Plugin update failed; check rollback in plugin folder.");goto done;
+        }
+    } else {
+        /* New network plugins are installed in manual mode; existing flag/settings are preserved. */
+        snprintf(flag_dir,sizeof flag_dir,"%s/flags",parent);
+        snprintf(flag,sizeof flag,"%s/manual.flag",flag_dir);
+        if(path_mkdirs(flag_dir)!=0) {set_status("Cannot set safe manual start.");goto done;}
+        if(access(flag,F_OK)!=0) {
+            FILE* f=fopen(flag,"wb");
+            if(!f) {set_status("Cannot create manual flag.");goto done;}
+            if(fclose(f)!=0) {set_status("Cannot close manual flag.");goto done;}
+        }
+        if(rename(staged,target)!=0) {set_status("Cannot finalize plugin.");goto done;}
+        if(!verify_update_file(target,package->sha256)) {remove(target);set_status("Plugin verify failed.");goto done;}
+    }
+    capture_single(package,target);
+    unsigned long long installed=0,now=(unsigned long long)time(NULL);
+    char ver[64],hash[65];
+    read_state(package,ver,sizeof ver,hash,sizeof hash,NULL,0,&installed,NULL);
+    write_state(package,package->sha256,target,installed?installed:now,now);
+    shortcuts_remove(SHORTCUTS_PATH,package->name);
+    invalidate_visible();
+    set_status("Plugin installed. Boot preference preserved; new installs disabled by default.");
+    log_event("OK plugin %s -> %s",package->name,target);
+    ok=true;
+done:
+    remove(staged);rmdir(stage);
+    return ok;
+}
+
+static void install_curated_plugin(const HbPackage* package, PadState* pad) {
+    if(g_transfer_server||mtp_server_running()) {set_status("Stop Wi-Fi and USB before installing plugins.");install_redraw();return;}
+    char cache[512];snprintf(cache,sizeof cache,CACHE_DIR "/plugin-%s.zip",package->name);
+    DownloadJob job;memset(&job,0,sizeof job);
+    snprintf(job.url,sizeof job.url,"%s",package->download_url);
+    snprintf(job.cache,sizeof job.cache,"%s",cache);
+    job.expected_total=package->size_known?package->size:0;job.size_limit=job.expected_total;job.title=package->title;
+    int rc=run_download(&job,pad);
+    if(rc==0&&!job.cancel) plugin_install_from_cache(package,cache);
+    else { if(job.cancel) g_ignore_b=true;set_status("Plugin download did not complete."); }
+    remove(cache);install_redraw();
+}
+
 static void install_package(const HbPackage* package, PadState* pad,
                             const ReleaseChoice* choice) {
+    if (g_transfer_server || mtp_server_running()) {set_status("Stop USB/Wi-Fi transfers before installing.");install_redraw();return;}
     if (package->local_only || package->protected_entry) {
         set_status("%s is shown from the SD card and cannot be installed here.",
                    package->title);
@@ -5805,6 +5889,10 @@ static void install_package(const HbPackage* package, PadState* pad,
         return;
     }
 
+    if (catalog_plugin_path(package)) {
+        if (choice) {set_status("Plugin versions require curated member digests.");install_redraw();return;}
+        install_curated_plugin(package,pad);return;
+    }
     char url[1024];
     char asset_name[128] = "";
     char error[256] = {0};
@@ -6243,6 +6331,13 @@ static void remove_package(const HbPackage* package) {
                                       installed_hash, sizeof(installed_hash),
                                       installed_file, sizeof(installed_file),
                                       NULL, NULL);
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) {
+        if (g_transfer_server || mtp_server_running()) {set_status("Stop transfer services before removing plugins.");draw_shop(g_ui);return;}
+        if (remove(plugin)!=0 && errno!=ENOENT) {set_status("Could not remove plugin.");draw_shop(g_ui);return;}
+        char state[512];if(state_path(package,state,sizeof state)==0) remove(state);
+        invalidate_visible();set_status("Plugin NSO removed; settings retained. Restart kaiHEN to unload.");draw_shop(g_ui);return;
+    }
     const int list_result = remove_file_list(package);
     if (list_result < 0) {
         set_status("Could not remove %s; close it and retry.", package->title);
@@ -6438,7 +6533,7 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
     snprintf(prepared->hash, sizeof(prepared->hash), "%s", job.hash);
     const char* expected_sha = package->archive_sha256[0] ? package->archive_sha256
                                                           : package->sha256;
-    if (!g_settings.ignore_sha && expected_sha[0] &&
+    if ((!g_settings.ignore_sha || catalog_plugin_path(package)) && expected_sha[0] &&
         strcasecmp(prepared->hash, expected_sha) != 0) {
         snprintf(prepared->error, sizeof(prepared->error), "SHA-256 mismatch");
         remove(prepared->cache);
@@ -6450,6 +6545,7 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
 
 static bool batch_install(const PreparedPackage* prepared) {
     HbPackage* package = prepared->package;
+    if (catalog_plugin_path(package)) return plugin_install_from_cache(package,prepared->cache);
     if (strcmp(prepared->target, "sdmc:/") == 0 && !prepared->asset_name[0]) {
         set_status("The SD card root target needs a release asset.");
         return false;
@@ -6621,63 +6717,47 @@ static int available_update_count(void) {
     }
     return count;
 }
+static HbPackage* queue_package(const char* name) {
+    for(int i=0;i<g_manifest.count;i++) if(!strcmp(g_manifest.items[i].name,name)) return &g_manifest.items[i];
+    return NULL;
+}
 static void install_selected_or_current(HbPackage* current, PadState* pad) {
     (void)pad;
+    if(g_transfer_server||mtp_server_running()) {set_status("Stop USB/Wi-Fi transfers before installing.");draw_shop(g_ui);return;}
     if (!g_marked_count) {
-        install_package(current, g_pad, NULL);
+        if(current) install_package(current,g_pad,NULL);
         return;
     }
-    int total = 0;
-    for (int i = 0; i < g_manifest.count; i++) {
-        if (is_marked(&g_manifest.items[i]))
-            total++;
-    }
-    if (!total)
-        return;
-    PreparedPackage* prepared = calloc((size_t)total, sizeof(*prepared));
-    if (!prepared) {
-        set_status("Out of memory preparing batch install.");
-        return;
-    }
-
-    g_batch_active = true;
-    g_batch_stop = false;
-    g_batch_total = total;
-    g_batch_completed = 0;
-    int number = 0;
-    for (int i = 0; i < g_manifest.count && !g_batch_stop; i++) {
-        if (!is_marked(&g_manifest.items[i]))
-            continue;
-        g_batch_index = ++number;
-        if (!batch_prepare(&prepared[number - 1], &g_manifest.items[i], number)) {
-            prepared[number - 1].ok = false;
-            log_event("FAIL batch-prepare %s: %s", g_manifest.items[i].name,
-                      prepared[number - 1].error[0] ? prepared[number - 1].error : "unknown");
+    const int total=g_marked_count;
+    PreparedPackage* prepared=calloc((size_t)total,sizeof *prepared);
+    if(!prepared){set_status("Out of memory preparing queue.");return;}
+    g_batch_active=true;g_batch_stop=false;g_batch_total=total;g_batch_completed=0;
+    for(int i=0;i<total&&!g_batch_stop;i++) {
+        HbPackage* p=queue_package(g_marked[i]);
+        g_batch_index=i+1;
+        if(!p) continue;
+        if(!batch_prepare(&prepared[i],p,i+1)) {
+            prepared[i].ok=false;
+            log_event("FAIL queue-prepare %s: %s",p->name,prepared[i].error);
         }
     }
-
-    number = 0;
-    for (int i = 0; i < total && !g_batch_stop; i++) {
-        g_batch_index = ++number;
-        g_batch_completed = number - 1;
-        if (prepared[i].ok && !batch_install(&prepared[i]))
-            log_event("FAIL batch-install %s", prepared[i].package->name);
-        remove(prepared[i].cache); /* Batch downloads are temporary. */
-        g_batch_completed = number;
+    int success=0,failed=0;
+    for(int i=0;i<total&&!g_batch_stop;i++) {
+        g_batch_index=i+1;g_batch_completed=i;
+        if(prepared[i].ok&&batch_install(&prepared[i])) {
+            success++;
+            if(is_marked(prepared[i].package)) toggle_mark(prepared[i].package);
+        } else {
+            failed++;
+            if(prepared[i].package)log_event("FAIL queue-install %s",prepared[i].package->name);
+        }
+        g_batch_completed=i+1;
     }
-    if (!g_batch_stop && total) {
-        g_batch_completed = total;
-        draw_install_progress(g_ui, "All packages", "Finishing", 100);
-    }
-
-    g_batch_active = false;
-    g_batch_stop = false;
-    g_batch_index = 0;
-    g_batch_total = 0;
-    g_batch_completed = 0;
-    clear_marks();
-    free(prepared);
-    clamp_selection();
+    for(int i=0;i<total;i++)if(prepared[i].cache[0])remove(prepared[i].cache);
+    bool stopped=g_batch_stop;
+    g_batch_active=false;g_batch_stop=false;g_batch_index=0;g_batch_total=0;g_batch_completed=0;
+    free(prepared);invalidate_visible();clamp_selection();
+    set_status("Queue: %d installed, %d failed, %d retained%s.",success,failed,g_marked_count,stopped?" (cancelled)":"");
     draw_shop(g_ui);
 }
 
@@ -6693,6 +6773,26 @@ static void update_all_apps(PadState* pad) {
     draw_shop(g_ui);
     HbPackage* current = visible_package(g_selected);
     install_selected_or_current(current ? current : &g_manifest.items[0], pad);
+}
+
+static void plugin_toggle_boot(const HbPackage* package) {
+    const char* target=catalog_plugin_path(package);
+    if(!target||access(target,F_OK)!=0) {set_status("Install a curated plugin first.");return;}
+    if(g_transfer_server||mtp_server_running()) {set_status("Stop transfer services first.");return;}
+    char dir[384],flag[512];const char* slash=strrchr(target,'/');
+    snprintf(dir,sizeof dir,"%.*s/flags",(int)(slash-target),target);
+    snprintf(flag,sizeof flag,"%s/manual.flag",dir);
+    if(access(flag,F_OK)==0) {
+        char answer[32]="";
+        if(!prompt_text("Enable network plugin at boot?","Type ENABLE. Use only a trusted LAN.","",answer,sizeof answer)||strcmp(answer,"ENABLE")) {set_status("Boot setting unchanged.");return;}
+        if(remove(flag)!=0) {set_status("Cannot remove manual flag.");return;}
+        set_status("Plugin enabled for next kaiHEN start. No service started here.");
+    } else {
+        if(path_mkdirs(dir)!=0) {set_status("Cannot create flags folder.");return;}
+        FILE* f=fopen(flag,"wb");if(!f) {set_status("Cannot create manual flag.");return;}
+        if(fclose(f)!=0) {set_status("Cannot close manual flag.");return;}
+        set_status("Plugin disabled for next kaiHEN start; restart to unload.");
+    }
 }
 
 static void draw_context(Ui* ui) {
@@ -6742,7 +6842,8 @@ static void draw_context(Ui* ui) {
     const char* options[] = {
         "Install / Update", "Remove", "Sync GitHub catalog", sort_option,
         category_option,
-        visible_package(g_selected) && favorites_has(&g_favorites, visible_package(g_selected)->name) ? "Remove from favorites" : "Add to favorites"
+        visible_package(g_selected) && favorites_has(&g_favorites, visible_package(g_selected)->name) ? "Remove from favorites" : "Add to favorites",
+        "Plugin boot setting"
     };
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -6751,7 +6852,7 @@ static void draw_context(Ui* ui) {
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONTEXT_CLOSE, 0);
 
     const int panel_w = 480;
-    const int panel_h = 420;
+    const int panel_h = 468;
     const int panel_x = (UI_WIDTH - panel_w) / 2;
     const int panel_y = (UI_HEIGHT - panel_h) / 2;
     ui_rect(ui, panel_x, panel_y, panel_w, panel_h, COLOR_PANEL);
@@ -6759,7 +6860,7 @@ static void draw_context(Ui* ui) {
     const int title_width = ui_text_width(ui, "Actions", 22);
     ui_text(ui, panel_x + (panel_w - title_width) / 2, panel_y + 22,
             "Actions", 22, COLOR_TEXT);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < (catalog_plugin_path(visible_package(g_selected)) ? 7 : 6); i++) {
         const int y = panel_y + 72 + i * 48;
         if (i == g_context_selected)
             ui_rect(ui, panel_x + 12, y - 8, panel_w - 24, 40, COLOR_CARD_HOVER);
@@ -6816,6 +6917,8 @@ static void context_action(void) {
             } else set_status("Favorites not saved. Check SD storage.");
             draw_shop(g_ui);
             return;
+        case 6:
+            g_context_menu=false;plugin_toggle_boot(package);draw_shop(g_ui);return;
         default:
             return;
     }
@@ -7894,6 +7997,150 @@ static void sidebar_set_focus(int index) {
     g_sidebar_selected = index;
 }
 
+static void workspace_open(int view) {
+    g_workspace_view=view;g_workspace_selected=0;g_show_transfer_panel=false;
+    if(view==2) {
+        if(!g_transfer_server&&!mtp_server_running()) path_mkdirs(BREWSTORE_ROOT "/files");
+        if(fb_scan(&g_files,"sdmc:/")!=0)set_status("Unable to read SD directory.");
+    }
+    draw_shop(g_ui);
+}
+static void workspace_button(Ui* ui,int x,int y,int w,const char* label,int action) {
+    draw_pill_outline(ui,x,y,w,42,label,14,COLOR_OUTLINE,COLOR_TEXT);
+    touch_add(x,y,w,42,TCH_WORKSPACE_ACTION,action);
+}
+static void draw_workspace(Ui* ui) {
+    if(!ui)return;
+    ui_begin(ui);touch_targets_clear();
+    ui_fill_gradient(ui,0,0,UI_WIDTH,UI_HEIGHT,0,COLOR_BACKGROUND,COLOR_BACKGROUND_ALT);
+    ui_text(ui,32,24,"AllNROStore Workspace",30,COLOR_TEXT);
+    const char* tabs[]={"Install queue","SD file manager","Diagnostics"};
+    for(int i=0;i<3;i++) {
+        int x=32+i*270;
+        if(g_workspace_view==i+1)draw_pill(ui,x,76,250,42,COLOR_ACCENT,COLOR_ACCENT_ALT,tabs[i],15,COLOR_TEXT);
+        else draw_pill_outline(ui,x,76,250,42,tabs[i],15,COLOR_OUTLINE,COLOR_MUTED);
+        touch_add(x,76,250,42,TCH_WORKSPACE_TAB,i+1);
+    }
+    workspace_button(ui,1062,76,186,"B  Store",0);
+    char line[512];int count=g_workspace_view==1?g_marked_count:g_workspace_view==2?(int)g_files.count:0;
+    if(g_workspace_selected>=count)g_workspace_selected=count?count-1:0;
+    if(g_workspace_selected<0)g_workspace_selected=0;
+    if(g_workspace_view==1||g_workspace_view==2) {
+        if(g_workspace_view==1)snprintf(line,sizeof line,"%d queued packages - install in selection order",count);
+        else snprintf(line,sizeof line,"SD:/%s  |  %d entries%s",g_files.relative,count,g_files.truncated?" (first 1024)":"");
+        ui_text_truncated(ui,36,140,line,16,COLOR_TEXT,1200);
+        int start=(g_workspace_selected/8)*8;
+        for(int i=start;i<count&&i<start+8;i++) {
+            int y=176+(i-start)*48;
+            ui_rect_rounded(ui,32,y,1216,43,9,i==g_workspace_selected?COLOR_CARD_HOVER:COLOR_PANEL);
+            if(g_workspace_view==1) {
+                HbPackage* p=queue_package(g_marked[i]);
+                snprintf(line,sizeof line,"%02d   %s",i+1,p?p->title:g_marked[i]);
+                ui_text_truncated(ui,48,y+13,line,16,COLOR_TEXT,890);
+                ui_text(ui,1010,y+14,p?"Queued":"Unavailable",13,p?COLOR_MUTED:COLOR_RED);
+            } else {
+                FbEntry* e=&g_files.entries[i];
+                snprintf(line,sizeof line,"%s   %s",e->dir?"DIR":"FILE",e->name);
+                ui_text_truncated(ui,48,y+13,line,16,e->dir?COLOR_ACCENT:COLOR_TEXT,890);
+                if(!e->dir) {format_byte_size(e->size,line,sizeof line);ui_text(ui,1010,y+14,line,13,COLOR_MUTED);}
+            }
+            touch_add(32,y,1216,43,TCH_WORKSPACE_ROW,i);
+        }
+        if(!count)ui_text(ui,42,235,g_workspace_view==1?"Mark apps with L in the store to add them.":"This folder is empty.",18,COLOR_MUTED);
+        if(g_workspace_view==1) {
+            workspace_button(ui,32,580,230,"A  Run queue",1);
+            workspace_button(ui,278,580,240,"X  Remove item",2);
+            workspace_button(ui,534,580,230,"Y  Clear queue",3);
+            ui_text(ui,32,638,"Failed or cancelled items remain queued. Queue is session-only.",14,COLOR_MUTED);
+        } else {
+            workspace_button(ui,32,580,184,"A  Open",1);
+            workspace_button(ui,226,580,184,"ZL  Parent",4);
+            workspace_button(ui,420,580,184,"X  Rename",2);
+            workspace_button(ui,614,580,184,"Y  Folder",3);
+            workspace_button(ui,808,580,184,"ZR  Copy",5);
+            workspace_button(ui,1002,580,246,"-  Trash (rename)",6);
+            ui_text(ui,32,638,"Browse all SD. Writes: switch (except protected folders), allnrostore/files. Copy max 64 MiB.",13,COLOR_MUTED);
+        }
+    } else {
+        MtpServerStatus m;memset(&m,0,sizeof m);mtp_server_get_status(&m);
+        TransferServerStatus net;memset(&net,0,sizeof net);if(g_transfer_server)transfer_server_get_status(g_transfer_server,&net);
+        struct statvfs sd;char free_text[64]="unavailable";
+        if(statvfs("sdmc:/",&sd)==0)format_byte_size((unsigned long long)sd.f_bavail*sd.f_frsize,free_text,sizeof free_text);
+        const char* names[]={"USB link","USB session","USB counters","Wi-Fi 7777","Wi-Fi traffic","SD free","Catalog / build"};
+        char vals[7][256];
+        snprintf(vals[0],sizeof vals[0],"%s (packet %lu bytes; not a measured link rate)",mtp_server_link_label(m.link_mps),(unsigned long)m.link_mps);
+        snprintf(vals[1],sizeof vals[1],"%s / %s%s%s",m.running?"Running":"Stopped",m.configured?"Configured":"Not configured",m.error[0]?" / ":"",m.error);
+        snprintf(vals[2],sizeof vals[2],"PC %llu bytes / SD %llu bytes  |  %llu B/s",m.bytes_to_pc,m.bytes_to_switch,m.speed_bps);
+        snprintf(vals[3],sizeof vals[3],"%s / %d active connections",g_transfer_server?"Paired LAN service":"Stopped",net.active_transfers);
+        snprintf(vals[4],sizeof vals[4],"Sent %llu / received %llu bytes",(unsigned long long)net.bytes_sent,(unsigned long long)net.bytes_recv);
+        snprintf(vals[5],sizeof vals[5],"%s",free_text);
+        snprintf(vals[6],sizeof vals[6],"%d entries / v%s / %s",g_manifest.count,APP_VERSION,catalog_sync_active()?"syncing":"idle");
+        for(int i=0;i<7;i++){int y=146+i*57;ui_rect_rounded(ui,32,y,1216,48,9,COLOR_PANEL);ui_text(ui,48,y+14,names[i],15,COLOR_MUTED);ui_text_truncated(ui,300,y+14,vals[i],15,COLOR_TEXT,930);}
+        workspace_button(ui,32,580,220,"A  Refresh",1);
+        workspace_button(ui,270,580,220,"X  App log",2);
+        ui_text(ui,32,638,"USB counters are observed; sustained throughput requires real hardware testing.",13,COLOR_MUTED);
+    }
+    ui_text_truncated(ui,32,680,g_status,13,COLOR_TEXT,1200);
+    ui_end(ui);
+}
+static void workspace_action(int action) {
+    if(!action) {g_workspace_view=0;g_ignore_b=true;draw_shop(g_ui);return;}
+    if(g_workspace_view==1) {
+        if(action==1&&g_marked_count)install_selected_or_current(NULL,g_pad);
+        else if(action==2&&g_workspace_selected<g_marked_count) {
+            memmove(&g_marked[g_workspace_selected],&g_marked[g_workspace_selected+1],(size_t)(g_marked_count-g_workspace_selected-1)*sizeof *g_marked);
+            g_marked_count--;set_status("Removed from queue.");
+        } else if(action==3) {clear_marks();set_status("Queue cleared; installed files unchanged.");}
+    } else if(g_workspace_view==2) {
+        int selected=g_workspace_selected;
+        if(action==1) {
+            if(selected<(int)g_files.count&&g_files.entries[selected].dir) {
+                if(fb_enter(&g_files,"sdmc:/",(size_t)selected)==0)g_workspace_selected=0;
+                else set_status("Cannot open folder.");
+            } else set_status("Select a folder. To transfer files, use Connection Manager.");
+        } else if(action==4) {
+            if(fb_parent(&g_files,"sdmc:/")==0)g_workspace_selected=0;
+        } else if(g_transfer_server||mtp_server_running()||catalog_sync_active())set_status("Stop transfer services and catalog sync before writing SD.");
+        else {
+            char name[256]="";int rc=-1;bool attempted=false;
+            if(action==3) {
+                if(prompt_text("Create folder","Single folder name","",name,sizeof name)){attempted=true;rc=fb_mkdir(&g_files,"sdmc:/",name);}
+            } else if(selected<(int)g_files.count) {
+                FbEntry* e=&g_files.entries[selected];
+                if(action==2&&prompt_text("Rename","New name (no overwrite)",e->name,name,sizeof name)){attempted=true;rc=fb_rename(&g_files,"sdmc:/",(size_t)selected,name);}
+                else if(action==5&&prompt_text("Copy file","New name in same folder, max 64 MiB","",name,sizeof name)){attempted=true;rc=fb_copy(&g_files,"sdmc:/",(size_t)selected,name);}
+                else if(action==6) {
+                    char answer[16]="";
+                    if(prompt_text("Trash safely (rename)","Type TRASH. Rename back to restore.","",answer,sizeof answer)&&!strcmp(answer,"TRASH")) {
+                        int n=snprintf(name,sizeof name,"%s.trash-%llu",e->name,(unsigned long long)time(NULL));attempted=true;
+                        if(n>0&&n<(int)sizeof name)rc=fb_rename(&g_files,"sdmc:/",(size_t)selected,name);
+                    }
+                }
+            }
+            if(attempted) {set_status(rc==0?"File operation succeeded.":"Operation refused or failed (protected path, existing target, or SD error).");if(rc==0){fb_scan(&g_files,"sdmc:/");invalidate_visible();}}
+        }
+    } else if(action==2) {g_workspace_view=0;g_log_screen=true;g_log_scroll=100000;draw_log_screen(g_ui);return;}
+    draw_shop(g_ui);
+}
+static void workspace_input(const TouchRegion* region,u64 down,u64 nav,bool key_up,bool key_down,bool key_accept,bool key_exit) {
+    if(region) {
+        if(region->kind==TCH_WORKSPACE_TAB){workspace_open(region->index);return;}
+        if(region->kind==TCH_WORKSPACE_ACTION){workspace_action(region->index);return;}
+        if(region->kind==TCH_WORKSPACE_ROW){g_workspace_selected=region->index;draw_shop(g_ui);return;}
+    }
+    if((down&HidNpadButton_B)||key_exit){workspace_action(0);return;}
+    if(down&HidNpadButton_L){workspace_open(g_workspace_view==1?3:g_workspace_view-1);return;}
+    if(down&HidNpadButton_R){workspace_open(g_workspace_view==3?1:g_workspace_view+1);return;}
+    if((down&HidNpadButton_A)||key_accept){workspace_action(1);return;}
+    if(down&HidNpadButton_X){workspace_action(2);return;}
+    if(down&HidNpadButton_Y){workspace_action(3);return;}
+    if(down&HidNpadButton_ZL){workspace_action(4);return;}
+    if(down&HidNpadButton_ZR){workspace_action(5);return;}
+    if(down&HidNpadButton_Minus){workspace_action(6);return;}
+    if((nav&HidNpadButton_Up)||key_up){g_workspace_selected--;draw_shop(g_ui);}
+    else if((nav&HidNpadButton_Down)||key_down){g_workspace_selected++;draw_shop(g_ui);}
+}
+
 static void activate_sidebar_index(int index) {
     if (index < 0 || index >= SIDEBAR_NAV_COUNT)
         return;
@@ -7948,6 +8195,7 @@ static void activate_sidebar_index(int index) {
         draw_shop(g_ui);
         return;
     }
+    if (index == SIDEBAR_NAV_WORKSPACE) {workspace_open(1);return;}
     if (index == SIDEBAR_NAV_SETTINGS) {
         g_settings_screen = true;
         g_setting_row = 0;
@@ -7962,6 +8210,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     const int page_size = view_page_size();
     const int visible = visible_count();
     switch (region->kind) {
+        case TCH_WORKSPACE: workspace_open(1);return true;
         case TCH_CATEGORY:
             g_show_transfer_panel = false;
             sidebar_set_focus(SIDEBAR_NAV_CATEGORY_FIRST + (region->index - CAT_SYSTEM));
@@ -8862,7 +9111,7 @@ int main(int argc, char** argv) {
                     g_context_selected--;
                 changed = true;
             } else if ((down & HidNpadButton_Down) || key_down) {
-                if (g_context_selected < 5)
+                if (g_context_selected < (catalog_plugin_path(visible_package(g_selected)) ? 6 : 5))
                     g_context_selected++;
                 changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
@@ -9081,6 +9330,11 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (g_workspace_view) {
+            workspace_input(touch_region,down,nav,key_up,key_down,key_accept,key_exit);
+            memcpy(g_previous_keys,keyboard.keys,sizeof(g_previous_keys));
+            svcSleepThread(16000000ULL);continue;
+        }
         {
             const int drag_dy = touch_take_drag_dy();
             const TouchKind drag_kind = touch_gesture_kind();
