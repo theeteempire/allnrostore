@@ -3718,8 +3718,9 @@ static void draw_shop_content(Ui* ui) {
         const int urly = tab_y + 1;
         if (g_transfer_tab == 0) {
             /* URL + status pill, right-aligned on the tab row. */
-            snprintf(line, sizeof(line), "http://%s:%u", ipbuf,
-                     g_transfer_server ? (unsigned)st.port : 7777u);
+            snprintf(line, sizeof(line), "http://%s:%u%s%s", ipbuf,
+                     g_transfer_server ? (unsigned)st.port : 7777u,
+                     g_transfer_server ? "  Code: " : "", st.pair_code);
             int urlw = ui_text_width(ui, line, 13) + 24;
             if (urlw < 220) urlw = 220;
             const int stw = 62;
@@ -4952,7 +4953,7 @@ static void draw_settings(Ui* ui) {
                 snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
             }
             double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
-            snprintf(line, sizeof(line), "ON  http://%s:%u  |  %.2f MB/s  |  active:%d", ipbuf, (unsigned)st.port, mbps, st.active_transfers);
+            snprintf(line, sizeof(line), "ON  http://%s:%u  |  %.2f MB/s  |  active:%d  |  Code: %s", ipbuf, (unsigned)st.port, mbps, st.active_transfers, st.pair_code);
             ui_text_truncated(ui, 40, 600, line, 13, COLOR_ACCENT, UI_WIDTH - 80);
         } else {
             snprintf(line, sizeof(line), "OFF  (press A to start on port 7777, LAN only)");

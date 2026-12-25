@@ -79,6 +79,8 @@ struct TransferServer {
     Mutex lock;
 
     char bind_ip[64];
+    char pair_code[17];
+    char session_token[33];
     char last_error[128];
 
     volatile uint64_t bytes_sent;
@@ -1145,6 +1147,44 @@ static void handle_api_log(int fd, const char* query) {
     fclose(f);
 }
 
+static void random_hex(char* out, size_t bytes) {
+    unsigned char buf[16];
+    static const char hex[] = "0123456789abcdef";
+    randomGet(buf, bytes);
+    for (size_t i = 0; i < bytes; ++i) {
+        out[i*2] = hex[buf[i] >> 4];
+        out[i*2+1] = hex[buf[i] & 15];
+    }
+    out[bytes*2] = 0;
+}
+
+static bool paired_request(TransferServer* s, const char* headers) {
+    char cookie[1024], code[64];
+    int c = web_header_value(headers, "Cookie", cookie, sizeof(cookie));
+    int p = web_header_value(headers, "X-SW2-Password", code, sizeof(code));
+    if (c < 0 || p < 0) return false;
+    mutexLock(&s->lock);
+    bool allowed = (c == 1 && web_cookie_matches(cookie, s->session_token)) ||
+                   (p == 1 && web_secret_equal(code, s->pair_code));
+    mutexUnlock(&s->lock);
+    return allowed;
+}
+
+static void handle_pairing(TransferServer* s, int fd, const char* headers) {
+    char code[64], token[33];
+    if (web_header_value(headers, "X-SW2-Password", code, sizeof(code)) != 1 ||
+        !web_secret_equal(code, s->pair_code)) {
+        send_json_error(fd, 401, "wrong password");
+        return;
+    }
+    mutexLock(&s->lock);
+    snprintf(token, sizeof(token), "%s", s->session_token);
+    mutexUnlock(&s->lock);
+    const char* body = "{\"ok\":true}";
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nSet-Cookie: allnro_session=%s; Path=/; HttpOnly; SameSite=Strict\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", token, strlen(body));
+    send_all(fd, body, strlen(body));
+}
+
 static void handle_client(TransferServer* s, int fd) {
     char buf[TS_MAX_HDR];
     size_t hdr_len = 0;
@@ -1169,6 +1209,24 @@ static void handle_client(TransferServer* s, int fd) {
     }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) { handle_index(fd); return; }
+    if (strcmp(path, "/api/login") == 0 && strcmp(method, "POST") == 0) {
+        handle_pairing(s, fd, buf); return;
+    }
+    if (!paired_request(s, buf)) {
+        if (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)
+            send_simple(fd, 401, "Unauthorized", "text/html", "<p>Pair with the console first. <a href='/'>Open All NRO Store</a></p>");
+        else send_json_error(fd, 401, "password required");
+        return;
+    }
+    if (strcmp(path, "/api/logout") == 0 && strcmp(method, "POST") == 0) {
+        mutexLock(&s->lock);
+        random_hex(s->session_token, 16);
+        mutexUnlock(&s->lock);
+        const char* body = "{\"ok\":true}";
+        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: allnro_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(body));
+        send_all(fd, body, strlen(body)); return;
+    }
+
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/remote") == 0 || strcmp(path, "/remote/") == 0)) { handle_remote(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.bmp") == 0) { handle_screen(s, fd); return; }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/list") == 0) { handle_api_list(fd, query); return; }
@@ -1227,16 +1285,13 @@ static void handle_client(TransferServer* s, int fd) {
 #define APP_VERSION "dev"
 #endif
         snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"running\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"" APP_VERSION "\"}",
+                 "{\"ok\":true,\"running\":true,\"auth\":true,\"port\":%u,\"bytes_total\":%llu,\"bps\":%llu,\"active\":%d,\"free\":%llu,\"name\":\"All NRO Store\",\"version\":\"" APP_VERSION "\"}",
                  (unsigned)s->port,
                  (unsigned long long)g_ts_bytes_total,
                  (unsigned long long)g_ts_bps,
                  s->active_transfers,
                  (unsigned long long)free_bytes);
         send_simple(fd, 200, "OK", "application/json", b); return;
-    }
-    if (strcmp(path, "/api/login") == 0 || strcmp(path, "/api/logout") == 0) {
-        send_simple(fd, 200, "OK", "application/json", "{\"ok\":true}"); return;
     }
     if (strcmp(path, "/api/jobs") == 0) {
         send_simple(fd, 200, "OK", "application/json", "{\"ok\":true,\"jobs\":[]}"); return;
@@ -1358,6 +1413,8 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
     ts_lock_init();
     for (int i = 0; i < TS_MAX_CONN; i++) { s->conn_fd[i] = -1; s->conn_busy[i] = 0; s->conn_started[i] = 0; }
     s->port = port ? port : 8181;
+    random_hex(s->pair_code, 8);
+    random_hex(s->session_token, 16);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { set_err(err, err_size, "socket failed"); free(s); return -1; }
@@ -1462,6 +1519,7 @@ void transfer_server_get_status(TransferServer* s, TransferServerStatus* out) {
     out->listening = s->listening;
     out->port = s->port;
     snprintf(out->bind_ip, sizeof(out->bind_ip), "%s", s->bind_ip);
+    snprintf(out->pair_code, sizeof(out->pair_code), "%s", s->pair_code);
     snprintf(out->last_error, sizeof(out->last_error), "%s", s->last_error);
     out->bytes_sent = s->bytes_sent;
     out->bytes_recv = s->bytes_recv;

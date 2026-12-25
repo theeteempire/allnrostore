@@ -48,3 +48,47 @@ bool web_request_allowed(const char* headers,uint16_t port) {
     if(have_site && strcmp(site,"same-origin") && strcmp(site,"none")) return false;
     return true;
 }
+int web_header_value(const char* headers,const char* key,char* out,size_t cap) {
+    if(!cap) return -1;
+    out[0]=0;
+    const char* p=strstr(headers,"\r\n");
+    if(!p) return -1;
+    p+=2; int found=0; size_t klen=strlen(key);
+    while(*p) {
+        const char* end=strstr(p,"\r\n");if(!end) return -1;
+        if(end==p) return found;
+        const char* colon=memchr(p,':',(size_t)(end-p));
+        if(!colon) return -1;
+        if((size_t)(colon-p)==klen&&equal_key(p,key,klen)) {
+            if(found) return -1;
+            const char* v=colon+1;while(v<end&&(*v==' '||*v=='\t')) v++;
+            const char* e=end;while(e>v&&(e[-1]==' '||e[-1]=='\t')) e--;
+            size_t n=(size_t)(e-v);if(n>=cap) return -1;
+            memcpy(out,v,n);out[n]=0;found=1;
+        }
+        p=end+2;
+    }
+    return -1;
+}
+bool web_secret_equal(const char* supplied,const char* expected) {
+    size_t n=strlen(expected);
+    if(!n||strlen(supplied)!=n)return false;
+    unsigned diff=0;for(size_t i=0;i<n;i++) diff|=(unsigned char)supplied[i]^(unsigned char)expected[i];
+    return diff==0;
+}
+bool web_cookie_matches(const char* cookie,const char* token) {
+    const char* p=cookie;const char* key="allnro_session=";size_t k=strlen(key),n=strlen(token);
+    bool matched=false;
+    while(*p) {
+        while(*p==' '||*p=='\t'||*p==';')p++;
+        const char* e=strchr(p,';');if(!e)e=p+strlen(p);
+        if((size_t)(e-p)>=k&&!memcmp(p,key,k)) {
+            if(matched||(size_t)(e-p)!=k+n)return false;
+            char value[64];if(n>=sizeof value)return false;memcpy(value,p+k,n);value[n]=0;
+            if(!web_secret_equal(value,token))return false;
+            matched=true;
+        }
+        p=e;if(*p)p++;
+    }
+    return matched;
+}

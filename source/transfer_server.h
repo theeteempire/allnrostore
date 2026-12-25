@@ -28,6 +28,7 @@ typedef struct {
     bool listening;
     uint16_t port;
     char bind_ip[64];
+    char pair_code[17];
     char last_error[128];
 
     /* transfer stats (updated by server thread) */

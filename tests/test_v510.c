@@ -34,6 +34,13 @@ int main(void) {
     assert(!web_request_allowed("GET / HTTP/1.1\r\nHost: 192.168.1.3:7777\r\nSec-Fetch-Site: cross-site\r\n\r\n",7777));
     assert(!web_request_allowed("GET / HTTP/1.1\r\nHost: 192.168.1.3:7777\r\nHost: 192.168.1.4:7777\r\n\r\n",7777));
     assert(!web_request_allowed("GET / HTTP/1.1\r\nHost: 192.168.1.3:80\r\n\r\n",7777));
+    char header[64];
+    assert(web_header_value("GET / HTTP/1.1\r\nCookie: abc\r\n\r\nCookie: body", "cookie", header, sizeof header)==1 && !strcmp(header,"abc"));
+    assert(web_header_value("GET / HTTP/1.1\r\nCookie: abc\r\nCookie: def\r\n\r\n", "cookie", header, sizeof header)==-1);
+    assert(web_cookie_matches("other=abc; allnro_session=123456; x=y","123456"));
+    assert(!web_cookie_matches("allnro_session=bad; allnro_session=123456","123456"));
+    assert(!web_cookie_matches("fake_allnro_session=123456","123456"));
+    assert(!web_secret_equal("ABC","abc"));
     free(f);unlink("favorites");unlink("broken");unlink("target");unlink("backup");unlink("tmp");assert(!chdir("/"));assert(!rmdir(dir));
     puts("v5.1 favorites, update transaction, web origin tests passed");
 }
