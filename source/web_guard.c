@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
 static int equal_key(const char* a,const char* b,size_t n) {
     for(size_t i=0;i<n;i++) if(tolower((unsigned char)a[i])!=tolower((unsigned char)b[i])) return 0;
     return 1;

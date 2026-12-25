@@ -83,15 +83,15 @@ jobs:
       - name: Build
         run: |
           export DEVKITPRO=/opt/devkitpro
-          make -j4 > build.log 2>&1
-          ec=$?
+          ec=0
+          make -j4 > build.log 2>&1 || ec=$?
           tail -n 200 build.log || true
           exit $ec
       - name: Build USB MTP test NRO
         run: |
           export DEVKITPRO=/opt/devkitpro
-          make -f Makefile.usbtest -j4 >> build.log 2>&1
-          ec=$?
+          ec=0
+          make -f Makefile.usbtest -j4 >> build.log 2>&1 || ec=$?
           tail -n 60 build.log || true
           exit $ec
       - name: Upload build log
