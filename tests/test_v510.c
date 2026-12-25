@@ -22,6 +22,9 @@ int main(void) {
     assert(!favorites_toggle(f,"favorites","bad\nname"));
     assert(update_sha_valid(hash));assert(!update_sha_valid("short"));
     assert(update_url_allowed("https://github.com/theeteempire/allnrostore/releases/download/v5.2.0/allnrostore.nro"));
+    assert(update_url_allowed("https://github.com/theeteempire/allnrostore/releases/download/v5.0.7/allnrostore-v5.0.7.nro"));
+    assert(!update_url_allowed("https://github.com/theeteempire/allnrostore/releases/download/v5.2.0-RC1/allnrostore.nro"));
+    assert(!update_url_allowed("https://github.com/theeteempire/allnrostore/releases/download/v5.2.0/allnrostore-v5.3.0.nro"));
     assert(!update_url_allowed("https://evil.invalid/allnrostore.nro"));
     assert(!update_url_allowed("https://github.com/theeteempire/allnrostore/releases/download/v5/other.nro"));
     write_file("target","old");write_file("tmp","bad");assert(update_swap("target","tmp","backup",hash,verify)==-1);assert(verify("target","old"));

@@ -13,9 +13,20 @@ bool update_url_allowed(const char* s) {
     const char* prefix="https://github.com/theeteempire/allnrostore/releases/download/";
     if(!s || strncmp(s,prefix,strlen(prefix))) return false;
     const char *p=s+strlen(prefix), *slash=strchr(p,'/');
-    if(!slash || slash==p || strcmp(slash+1,"allnrostore.nro")) return false;
-    for(;p<slash;p++) if(!isalnum((unsigned char)*p)&&*p!='.'&&*p!='-'&&*p!='_') return false;
-    return true;
+    if(!slash || slash==p || (size_t)(slash-p)>32) return false;
+    const char* tag=p;
+    if (*p=='v') p++;
+    unsigned groups=0; bool digit=false;
+    for(;p<slash;p++) {
+        if(isdigit((unsigned char)*p)) digit=true;
+        else if(*p=='.' && digit) {groups++;digit=false;}
+        else return false;
+    }
+    if(!digit || groups!=2) return false; /* stable major.minor.patch */
+    if(!strcmp(slash+1,"allnrostore.nro")) return true;
+    char asset[64];
+    snprintf(asset,sizeof asset,"allnrostore-%.*s.nro",(int)(slash-tag),tag);
+    return !strcmp(slash+1,asset);
 }
 int update_swap(const char* target,const char* staged,const char* rollback,const char* hash,UpdateVerify verify) {
     struct stat st;
