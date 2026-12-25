@@ -50,7 +50,6 @@ typedef struct {
     sf_mutex_t io_lock;
 } sf_slot_t;
 
-#define SF_STALE_MS 120000ull   /* reap abandoned slots idle > 2 minutes */
 
 static bool       g_inited;
 static sf_mutex_t g_pool_lock;
@@ -81,16 +80,19 @@ static int map_fs_err(Result rc, uint64_t end_off)
     return EIO;
 }
 
-static void fs_close_slot(sf_slot_t *s, bool abort_unlink)
+static bool fs_close_slot(sf_slot_t *s, bool abort_unlink)
 {
-    if (!s->use_fs) return;
+    if (!s->use_fs) return true;
+    bool ok = true;
     if (!abort_unlink && !s->read_only) {
         if ((int64_t)s->max_written != s->alloc_size) {
             Result rc = fsFileSetSize(&s->fs_file, (s64)s->max_written);
+            if (R_FAILED(rc)) ok = false;
             if (R_FAILED(rc)) status_log("!! sd resize %llu failed rc=0x%08X",
                                          (unsigned long long)s->max_written, (unsigned)rc);
         }
         Result rc = fsFileFlush(&s->fs_file);
+        if (R_FAILED(rc)) ok = false;
         if (R_FAILED(rc)) status_log("!! sd flush failed rc=0x%08X", (unsigned)rc);
     }
     fsFileClose(&s->fs_file);
@@ -100,6 +102,7 @@ static void fs_close_slot(sf_slot_t *s, bool abort_unlink)
     }
     s->use_fs = false;
     s->fs_path[0] = 0;
+    return ok;
 }
 #endif
 
@@ -115,13 +118,20 @@ void sf_init(void)
     g_inited = true;
 }
 
-int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t *out_size)
+static int sf_open_impl(const char *path, uint64_t expected_total, bool read_only, uint64_t *out_size, bool exclusive)
 {
+    if (exclusive) {
+        struct stat st;
+        if (stat(path, &st) == 0) { errno = EEXIST; return -1; }
+        if (errno != ENOENT) return -1;
+    }
+    if (expected_total > INT64_MAX && !read_only) { errno = EFBIG; return -1; }
     if (!g_inited) sf_init();
     sfm_lock(&g_pool_lock);
 
     for (int i = 0; i < SF_MAX_SLOTS; i++) {
         if (g_slots[i].in_use && g_slots[i].read_only == read_only && strcmp(g_slots[i].path, path) == 0) {
+            if (exclusive) { sfm_unlock(&g_pool_lock); errno = EEXIST; return -1; }
             if (out_size) *out_size = g_slots[i].file_size;
             sfm_unlock(&g_pool_lock);
             return i;
@@ -132,29 +142,6 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
     uint64_t now = status_now_ms();
     for (int i = 0; i < SF_MAX_SLOTS; i++) {
         if (!g_slots[i].in_use) { slot = i; break; }
-    }
-    /* If pool is full, reap any stale slot idle > SF_STALE_MS (abandoned client). */
-    if (slot < 0) {
-        for (int i = 0; i < SF_MAX_SLOTS; i++) {
-            if (g_slots[i].in_use && now - g_slots[i].last_active_ms > SF_STALE_MS) {
-                sf_slot_t *stale = &g_slots[i];
-                sfm_lock(&stale->io_lock);
-#ifdef __SWITCH__
-                if (stale->use_fs) {
-                    fs_close_slot(stale, true);
-                } else
-#endif
-                {
-                    if (stale->fd >= 0) close(stale->fd);
-                    stale->fd = -1;
-                    if (!stale->read_only && stale->path[0]) unlink(stale->path);
-                }
-                stale->in_use = false;
-                sfm_unlock(&stale->io_lock);
-                slot = i;
-                break;
-            }
-        }
     }
     if (slot < 0) {
         sfm_unlock(&g_pool_lock);
@@ -191,15 +178,17 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
             /* Pre-allocate the file at its exact final size (when known) via
              * Horizon FS directly: eliminates cluster-by-cluster growth and
              * doubles SD write throughput (~64 MiB/s -> ~120+ MiB/s)! */
-            fsFsDeleteFile(fs, fs_path);
+            if (!exclusive) fsFsDeleteFile(fs, fs_path);
             alloc_sz = (expected_total != UINT64_MAX) ? (int64_t)expected_total : 0;
             Result rc = fsFsCreateFile(fs, fs_path, alloc_sz, 0);
-            if (R_SUCCEEDED(rc))
+            bool created = R_SUCCEEDED(rc);
+            if (created)
                 rc = fsFsOpenFile(fs, fs_path, FsOpenMode_Write | FsOpenMode_Append, &fs_file);
             if (R_SUCCEEDED(rc)) {
                 use_fs = true;
             } else {
-                fsFsDeleteFile(fs, fs_path);
+                if (created) fsFsDeleteFile(fs, fs_path);
+                errno = EIO;
                 status_log("!! sf_open %s: create %lld B failed rc=0x%08X",
                            path, (long long)alloc_sz, (unsigned)rc);
                 sfm_unlock(&g_pool_lock);
@@ -210,7 +199,7 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
     if (!use_fs)
 #endif
     {
-        fd = read_only ? open(path, O_RDONLY) : open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        fd = read_only ? open(path, O_RDONLY) : open(path, O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC), 0666);
         if (fd < 0) {
             status_log("!! sf_open %s: open failed errno=%d", path, errno);
             sfm_unlock(&g_pool_lock);
@@ -251,8 +240,15 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
     return slot;
 }
 
+int sf_open(const char *path, uint64_t total, bool read_only, uint64_t *out_size)
+{ return sf_open_impl(path, total, read_only, out_size, false); }
+
+int sf_open_stage(const char *path, uint64_t total)
+{ return sf_open_impl(path, total, false, NULL, true); }
+
 int sf_write_at(int slot, uint64_t offset, const uint8_t *data, uint32_t len)
 {
+    if (offset > INT64_MAX || len > (uint64_t)INT64_MAX - offset) return EFBIG;
     if (!g_inited || slot < 0 || slot >= SF_MAX_SLOTS) return EINVAL;
     sf_slot_t *s = &g_slots[slot];
     sfm_lock(&s->io_lock);
@@ -309,6 +305,7 @@ int sf_write_at(int slot, uint64_t offset, const uint8_t *data, uint32_t len)
 int sf_read_at(int slot, uint64_t offset, uint8_t *dst, uint32_t len, uint32_t *out_got)
 {
     if (out_got) *out_got = 0;
+    if (offset > INT64_MAX || len > (uint64_t)INT64_MAX - offset) return EFBIG;
     if (!g_inited || slot < 0 || slot >= SF_MAX_SLOTS) return EINVAL;
     sf_slot_t *s = &g_slots[slot];
     sfm_lock(&s->io_lock);
@@ -383,11 +380,14 @@ static bool close_slot_locked(sf_slot_t *s, uint64_t *out_bytes, char *name_out,
     int rc = 0;
 #ifdef __SWITCH__
     if (s->use_fs) {
-        fs_close_slot(s, false);
+        if (!fs_close_slot(s, false)) rc = -1;
     } else
 #endif
     {
-        rc = (s->fd >= 0) ? close(s->fd) : 0;
+        if (s->fd >= 0) {
+            if (!s->read_only && fsync(s->fd) != 0) rc = -1;
+            if (close(s->fd) != 0) rc = -1;
+        }
         s->fd = -1;
     }
     if (out_bytes) *out_bytes = s->bytes_done;
@@ -461,4 +461,10 @@ void sf_close_all(void)
     }
     sfm_unlock(&g_pool_lock);
     status_turbo_clear();
+}
+
+void sf_abort_all(void)
+{
+    if (!g_inited) return;
+    for (int i = 0; i < SF_MAX_SLOTS; ++i) sf_abort_slot(i);
 }

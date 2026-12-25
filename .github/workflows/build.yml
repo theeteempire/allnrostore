@@ -1,9 +1,21 @@
-﻿name: build
+name: build
 
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      large_mtp:
+        description: Run real 4 GiB boundary streaming (host only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
@@ -16,6 +28,11 @@ jobs:
           ./test_text_util
           cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_version.c source/version.c -o test_version
           ./test_version
+          make -C tests test
+          make -C tests mtp
+      - name: Large MTP boundary tests (host only)
+        if: github.event_name == 'workflow_dispatch' && inputs.large_mtp
+        run: make -C tests mtp-large
 
   build:
     runs-on: ubuntu-latest

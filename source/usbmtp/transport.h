@@ -53,7 +53,7 @@ void     tp_abort(void);
 
 #ifdef __SWITCH__
 /* Console-only extras (usb_transport.c). */
-void     tp_set_stop_flag(volatile int *flag);
+void     tp_set_stop_flag(_Atomic int *flag);
 void     tp_set_serial(const char *serial);   /* call before tp_init */
 uint32_t tp_last_result(void);                /* libnx Result of the last failure */
 const char *tp_last_step(void);               /* setup step that failed ("" if none) */
@@ -71,7 +71,9 @@ static inline int tp_write(const void *buf, uint32_t size, uint32_t timeout_ms)
 {
     uint32_t n;
     int r = tp_write_begin(buf, size);
-    return r ? r : tp_write_end(&n, timeout_ms);
+    if (r) return r;
+    r = tp_write_end(&n, timeout_ms);
+    return r ? r : (n == size ? TP_OK : TP_ERROR);
 }
 
 #endif

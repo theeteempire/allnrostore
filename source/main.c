@@ -286,7 +286,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0.3"
+#define APP_VERSION "5.1.0"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -329,7 +329,7 @@ static int g_repo_selected;
 static int g_repo_scroll;
 static bool g_network_ready;
 static TransferServer* g_transfer_server;
-static bool g_transfer_enabled = true;
+static bool g_transfer_enabled = false;
 /* Set while the HTTP server is paused so USB device mode gets the whole CPU. */
 static bool g_wifi_paused_for_usb;
 static bool g_show_transfer_panel = false;
@@ -3117,7 +3117,7 @@ static void usb_meter_sample(const MtpServerStatus* s) {
 }
 
 static void ensure_transfer_server(void) {
-    if (!g_transfer_enabled || g_transfer_server)
+    if (!g_transfer_enabled || g_transfer_server || mtp_server_running())
         return;
     char terr[128] = {0};
     if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
@@ -3127,6 +3127,11 @@ static void ensure_transfer_server(void) {
 }
 
 static void toggle_transfer_server(void) {
+    if (mtp_server_running()) {
+        set_status("Stop TurboLink USB before starting Wi-Fi 7777.");
+        return;
+    }
+    if (!g_network_ready) { set_status("Network unavailable. USB is independent."); return; }
     if (g_transfer_server) {
         transfer_server_stop(g_transfer_server);
         g_transfer_server = NULL;
@@ -3156,7 +3161,7 @@ static void open_transfer_panel(int tab) {
     if (g_transfer_tab == 1)
         set_status("USB panel. Y starts device mode. B closes, + exits.");
     else
-        set_status("Transfer panel. Port 7777 is open. B closes, + exits.");
+        set_status("Wi-Fi 7777: enable on a trusted LAN only. B closes.");
 }
 
 /// Starts/stops the vendored OunceMTP worker. The panel calls this from the
@@ -3206,7 +3211,7 @@ static void draw_transfer_tabs(Ui* ui, int x, int y, int active) {
         TouchKind kind;
     } tabs[2] = {
         {"Wi-Fi  7777", 160, TCH_TRANSFER_TAB_NET},
-        {"USB  MTP", 128, TCH_TRANSFER_TAB_USB},
+        {"TurboLink USB", 160, TCH_TRANSFER_TAB_USB},
     };
     const int height = 32;
     int tx = x;
@@ -3308,7 +3313,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     u32 accent;
     if (!s->running) {
         label = "USB transfer off";
-        hint = "Start device mode, then open the SD card on your PC.";
+        hint = "Start native MTP; no PC helper required.";
         accent = COLOR_MUTED;
     } else {
         switch (s->state) {
@@ -3357,9 +3362,9 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
     ui_text(ui, x + 42, y + 16, label, 17, COLOR_TEXT);
     char link[128];
     if (!s->running)
-        snprintf(link, sizeof(link), "USB MTP · SD card appears as a drive");
+        snprintf(link, sizeof(link), "Native MTP - Windows Explorer");
     else if (s->link_mps >= 1024)
-        snprintf(link, sizeof(link), "%s link · 5 Gbps",
+        snprintf(link, sizeof(link), "%s - negotiated class",
                  mtp_server_link_label(s->link_mps));
     else if (s->link_mps >= 512)
         snprintf(link, sizeof(link), "%s link · 480 Mbps",
@@ -3383,8 +3388,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
         draw_pill(ui, btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
                   "Y  Start USB", 12, RGBA8(255, 255, 255, 255));
     touch_add(btn_x, btn_y, btn_w, btn_h, TCH_USB_TOGGLE, 0);
-    /* Wi-Fi toggle sits beside the USB button: both services run together
-     * by default and either can be stopped from here. */
+    /* Wi-Fi toggle remains available; USB and Wi-Fi are mutually exclusive. */
     if (wifi_btn_x >= x + 8) {
         if (g_transfer_server)
             draw_pill(ui, wifi_btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
@@ -3669,8 +3673,8 @@ static void draw_shop_content(Ui* ui) {
 
         const int px = panel_x + 20;
         const int py = panel_y + 14;
-        ui_text(ui, px, py, "Transfers", 26, COLOR_TEXT);
-        ui_text(ui, px + 138, py + 9,
+        ui_text(ui, px, py, "Connection Manager", 22, COLOR_TEXT);
+        ui_text(ui, px + 230, py + 9,
                 "v" APP_VERSION "  ·  ZL/ZR switches tab  ·  B closes  ·  + exits",
                 11, COLOR_MUTED);
 
@@ -8490,8 +8494,7 @@ int main(int argc, char** argv) {
     nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
-    /* Wi-Fi (7777) and USB MTP both start by default and run together;
-     * either service can be stopped from the Transfer panel. */
+    /* USB and Wi-Fi are opt-in and mutually exclusive. */
 
     hidInitializeKeyboard();
     draw_loading(&ui, "Starting...", 40);
@@ -8503,10 +8506,7 @@ int main(int argc, char** argv) {
     draw_loading(&ui, "Ready", 100);
     if (g_network_ready && g_manifest.count > 0)
         icon_prefetch_start(false);
-    if (g_network_ready)
-        ensure_transfer_server();
-    if (!mtp_server_running())
-        toggle_usb_mode();
+    /* Safe startup: transfer services are started explicitly from the panel. */
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
@@ -8556,6 +8556,10 @@ int main(int argc, char** argv) {
             (now_tick - last_mtp_poll_tick) > armNsToTicks(500000000ULL)) {
             last_mtp_poll_tick = now_tick;
             mtp_server_get_status(&g_mtp_status);
+            if (!mtp_server_running() && g_wifi_paused_for_usb) {
+                g_wifi_paused_for_usb = false;
+                ensure_transfer_server();
+            }
         }
         static u64 nav_held;
         static u64 nav_next_tick;

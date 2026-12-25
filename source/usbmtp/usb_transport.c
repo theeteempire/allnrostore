@@ -51,7 +51,7 @@ static u32 g_logged_speed = 0xFFFFFFFFu;
 static Result g_last_rc;
 static const char *g_fail_step = "";
 static const char *g_io_step = "";   /* which transport call is in flight */
-static volatile int *g_stop;
+static _Atomic int *g_stop;
 static char g_serial[32] = "ALLNROSTORE001";
 
 /* Diagnostics mirrored to usb.log by mtp_server_get_status(). */
@@ -67,7 +67,7 @@ static bool g_prefer_generic;   /* the libnx form is the one that enumerates her
 static bool g_fallback_tried;   /* this session already fell back once */
 static uint64_t g_attached_since_ms; /* host attached but not configured since */
 
-void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
+void tp_set_stop_flag(_Atomic int *flag) { g_stop = flag; }
 
 void tp_set_serial(const char *serial)
 {
@@ -637,7 +637,7 @@ static void probe_endpoint(const usb_plan_t *p)
 
 /* Fills *out with the first configuration form that works for High-Speed,
  * with Full / Super enabled where they work too. Logs everything it tries. */
-static bool probe(usb_plan_t *out)
+static bool __attribute__((unused)) probe(usb_plan_t *out)
 {
     static const struct { buf_kind_t buf; bool pre11; } forms[] = {
         { BUF_MAP, false }, { BUF_AUTO, false }, { BUF_PTR, false }, { BUF_MAP, true },
@@ -723,6 +723,7 @@ int tp_init(void)
     g_detached_since_ms = 0;
     g_any_configured = false;
     g_fallback_tried = false;
+    g_attached_since_ms = 0;
 
     if (!g_zlp_buf) {
         g_zlp_buf = aligned_alloc(0x1000, 0x1000);
@@ -764,28 +765,19 @@ int tp_init(void)
     }
     rc_short_log("USB libnx form", g_fail_step, g_last_rc);
 
-    /* 3. Unknown future shape: probe every plausible form, then set up with
-     *    the first one that works. */
-    usb_plan_t found;
-    if (!probe(&found)) {
-        status_log("!! USB: no configuration form worked (log above)");
-        return TP_ERROR;
-    }
-    status_log("USB: retry with cmd %u %s%s%s, usb1 %s, usb3 %s", (unsigned)found.cmd, buf_name(found.buf),
-               found.pre11 ? "+pre11" : "", found.blob ? " one-call" : "",
-               found.full ? "on" : "off", found.super ? "on" : "off");
-    if (open_plan(&found, true) == TP_OK) {
-        status_log("USB: setup OK");
-        return TP_OK;
-    }
+    /* Unknown IPC layouts are not probed in production. Fail cleanly. */
+    free(g_zlp_buf); g_zlp_buf = NULL;
     return TP_ERROR;
 }
 
 void tp_exit(void)
 {
-    tp_abort();
-    release_objects();
-    usbDsExit(); /* disables the device, detaches from the host */
+    if (g_up) {
+        tp_abort();
+        release_objects();
+        usbDsExit(); /* disables the device, detaches from the host */
+    }
+    free(g_zlp_buf); g_zlp_buf = NULL;
     g_up = false;
     g_logged_speed = 0xFFFFFFFFu;
     g_was_configured = false;
@@ -844,6 +836,7 @@ int tp_wait_configured(uint32_t timeout_ms)
             tp_exit();
             g_prefer_generic = true; /* tp_init() starts with the libnx form */
             if (tp_init() != TP_OK) return TP_ERROR;
+            g_fallback_tried = true;
             continue;
         }
 

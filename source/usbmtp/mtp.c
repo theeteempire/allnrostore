@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -159,7 +160,7 @@ static const uint16_t k_ops[] = {
     OP_GetDevicePropDesc, OP_GetDevicePropValue, OP_SetDevicePropValue,
     OP_MoveObject, OP_CopyObject, OP_GetPartialObject,
     OP_GetObjectPropsSupported, OP_GetObjectPropDesc, OP_GetObjectPropValue,
-    OP_SetObjectPropValue, OP_GetObjectPropList,
+    OP_SetObjectPropValue, OP_GetObjectPropList, OP_SendObjectPropList,
     OP_GetObjectReferences, OP_SetObjectReferences,
     OP_AndroidGetPartialObject64, OP_AndroidSendPartialObject,
     OP_AndroidTruncateObject, OP_AndroidBeginEditObject, OP_AndroidEndEditObject,
@@ -253,7 +254,7 @@ static bool sanitize_name(char *name)
     /* FAT silently drops trailing dots/spaces, which would desync names. */
     size_t n = strlen(name);
     while (n > 0 && (name[n - 1] == '.' || name[n - 1] == ' ')) name[--n] = 0;
-    return n > 0;
+    return n > 0 && strncasecmp(name, ".allnro-", 8) != 0;
 }
 
 /* MTP parent handle -> internal handle. 0 and 0xFFFFFFFF both mean root. */
@@ -358,7 +359,7 @@ static int tx_stream(const req_t *rq, uint64_t payload, src_fn src, void *ctx,
     uint64_t remaining = payload, sent = 0;
     bool first = true, inflight = false;
     int cur = 0, r;
-    uint32_t n;
+    uint32_t n, posted = 0;
 
     *src_failed = false;
     while (first || remaining > 0) {
@@ -386,16 +387,21 @@ static int tx_stream(const req_t *rq, uint64_t payload, src_fn src, void *ctx,
         /* The previous buffer has been on the wire while we filled this one. */
         if (inflight) {
             if ((r = tp_write_end(&n, XFER_TIMEOUT_MS))) return r;
+            if (n != posted) return TP_ERROR;
             inflight = false;
         }
         if ((r = tp_write_begin(b, off))) return r;
+        posted = off;
         inflight = true;
         sent += want;
         if (track) status_xfer_progress(sent);
         cur ^= 1;
         if (stop_requested() && remaining) { tp_abort(); return TP_STOPPED; }
     }
-    if (inflight && (r = tp_write_end(&n, XFER_TIMEOUT_MS))) return r;
+    if (inflight) {
+        if ((r = tp_write_end(&n, XFER_TIMEOUT_MS))) return r;
+        if (n != posted) return TP_ERROR;
+    }
 
     /* A transfer that is an exact multiple of the packet size has no short
      * packet to end it; the host would block waiting for more. */
@@ -511,7 +517,7 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
     /* Progress instrumentation: the console log is the only view we have into
      * a stalled >4 GiB copy from a PC, so report rate and where the time goes. */
     uint64_t t0 = status_now_ms(), t_sink = 0, next_report = 256ull << 20;
-    bool hdr_logged = false;
+    bool hdr_logged = false, size_mismatch = false;
 
     /* Data that arrived glued to the command packet is the start of this
      * phase; serve it before touching the endpoint. */
@@ -587,7 +593,8 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                 if (len != 0xFFFFFFFFu) {
                     if (len < 12) return TP_ERROR;
                     expected = len - 12;
-                } else if (hint != LEN_UNKNOWN && hint >= 0xFFFFFFFFull - 12) {
+                    size_mismatch = hint != LEN_UNKNOWN && expected != hint;
+                } else if (hint != LEN_UNKNOWN) {
                     /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
                     expected = hint;
                 }
@@ -606,13 +613,17 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
         }
 
         uint32_t pay = n - pos;
-        if (expected != LEN_UNKNOWN && res->got + pay > expected)
-            pay = (uint32_t)(expected - res->got);           /* misbehaving host: drop excess */
+        if (pay > UINT64_MAX - res->got) return TP_ERROR;
+        if (expected != LEN_UNKNOWN && pay > expected - res->got) {
+            size_mismatch = true;
+            pay = (uint32_t)(expected - res->got);
+        }
 
         bool done;
-        if (hdr_have < 12)                                       done = short_pkt;
+        if (hdr_have < 12)                                       done = n == 0;
         else if (expected != LEN_UNKNOWN && res->got + pay >= expected) done = true;
-        else if (short_pkt && !header_only)                      done = true;
+        else if (short_pkt && !header_only && expected == LEN_UNKNOWN) done = true;
+        else if (short_pkt && !header_only && n == 0)             done = true;
         else                                                     done = false;
 
         if (!done) {
@@ -649,7 +660,7 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
         }
 
         if (done) {
-            res->complete = (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
+            res->complete = !size_mismatch && (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
             return TP_OK;
         }
         cur ^= 1;
@@ -849,7 +860,9 @@ static int op_get_device_info(const req_t *rq, resp_t *rs)
 static void close_session(void)
 {
     g_session_open = false;
+    sf_abort_all();
     g_pend_valid = false;
+    g_carry_len = 0;
     objdb_reset();
 }
 
@@ -1143,16 +1156,9 @@ static void create_object(const req_t *rq, resp_t *rs, uint32_t parent,
         /* Like NS2xUSBDirect: create nothing yet. The file appears only after
          * SendObject completes, so a 4+ GiB upload never truncates the old
          * name and an aborted transfer cannot leave a truncated file. */
-        if (exists) {
-            char trash[OBJ_PATH_MAX];
-            snprintf(trash, sizeof(trash), "sdmc:/allnrostore/trash/%s", name);
-            mkdir("sdmc:/allnrostore", 0777);
-            mkdir("sdmc:/allnrostore/trash", 0777);
-            remove(trash);
-            rename(path, trash);
-            uint32_t old_h = objdb_find(parent, name);
-            if (old_h) objdb_remove(old_h);
-        }
+        /* Keep an existing file intact; replacement must be explicit. */
+        if (exists) { rs->code = RC_AccessDenied; return; }
+        if (size != LEN_UNKNOWN && size > INT64_MAX) { rs->code = RC_ObjectTooLarge; return; }
     }
 
     uint32_t h = objdb_add(parent, name, is_dir);
@@ -1175,6 +1181,7 @@ static int op_send_object_info(const req_t *rq, resp_t *rs)
     bool ok;
     int r = recv_dataset(&ok);
     if (r) return r;
+    if (g_pend_valid) objdb_remove(g_pend_handle);
     g_pend_valid = false;
     if (!ok) { rs->code = RC_InvalidParameter; return TP_OK; }
 
@@ -1241,6 +1248,7 @@ static int op_send_object_prop_list(const req_t *rq, resp_t *rs)
     bool ok;
     int r = recv_dataset(&ok);
     if (r) return r;
+    if (g_pend_valid) objdb_remove(g_pend_handle);
     g_pend_valid = false;
     if (!ok) { rs->code = RC_InvalidParameter; return TP_OK; }
 
@@ -1253,9 +1261,9 @@ static int op_send_object_prop_list(const req_t *rq, resp_t *rs)
     if (!po || !po->is_dir) { rs->code = RC_InvalidParentObject; return TP_OK; }
 
     uint16_t format = rq->np >= 3 ? (uint16_t)rq->p[2] : FMT_Undefined;
-    uint64_t size = 0;
+    uint64_t size = LEN_UNKNOWN;
     if (rq->np >= 5) size = ((uint64_t)rq->p[3] << 32) | (uint64_t)rq->p[4];
-    else if (rq->np >= 4) size = (uint64_t)rq->p[3];
+    else if (rq->np >= 4 && rq->p[3] != UINT32_MAX) size = (uint64_t)rq->p[3];
 
     dparse_t d;
     dparse_init(&d, g_db.data, g_db.len);
@@ -1273,7 +1281,8 @@ static int op_send_object_prop_list(const req_t *rq, resp_t *rs)
             dparse_str(&d, fallback_name, sizeof(fallback_name));
         } else if (prop == PROP_ObjectSize && type == DT_UINT64) {
             uint64_t ps = dparse_u64(&d);
-            if (size == 0) size = ps;
+            if (size == LEN_UNKNOWN) size = ps;
+            else if (size != ps) d.err = true;
         } else {
             skip_prop_value(&d, type);
         }
@@ -1344,6 +1353,8 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     char path[OBJ_PATH_MAX], sz[32], name[STATUS_LINE_LEN];
 
     if (!g_pend_valid || !objdb_valid(g_pend_handle) || !objdb_path(g_pend_handle, path, sizeof(path))) {
+        if (g_pend_valid) objdb_remove(g_pend_handle);
+        g_pend_valid = false;
         int r = drain_data();
         rs->code = RC_NoValidObjectInfo;
         return r;
@@ -1353,22 +1364,19 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     g_pend_valid = false;
     snprintf(name, sizeof(name), "%s", objdb_get(h)->name);
 
-    /* Uses shared_file's native Switch 2 FsFile backend (instant pre-allocation
-     * at final size + direct offset writes -> ~120 MiB/s SD writes!). */
-    uint64_t open_t0 = status_now_ms();
-    int slot = sf_open(path, (hint == LEN_UNKNOWN) ? 0ull : hint, false, NULL);
-    uint64_t open_ms = status_now_ms() - open_t0;
+    /* Unique same-directory staging; native FsFile preallocation and offset
+     * writes are retained. The final filename is not touched until commit. */
+    char stage[OBJ_PATH_MAX] = {0};
+    const char *slash = strrchr(path, '/');
+    int slot = -1;
+    if (slash) for (unsigned attempt = 0; attempt < 128; ++attempt) {
+        int n = snprintf(stage, sizeof(stage), "%.*s/.allnro-%08x-%03u.part",
+                         (int)(slash-path), path, h, attempt);
+        if (n < 0 || (size_t)n >= sizeof(stage)) break;
+        slot = sf_open_stage(stage, hint == LEN_UNKNOWN ? 0 : hint);
+        if (slot >= 0 || errno != EEXIST) break;
+    }
     mtp_sfsink_t f = { slot, 0, 0, 0 };
-
-    status_log("<- PC   %s: %s %llu bytes, slot %d, open %llu ms", name,
-               hint == LEN_UNKNOWN ? "unknown" : "declared",
-               (unsigned long long)(hint == LEN_UNKNOWN ? 0 : hint), slot,
-               (unsigned long long)open_ms);
-
-    if (hint != LEN_UNKNOWN && hint >= (4ull << 30))
-        status_log("!! %s is %.2f GiB: Windows aborts MTP copies above 4 GiB; "
-                   "use the Wi-Fi page (7777) for this file",
-                   name, (double)hint / 1073741824.0);
     status_xfer_begin(DIR_TO_SWITCH, name, hint);
     uint64_t t_xfer = status_now_ms();
     rx_result_t res;
@@ -1377,10 +1385,15 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     if (slot >= 0 && r == TP_OK && !f.err && !res.sink_failed && res.complete) {
         if (mtp_sf_flush(&f) < 0) res.sink_failed = true;
     }
-    bool ok = (r == TP_OK) && slot >= 0 && !f.err && !res.sink_failed && res.complete;
+    bool ok = (r == TP_OK) && slot >= 0 && !f.err && !res.sink_failed && res.complete &&
+              f.offset == res.got && (hint == LEN_UNKNOWN || hint == res.got);
     if (slot >= 0) {
         if (ok) {
             if (!sf_commit_slot(slot, NULL, NULL, 0)) ok = false;
+            struct stat st, existing;
+            if (ok && (stat(stage, &st) != 0 || (uint64_t)st.st_size != res.got ||
+                       stat(path, &existing) == 0 || errno != ENOENT ||
+                       rename(stage, path) != 0)) ok = false;
         } else {
             sf_abort_slot(slot);
         }
@@ -1389,7 +1402,7 @@ static int op_send_object(const req_t *rq, resp_t *rs)
 
     if (!ok) {
         /* Never leave a truncated file that looks complete. */
-        unlink(path);
+        if (slot >= 0) unlink(stage);
         objdb_remove(h);
         if (slot < 0 || f.err) {
             status_log("!! SD   %s: write failed (%s)", name,
@@ -2172,6 +2185,7 @@ static void on_disconnect(void)
 bool mtp_init(const mtp_config_t *cfg)
 {
     g_cfg = *cfg;
+    sf_init();
     /* Try 8 MiB USB 3.0 SuperSpeed ping-pong DMA buffers first, then 4 MiB -> 1 MiB. */
     static const uint32_t k_sizes[] = { BUF_SZ_MAX, (4u << 20), (1u << 20) };
     g_buf[0] = g_buf[1] = NULL;
@@ -2194,12 +2208,16 @@ bool mtp_init(const mtp_config_t *cfg)
     g_cmd       = aligned_alloc(0x1000, CMD_BUF_SZ);
     g_resp      = aligned_alloc(0x1000, CMD_BUF_SZ);
     dbuf_init(&g_db);
-    if (!g_buf[0] || !g_buf[1] || !g_align_buf || !g_cmd || !g_resp) return false;
-    return objdb_init(cfg->root_path);
+    if (!g_buf[0] || !g_buf[1] || !g_align_buf || !g_cmd || !g_resp || !objdb_init(cfg->root_path)) {
+        mtp_exit();
+        return false;
+    }
+    return true;
 }
 
 void mtp_exit(void)
 {
+    sf_abort_all();
     objdb_free();
     dbuf_free(&g_db);
     free(g_buf[0]); free(g_buf[1]); free(g_align_buf); free(g_cmd); free(g_resp);
@@ -2214,6 +2232,7 @@ void mtp_run(void)
     while (!stop_requested()) {
         int r = tp_wait_configured(250);
         if (r == TP_STOPPED) break;
+        if (r == TP_ERROR) { status_set_error("USB configuration failed; restart USB mode"); break; }
         if (r != TP_OK) {
             if (connected) { connected = false; on_disconnect(); }
             continue;

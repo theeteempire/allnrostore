@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -14,9 +14,9 @@ BUILD		:=	build
 SOURCES		:=	source source/usbmtp
 DATA		:=	assets
 INCLUDES	:=	include
-APP_TITLE	:=	All NRO Store 4.4.51
+APP_TITLE	:=	All NRO Store 5.1.0
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	4.4.51
+APP_VERSION	:=	5.1.0
 
 #---------------------------------------------------------------------------------
 # options for code generation

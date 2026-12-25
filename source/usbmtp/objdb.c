@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <sys/stat.h>
 
@@ -297,7 +298,7 @@ int objdb_list(uint32_t parent, uint32_t **out)
     uint32_t *arr = NULL, n = 0, cap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 || strncasecmp(e->d_name, ".allnro-", 8) == 0) continue;
         bool is_dir;
 #ifdef DT_DIR
         if (e->d_type == DT_DIR)      is_dir = true;

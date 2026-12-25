@@ -8,7 +8,7 @@
 #include "usbmtp/transport.h"
 
 
-static volatile int g_stop;
+static _Atomic int g_stop;
 static Thread g_worker;
 
 static void worker_main(void *arg) { (void)arg; mtp_run(); }
@@ -38,7 +38,7 @@ int main(int argc, char **argv)
     tp_set_serial(serial);
     tp_set_stop_flag(&g_stop);
 
-    static const char version[] = "AllNROStore USBTest 1.0.0";
+    static const char version[] = "AllNROStore TurboLink 5.1.0";
     mtp_config_t cfg = {
         .root_path="sdmc:/", .storage_desc="SD Card",
         .manufacturer="Nintendo", .model="Switch 2",

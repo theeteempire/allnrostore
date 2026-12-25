@@ -28,12 +28,12 @@
 #define USB_LOG_PATH "sdmc:/allnrostore/usb.log"
 #define USB_LOG_LIMIT (192 * 1024)
 
-static volatile int g_stop;
+static _Atomic int g_stop;
 static Thread g_worker;
 static bool g_thread_live;
 static bool g_initialized;   // mtp_init + tp_init succeeded
 static bool g_running;       // worker is alive
-static volatile bool g_worker_done;
+static _Atomic bool g_worker_done;
 static bool g_status_ready;
 static char g_root[64] = "sdmc:/";
 static char g_error[192];
@@ -131,7 +131,7 @@ int mtp_server_start(const char* root_path, char* err, size_t err_size) {
 #ifdef APP_VERSION
     g_cfg.version = APP_VERSION;
 #else
-    g_cfg.version = "4.4.22";
+    g_cfg.version = "5.1.0";
 #endif
     g_cfg.serial = g_serial;
     g_cfg.stop = &g_stop;
@@ -240,16 +240,18 @@ void mtp_server_stop(void) {
 }
 
 bool mtp_server_running(void) {
-    if (g_worker_done && !g_thread_live)
-        return false;
     return g_running || g_thread_live;
 }
 
 void mtp_server_get_status(MtpServerStatus* out) {
     if (!out)
         return;
-    if (g_thread_live && g_worker_done)
+    if (g_thread_live && g_worker_done) {
+        app_status_t last;
+        status_snapshot(&last);
+        if (last.error[0]) set_error(last.error);
         mtp_server_stop();
+    }
 
     memset(out, 0, sizeof(*out));
     out->running = g_running || g_thread_live;
@@ -271,7 +273,7 @@ void mtp_server_get_status(MtpServerStatus* out) {
     if (!out->error[0] && g_error[0])
         copy_string(out->error, sizeof(out->error), g_error);
     out->link_mps = status.usb_speed_mps;
-    out->configured = status.state >= ST_CONNECTED;
+    out->configured = status.state == ST_CONNECTED || status.state == ST_SESSION || status.state == ST_TRANSFER;
     out->direction = (int)status.dir;
     copy_string(out->name, sizeof(out->name), status.name);
     out->done = status.done;

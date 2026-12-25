@@ -16,7 +16,7 @@ typedef struct {
     const char *friendly_name;  /* shown as the device name in Explorer     */
     const char *version;
     const char *serial;
-    volatile int *stop;         /* worker exits when *stop != 0              */
+    _Atomic int *stop;         /* worker exits when *stop != 0              */
 } mtp_config_t;
 
 /* Allocates transfer buffers. Returns false on OOM. */

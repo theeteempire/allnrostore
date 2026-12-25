@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <netinet/tcp.h>
@@ -68,8 +69,8 @@ typedef struct {
 } UlFile;
 
 struct TransferServer {
-    volatile bool running;
-    volatile bool listening;
+    _Atomic bool running;
+    _Atomic bool listening;
     uint16_t port;
     int listen_fd;
     Thread thread;
@@ -82,7 +83,7 @@ struct TransferServer {
     volatile uint64_t bytes_sent;
     volatile uint64_t bytes_recv;
     volatile uint64_t speed_bps;
-    volatile int active_transfers;
+    _Atomic int active_transfers;
     uint64_t speed_window_bytes;
     u64 speed_window_tick;
 
@@ -102,6 +103,7 @@ struct TransferServer {
     u32* frame;
     u32 frame_stride;
     bool frame_valid;
+    bool frame_sending;
 
     /* remote input queue */
     Mutex input_lock;
@@ -118,7 +120,7 @@ struct TransferServer {
     Thread conn_threads[TS_MAX_CONN];
     int conn_fd[TS_MAX_CONN];
     int conn_started[TS_MAX_CONN];
-    volatile int conn_busy[TS_MAX_CONN];
+    _Atomic int conn_busy[TS_MAX_CONN];
 
     /* shared upload file handles (see UlFile) */
     Mutex ul_lock;
@@ -475,7 +477,11 @@ static void ul_close_all(TransferServer* s) {
 static int send_all(int fd, const void* buf, size_t len) {
     const unsigned char* p = (const unsigned char*)buf;
     while (len > 0) {
+        #ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+#else
         ssize_t n = send(fd, p, len, 0);
+#endif
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -941,6 +947,12 @@ static void handle_screen(TransferServer* s, int fd) {
     const uint32_t row_bytes = w * 4;
     const uint32_t pixel_bytes = row_bytes * h;
     const uint32_t file_size = 54 + pixel_bytes;
+    if (s->frame_sending) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "frame busy"); return; }
+    u32* snapshot = malloc(pixel_bytes);
+    if (!snapshot) { mutexUnlock(&s->frame_lock); send_json_error(fd, 503, "frame memory"); return; }
+    memcpy(snapshot, s->frame, pixel_bytes);
+    s->frame_sending = true;
+    mutexUnlock(&s->frame_lock);
     unsigned char hdr[54];
     memset(hdr, 0, sizeof(hdr));
     hdr[0]='B'; hdr[1]='M';
@@ -959,7 +971,7 @@ static void handle_screen(TransferServer* s, int fd) {
     unsigned char* row = (unsigned char*)malloc(row_bytes);
     if (row) {
         for (int y = (int)h - 1; y >= 0; y--) {
-            const u32* src = s->frame + (size_t)y * s->frame_stride / 4;
+            const u32* src = snapshot + (size_t)y * w;
             for (uint32_t x = 0; x < w; x++) {
                 u32 px = src[x];
                 row[x*4+0] = (unsigned char)(px & 0xFF);          /* B */
@@ -971,6 +983,9 @@ static void handle_screen(TransferServer* s, int fd) {
         }
         free(row);
     }
+    free(snapshot);
+    mutexLock(&s->frame_lock);
+    s->frame_sending = false;
     mutexUnlock(&s->frame_lock);
 }
 
@@ -1240,15 +1255,23 @@ static void conn_worker(void* arg) {
     free(a);
     s->active_transfers++;
     handle_client(s, fd);
+    mutexLock(&s->lock);
+    s->conn_fd[slot] = -1;
     close(fd);
     s->active_transfers--;
-    s->conn_fd[slot] = -1;
     s->conn_busy[slot] = 0;
+    mutexUnlock(&s->lock);
 }
 
 static void server_thread(void* arg) {
     TransferServer* s = (TransferServer*)arg;
     while (s->running) {
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(s->listen_fd, &read_set);
+        struct timeval wait = { .tv_sec = 0, .tv_usec = 200000 };
+        if (select(s->listen_fd + 1, &read_set, NULL, NULL, &wait) <= 0) continue;
+        if (!s->running) break;
         struct sockaddr_in addr;
         socklen_t alen = sizeof(addr);
         int cfd = accept(s->listen_fd, (struct sockaddr*)&addr, &alen);
@@ -1366,12 +1389,16 @@ int transfer_server_start(TransferServer** out, uint16_t port, char* err, size_t
 void transfer_server_stop(TransferServer* s) {
     if (!s) return;
     s->running = false;
-    if (s->listen_fd >= 0) { shutdown(s->listen_fd, SHUT_RDWR); close(s->listen_fd); s->listen_fd = -1; }
+    s->listening = false;
+    if (s->listen_fd >= 0) shutdown(s->listen_fd, SHUT_RDWR);
     if (s->thread_started) { threadWaitForExit(&s->thread); threadClose(&s->thread); s->thread_started = false; }
+    if (s->listen_fd >= 0) { close(s->listen_fd); s->listen_fd = -1; }
     /* stop any connection workers still running */
+    mutexLock(&s->lock);
     for (int i = 0; i < TS_MAX_CONN; i++) {
         if (s->conn_fd[i] >= 0) { shutdown(s->conn_fd[i], SHUT_RDWR); }
     }
+    mutexUnlock(&s->lock);
     for (int i = 0; i < TS_MAX_CONN; i++) {
         if (s->conn_started[i]) {
             threadWaitForExit(&s->conn_threads[i]);

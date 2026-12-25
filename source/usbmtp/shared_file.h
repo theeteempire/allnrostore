@@ -20,6 +20,8 @@
 
 void        sf_init(void);
 void        sf_close_all(void);
+void        sf_abort_all(void);
+int         sf_open_stage(const char *path, uint64_t total);
 
 /* Opens (or reuses an already-open slot for) `path`. Returns slot_id 0..3 or -1.
  * If `read_only` is true, fills `*out_size` with file size when non-NULL. */
