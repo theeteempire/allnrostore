@@ -29,6 +29,8 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_version.c source/version.c -o test_version
           ./test_version
           make -C tests test
+          cc -std=c11 -Wall -Wextra -Werror -Isource tests/test_v510.c source/favorites.c source/safe_update.c source/web_guard.c -o test_v510
+          ./test_v510
           make -C tests mtp
       - name: Large MTP boundary tests (host only)
         if: github.event_name == 'workflow_dispatch' && inputs.large_mtp

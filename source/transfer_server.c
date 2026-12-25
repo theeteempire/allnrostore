@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "transfer_server.h"
+#include "web_guard.h"
 
 #include <switch.h>
 
@@ -563,7 +564,7 @@ static const char* query_get(const char* query, const char* key, char* out, size
 
 static void send_simple(int fd, int code, const char* status, const char* type, const char* body) {
     size_t len = body ? strlen(body) : 0;
-    send_fmt(fd, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+    send_fmt(fd, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
              code, status, type, len);
     if (len) send_all(fd, body, len);
 }
@@ -577,6 +578,10 @@ static void send_json_error(int fd, int code, const char* msg) {
 static bool safe_path(const char* in, char* out, size_t out_size) {
     if (!in || !in[0]) in = "/";
     if (strstr(in, "..")) return false;
+    for (const char* q = in; *q; q++) {
+        if ((unsigned char)*q < 32 || *q == '\\' || (*q == ':' && !(q == in + 4 && !strncmp(in, "sdmc:/", 6)))) return false;
+    }
+    if (strlen(in) + 7 >= out_size) return false;
     if (strncmp(in, "sdmc:/", 6) == 0) {
         snprintf(out, out_size, "%s", in);
     } else if (in[0] == '/') {
@@ -823,8 +828,9 @@ static void handle_ul(TransferServer* s, int fd, const char* url_path, char* hea
     if (!buf) { ul_release(s, uf); job_finish(s, fs, 1, 1); send_json_error(fd, 500, "oom"); return; }
     if (already > 0) {
         size_t take = already > (size_t)remaining ? (size_t)remaining : already;
+        remaining -= (long)take;
         if (ul_write(uf, woff, body_start, take) != 0) failed = 1;
-        else { remaining -= (long)take; woff += take; pending += take; }
+        else { woff += take; pending += take; }
     }
     /* Keep reading the body even after a write error: answering while the
      * client is still sending makes the browser report "Failed to fetch"
@@ -895,18 +901,18 @@ static void handle_dl(TransferServer* s, int fd, const char* url_path, const cha
         }
     }
     if (head_only) {
-        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
                  (unsigned long long)file_size);
         fclose(f);
         return;
     }
     if (partial) {
-        send_fmt(fd, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Range: bytes %llu-%llu/%llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        send_fmt(fd, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nContent-Range: bytes %llu-%llu/%llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nConnection: close\r\n\r\n",
                  (unsigned long long)len,
                  (unsigned long long)start, (unsigned long long)(start + len - 1),
                  (unsigned long long)file_size, name);
     } else {
-        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"%s\"\r\nConnection: close\r\n\r\n",
                  (unsigned long long)file_size, name);
     }
 
@@ -965,7 +971,7 @@ static void handle_screen(TransferServer* s, int fd) {
     uint16_t planes=1; memcpy(hdr+26,&planes,2);
     uint16_t bpp=32; memcpy(hdr+28,&bpp,2);
     memcpy(hdr+34, &pixel_bytes, 4);
-    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %u\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", (unsigned)file_size);
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", (unsigned)file_size);
     send_all(fd, hdr, sizeof(hdr));
     /* bottom-up rows, convert RGBA->BGRA */
     unsigned char* row = (unsigned char*)malloc(row_bytes);
@@ -1062,7 +1068,7 @@ static void handle_remote(TransferServer* s, int fd) { s->remote_wanted_until = 
 
 static void handle_index(int fd) {
     size_t len = transfer_page_html_size;
-    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", len);
+    send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", len);
     send_all(fd, transfer_page_html, len);
 }
 
@@ -1123,7 +1129,7 @@ static void handle_api_log(int fd, const char* query) {
     }
     send_fmt(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
                  "Content-Length: %llu\r\nCache-Control: no-store\r\n"
-                 "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                 "Connection: close\r\n\r\n",
              (unsigned long long)(size - start));
     char buf[4096];
     uint64_t left = size - start;
@@ -1153,8 +1159,12 @@ static void handle_client(TransferServer* s, int fd) {
     if (qmark) { size_t l=(size_t)(qmark-url); if(l>=sizeof(path))l=sizeof(path)-1; memcpy(path,url,l); path[l]=0; snprintf(query,sizeof(query),"%s",qmark+1); }
     else snprintf(path,sizeof(path),"%s",url);
 
+    if (!web_request_allowed(buf, s->port)) {
+        send_json_error(fd, 403, "Use the console IPv4 address directly; cross-origin requests denied.");
+        return;
+    }
     if (strcmp(method, "OPTIONS") == 0) {
-        send_fmt(fd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,PUT,OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n");
+        send_json_error(fd, 405, "cross-origin preflight disabled");
         return;
     }
 
@@ -1176,11 +1186,11 @@ static void handle_client(TransferServer* s, int fd) {
         char b[256]; snprintf(b,sizeof(b),"{\"ok\":true,\"exists\":true,\"size\":%llu,\"dir\":%s}",(unsigned long long)st.st_size,S_ISDIR(st.st_mode)?"true":"false");
         send_simple(fd,200,"OK","application/json",b); return;
     }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/move") == 0) { handle_api_move(fd, query); return; }
-    if ((strcmp(method, "POST") == 0 || strcmp(method,"GET")==0) && strcmp(path, "/api/create") == 0) { handle_api_create(s, fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/mkdir") == 0) { handle_api_mkdir(fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/delete") == 0) { handle_api_delete(fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/rename") == 0) { handle_api_rename(fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/move") == 0) { handle_api_move(fd, query); return; }
+    if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/create") == 0) { handle_api_create(s, fd, query); return; }
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/input") == 0) { handle_input(s, fd, query); return; }
     if ((strcmp(method, "POST") == 0) && strcmp(path, "/api/touch") == 0) {
         char xs[16]={0}, ys[16]={0}; query_get(query, "x", xs, sizeof(xs)); query_get(query, "y", ys, sizeof(ys));

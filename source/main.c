@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #include "archive.h"
+#include "favorites.h"
+#include "safe_update.h"
 #include "catalog.h"
 #include "github.h"
 #include "http.h"
@@ -208,7 +210,11 @@ typedef struct {
 static HbPackageList g_manifest;
 static RepoList g_repos;
 static int g_selected;
-enum { FILTER_ALL = 0, FILTER_UPDATES, FILTER_INSTALLED, FILTER_NOT_INSTALLED };
+enum { FILTER_ALL = 0, FILTER_UPDATES, FILTER_INSTALLED, FILTER_NOT_INSTALLED, FILTER_FAVORITES, FILTER_DISCOVER, FILTER_COUNT };
+static Favorites g_favorites;
+static bool g_favorites_ready;
+static bool package_is_new(const HbPackage* package);
+#define FAVORITES_PATH BREWSTORE_ROOT "/favorites.txt"
 static int g_filter;
 enum {
     CAT_ALL = 0, CAT_SYSTEM, CAT_EMULATORS, CAT_MEDIA,
@@ -1487,6 +1493,8 @@ static bool package_matches_status(const HbPackage* package) {
         case FILTER_UPDATES: return state->update;
         case FILTER_INSTALLED: return state->installed;
         case FILTER_NOT_INSTALLED: return !state->installed;
+        case FILTER_FAVORITES: return favorites_has(&g_favorites, package->name);
+        case FILTER_DISCOVER: return package_is_new(package);
         default: return true;
     }
 }
@@ -1618,6 +1626,8 @@ static const char* filter_name(void) {
         case FILTER_UPDATES: return "Updates";
         case FILTER_INSTALLED: return "Installed";
         case FILTER_NOT_INSTALLED: return "Not installed";
+        case FILTER_FAVORITES: return "Favorites";
+        case FILTER_DISCOVER: return "Discover";
         default: return "All";
     }
 }
@@ -2421,6 +2431,8 @@ enum {
     SIDEBAR_NAV_UPDATES,
     SIDEBAR_NAV_INSTALLED,
     SIDEBAR_NAV_AVAILABLE,
+    SIDEBAR_NAV_FAVORITES,
+    SIDEBAR_NAV_DISCOVER,
     SIDEBAR_NAV_CATEGORY_FIRST,
     SIDEBAR_NAV_CATEGORY_LAST = SIDEBAR_NAV_CATEGORY_FIRST + (CAT_COUNT - CAT_SYSTEM) - 1,
     SIDEBAR_NAV_SYNC,
@@ -2445,6 +2457,10 @@ static int sidebar_count(int category, int filter) {
         if (filter == FILTER_INSTALLED && !installed)
             continue;
         if (filter == FILTER_NOT_INSTALLED && installed)
+            continue;
+        if (filter == FILTER_FAVORITES && !favorites_has(&g_favorites, package->name))
+            continue;
+        if (filter == FILTER_DISCOVER && !package_is_new(package))
             continue;
         total++;
     }
@@ -2489,7 +2505,7 @@ static void draw_sidebar_item(Ui* ui, int y, const char* label, int count,
                               int index, int nav_index) {
     const int x = 10;
     const int width = SIDEBAR_WIDTH - 20;
-    const int height = 38;
+    const int height = 31;
     const bool focused = g_sidebar_focus && g_sidebar_selected == nav_index;
     if (active || focused) {
         const u32 top = focused ? RGBA8(62, 76, 150, 255) : RGBA8(46, 58, 122, 255);
@@ -2561,28 +2577,36 @@ static void draw_sidebar(Ui* ui) {
     draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
                       g_filter == FILTER_ALL && g_category == CAT_ALL && !g_show_transfer_panel,
                       COLOR_ACCENT, TCH_FILTER, FILTER_ALL, SIDEBAR_NAV_ALL);
-    y += 42;
+    y += 33;
     draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
                       g_filter == FILTER_UPDATES && !g_show_transfer_panel,
                       COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES, SIDEBAR_NAV_UPDATES);
-    y += 42;
+    y += 33;
     draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
                       g_filter == FILTER_INSTALLED && !g_show_transfer_panel,
                       COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED, SIDEBAR_NAV_INSTALLED);
-    y += 42;
+    y += 33;
     draw_sidebar_item(ui, y, "Available",
                       sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
                       g_filter == FILTER_NOT_INSTALLED && !g_show_transfer_panel,
                       COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED, SIDEBAR_NAV_AVAILABLE);
 
-    y += 40;
+    y += 33;
+    draw_sidebar_item(ui, y, "Favorites", sidebar_count(CAT_ALL, FILTER_FAVORITES),
+                      g_filter == FILTER_FAVORITES && !g_show_transfer_panel,
+                      COLOR_ACCENT, TCH_FILTER, FILTER_FAVORITES, SIDEBAR_NAV_FAVORITES);
+    y += 33;
+    draw_sidebar_item(ui, y, "Discover", sidebar_count(CAT_ALL, FILTER_DISCOVER),
+                      g_filter == FILTER_DISCOVER && !g_show_transfer_panel,
+                      COLOR_GREEN, TCH_FILTER, FILTER_DISCOVER, SIDEBAR_NAV_DISCOVER);
+    y += 33;
     ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
     y += 20;
     for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
         draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
                           g_category == i, kCategoryColors[i], TCH_CATEGORY, i,
                           SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
-        y += 40;
+        y += 33;
     }
 
     draw_sidebar_action(ui, 10, 520, SIDEBAR_WIDTH - 20, 36, "Transfer port", true,
@@ -2988,6 +3012,8 @@ static const char* browse_title(void) {
         return "Installed";
     if (g_filter == FILTER_NOT_INSTALLED)
         return "Available";
+    if (g_filter == FILTER_FAVORITES) return "Favorites";
+    if (g_filter == FILTER_DISCOVER) return "Discover - last 14 days";
     return kCategoryNames[g_category];
 }
 
@@ -4367,7 +4393,8 @@ static void check_self_update(void) {
         if (strcasecmp(package->name, "allnrostore") != 0 && strcasecmp(package->name, "sw2store") != 0)
             continue;
         if (!package->version[0] || !package->download_url[0] ||
-            !version_is_newer(package->version, APP_VERSION))
+            !version_is_newer(package->version, APP_VERSION) ||
+            !update_url_allowed(package->download_url) || !update_sha_valid(package->sha256))
             continue;
         snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", package->download_url);
         snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s",
@@ -4387,14 +4414,12 @@ static void check_self_update(void) {
         log_event("SELF-UPDATE check: %s", err[0] ? err : "no release list");
         return;
     }
-    /* Find newest non-prerelease; fall back to newest entry. */
+    /* Only stable releases with a verified digest and official asset URL. */
     const ReleaseChoice* best = NULL;
     for (int i = 0; i < count; i++) {
-        if (!choices[i].prerelease) { best = &choices[i]; break; }
+        if (!choices[i].prerelease && update_sha_valid(choices[i].sha256) && update_url_allowed(choices[i].url)) { best = &choices[i]; break; }
     }
-    if (!best)
-        best = &choices[0];
-    if (!best->tag[0] || !best->url[0])
+    if (!best || !best->tag[0] || !best->url[0])
         return;
     if (!version_is_newer(best->tag, APP_VERSION))
         return;
@@ -4514,8 +4539,13 @@ static void self_update_progress(unsigned long long received, unsigned long long
     draw_self_update_progress("Downloading update...");
 }
 
+static bool verify_update_file(const char* path, const char* expected) {
+    char hash[65];
+    return file_sha256(path, hash) && strcasecmp(hash, expected) == 0;
+}
+
 static void perform_self_update(void) {
-    if (!g_self_update_available || !g_self_update_url[0]) {
+    if (!g_self_update_available || !update_url_allowed(g_self_update_url) || !update_sha_valid(g_self_update_sha)) {
         set_status("No app update available.");
         draw_shop(g_ui);
         return;
@@ -4538,7 +4568,7 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    if (g_self_update_sha[0] && strcasecmp(hash, g_self_update_sha) != 0) {
+    if (strcasecmp(hash, g_self_update_sha) != 0) {
         remove(cache);
         log_event("FAIL self-update SHA-256: got %s expected %s", hash, g_self_update_sha);
         set_status("Update SHA-256 mismatch. Nothing was written.");
@@ -4564,27 +4594,18 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    remove(target);
-    if (rename(tmp, target) != 0) {
-        /* Fallback: direct copy */
-        if (path_copy_file(cache, target) != 0) {
-            remove(tmp);
-            log_event("FAIL self-update finalize: %s", target);
-            set_status("Could not finalize update on SD.");
-            draw_shop(g_ui);
-            return;
-        }
+    char rollback[650];
+    int rollback_len = snprintf(rollback, sizeof(rollback), "%s.rollback-%llu", target, (unsigned long long)time(NULL));
+    int swap_rc = rollback_len > 0 && (size_t)rollback_len < sizeof(rollback)
+        ? update_swap(target, tmp, rollback, hash, verify_update_file) : -1;
+    if (swap_rc != 0) {
         remove(tmp);
-    }
-    char written_hash[65] = "";
-    if (!file_sha256(target, written_hash) || strcasecmp(written_hash, hash) != 0) {
-        log_event("FAIL self-update verify: target %s got %s expected %s",
-                  target, written_hash[0] ? written_hash : "unreadable", hash);
-        set_status("Update written but verification failed. Check the log.");
+        log_event("FAIL self-update transaction %d; recovery path %s", swap_rc, rollback);
+        set_status("Update failed (%d). See recovery path in log.", swap_rc);
         draw_shop(g_ui);
         return;
     }
-    log_event("OK self-update installed %s sha=%s", g_self_update_version, written_hash);
+    log_event("OK self-update installed %s sha=%s backup=%s", g_self_update_version, hash, rollback);
     g_self_update_available = false;
     if (g_su_total > 0)
         g_su_received = g_su_total;
@@ -6719,7 +6740,8 @@ static void draw_context(Ui* ui) {
              kCategoryNames[g_category]);
     const char* options[] = {
         "Install / Update", "Remove", "Sync GitHub catalog", sort_option,
-        category_option
+        category_option,
+        visible_package(g_selected) && favorites_has(&g_favorites, visible_package(g_selected)->name) ? "Remove from favorites" : "Add to favorites"
     };
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -6728,7 +6750,7 @@ static void draw_context(Ui* ui) {
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONTEXT_CLOSE, 0);
 
     const int panel_w = 480;
-    const int panel_h = 360;
+    const int panel_h = 420;
     const int panel_x = (UI_WIDTH - panel_w) / 2;
     const int panel_y = (UI_HEIGHT - panel_h) / 2;
     ui_rect(ui, panel_x, panel_y, panel_w, panel_h, COLOR_PANEL);
@@ -6736,7 +6758,7 @@ static void draw_context(Ui* ui) {
     const int title_width = ui_text_width(ui, "Actions", 22);
     ui_text(ui, panel_x + (panel_w - title_width) / 2, panel_y + 22,
             "Actions", 22, COLOR_TEXT);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         const int y = panel_y + 72 + i * 48;
         if (i == g_context_selected)
             ui_rect(ui, panel_x + 12, y - 8, panel_w - 24, 40, COLOR_CARD_HOVER);
@@ -6782,6 +6804,15 @@ static void context_action(void) {
             g_context_menu = false;
             cycle_category(1);
             set_status("Category: %s", kCategoryNames[g_category]);
+            draw_shop(g_ui);
+            return;
+        case 5:
+            g_context_menu = false;
+            if (g_favorites_ready && favorites_toggle(&g_favorites, FAVORITES_PATH, package->name)) {
+                set_status(favorites_has(&g_favorites, package->name) ? "Added to favorites." : "Removed from favorites.");
+                invalidate_visible();
+                clamp_selection();
+            } else set_status("Favorites not saved. Check SD storage.");
             draw_shop(g_ui);
             return;
         default:
@@ -7143,7 +7174,7 @@ static void save_nav_state_now(void) {
 static void restore_nav_state(void) {
     if (g_settings.last_category >= CAT_ALL && g_settings.last_category < CAT_COUNT)
         g_category = g_settings.last_category;
-    if (g_settings.last_filter >= FILTER_ALL && g_settings.last_filter <= FILTER_NOT_INSTALLED)
+    if (g_settings.last_filter >= FILTER_ALL && g_settings.last_filter < FILTER_COUNT)
         g_filter = g_settings.last_filter;
     if (g_settings.last_sort >= SORT_NAME && g_settings.last_sort <= SORT_DOWNLOADS)
         g_sort = g_settings.last_sort;
@@ -7877,10 +7908,8 @@ static void activate_sidebar_index(int index) {
         draw_shop(g_ui);
         return;
     }
-    if (index == SIDEBAR_NAV_UPDATES || index == SIDEBAR_NAV_INSTALLED ||
-        index == SIDEBAR_NAV_AVAILABLE) {
-        g_filter = (index == SIDEBAR_NAV_UPDATES) ? FILTER_UPDATES :
-                   (index == SIDEBAR_NAV_INSTALLED) ? FILTER_INSTALLED : FILTER_NOT_INSTALLED;
+    if (index >= SIDEBAR_NAV_UPDATES && index <= SIDEBAR_NAV_DISCOVER) {
+        g_filter = index;
         g_category = CAT_ALL;
         invalidate_visible();
         g_selected = 0;
@@ -7945,7 +7974,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_shop(g_ui);
             return true;
         case TCH_FILTER:
-            if (region->index < FILTER_ALL || region->index > FILTER_NOT_INSTALLED)
+            if (region->index < FILTER_ALL || region->index >= FILTER_COUNT)
                 return true;
             g_show_transfer_panel = false;
             sidebar_set_focus(region->index); /* FILTER_* aligns with SIDEBAR_NAV_* */
@@ -8080,7 +8109,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             }
             return true;
         case TCH_FOOTER_STATUS:
-            g_filter = (g_filter + 1) % 4;
+            g_filter = (g_filter + 1) % FILTER_COUNT;
             invalidate_visible();
             g_selected = 0;
             g_scroll_page = 0;
@@ -8460,6 +8489,7 @@ int main(int argc, char** argv) {
     self_nro_detect(argc, argv);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
+    g_favorites_ready = favorites_load(&g_favorites, FAVORITES_PATH);
     path_mkdirs(CACHE_DIR);
     path_mkdirs(ICON_DIR);
     path_mkdirs(INSTALLED_DIR);
@@ -8831,7 +8861,7 @@ int main(int argc, char** argv) {
                     g_context_selected--;
                 changed = true;
             } else if ((down & HidNpadButton_Down) || key_down) {
-                if (g_context_selected < 4)
+                if (g_context_selected < 5)
                     g_context_selected++;
                 changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
@@ -9277,6 +9307,8 @@ int main(int argc, char** argv) {
                     if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
                     else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
                     else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_filter == FILTER_FAVORITES) g_sidebar_selected = SIDEBAR_NAV_FAVORITES;
+                    else if (g_filter == FILTER_DISCOVER) g_sidebar_selected = SIDEBAR_NAV_DISCOVER;
                     else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
                     else g_sidebar_selected = SIDEBAR_NAV_ALL;
                     changed = true;
@@ -9333,6 +9365,8 @@ int main(int argc, char** argv) {
                     if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
                     else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
                     else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_filter == FILTER_FAVORITES) g_sidebar_selected = SIDEBAR_NAV_FAVORITES;
+                    else if (g_filter == FILTER_DISCOVER) g_sidebar_selected = SIDEBAR_NAV_DISCOVER;
                     else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
                     else g_sidebar_selected = SIDEBAR_NAV_ALL;
                     changed = true;
