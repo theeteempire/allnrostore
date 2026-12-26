@@ -270,7 +270,7 @@ int settings_load(const char* path, AppSettings* settings, char* err, size_t err
                 if (number >= 0 && number < 7)
                     settings->last_category = number;
             } else if (key_length == 10 && memcmp(key_text, "lastFilter", 10) == 0) {
-                if (number >= 0 && number < 4)
+                if (number >= 0 && number < 6)
                     settings->last_filter = number;
             } else if (key_length == 8 && memcmp(key_text, "lastSort", 8) == 0) {
                 if (number >= 0 && number < 4)

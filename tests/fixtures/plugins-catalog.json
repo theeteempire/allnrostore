@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2.3.0",
+  "updated_at": "2026-12-25T03:15:45Z",
+  "count": 2,
+  "categories": [
+    {
+      "id": "system",
+      "title": "System"
+    },
+    {
+      "id": "emulator",
+      "title": "Emulators"
+    },
+    {
+      "id": "media",
+      "title": "Media"
+    },
+    {
+      "id": "network",
+      "title": "Network"
+    },
+    {
+      "id": "ports",
+      "title": "Ports"
+    },
+    {
+      "id": "other",
+      "title": "Other"
+    }
+  ],
+  "packages": [
+    {
+      "name": "kaihen-ftpd-plugin",
+      "title": "kaiHEN FTPd Plugin",
+      "author": "NerdsMcGee",
+      "description": "kaiHEN plugin for Nintendo Switch 2: FTP server for the SD card on port 5000, starts at boot. Installs to /kaihen/plugins/ftpd/ftpd.nso (kaiHEN 20261219.1+ folder layout).",
+      "url": "https://github.com/NerdsMcGee/kaihen-ftpd-plugin",
+      "version": "1.1.1",
+      "release_tag": "v1.1.1",
+      "asset": "kaihen-ftpd-plugin-v1.1.1.zip",
+      "download_url": "https://github.com/NerdsMcGee/kaihen-ftpd-plugin/releases/download/v1.1.1/kaihen-ftpd-plugin-v1.1.1.zip",
+      "sha256": "1ec8a1067ecedacebe64d2dbf4b74f178277c9c07aa707b8dcdcbd1a51a2ffc1",
+      "archive_sha256": "9c1fa75fb5192502ce8365c0c5bfbaf64c707be2a67531116a8f31944149a841",
+      "member": "kaihen/plugins/ftpd.nso",
+      "kind": "kaihen-plugin",
+      "plugin_name": "ftpd",
+      "shortcut": false,
+      "target": "sdmc:/kaihen/plugins/ftpd",
+      "icon": "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/main/icons/kaihen-ftpd-plugin.jpg",
+      "source": "Curated",
+      "category": "system",
+      "stars": 11,
+      "activity_score": 80,
+      "downloads": 222,
+      "variant": "kaihen-plugin",
+      "metrics_at": "2026-12-25T02:08:28Z"
+    },
+    {
+      "name": "kaihen-webmanager-plugin",
+      "title": "kaiHEN Web Manager Plugin",
+      "author": "OverkillLabs3",
+      "description": "kaiHEN plugin for Nintendo Switch 2: web file manager for the SD card that starts at boot (port 8888). Installs to /kaihen/plugins/webfm/webfm.nso (kaiHEN 20261219.1+ folder layout).",
+      "url": "https://github.com/OverkillLabs3/webmanager-nx2",
+      "version": "1.0.0",
+      "release_tag": "v1.0.0",
+      "asset": "webmanager-nx2-1.0.0.zip",
+      "download_url": "https://github.com/OverkillLabs3/webmanager-nx2/releases/download/v1.0.0/webmanager-nx2-1.0.0.zip",
+      "sha256": "ba33107141995131559c8c3ed181b19f6fd50d4007e2f90ffc99368cd6ee58f3",
+      "archive_sha256": "8c55b78b804dd3a2daaebfd58051abfdba3e93bad15006e292ae90ae00f8cbbf",
+      "member": "kaihen/plugins/webfm.nso",
+      "kind": "kaihen-plugin",
+      "plugin_name": "webfm",
+      "shortcut": false,
+      "target": "sdmc:/kaihen/plugins/webfm",
+      "icon": "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/main/icons/kaihen-webmanager-plugin.jpg",
+      "source": "Curated",
+      "category": "system",
+      "stars": 3,
+      "activity_score": 71,
+      "downloads": 138,
+      "variant": "kaihen-plugin",
+      "metrics_at": "2026-12-24T21:55:23Z"
+    }
+  ]
+}

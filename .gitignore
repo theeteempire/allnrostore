@@ -7,3 +7,4 @@ build/
 BUGS.md
 
 tests/test_catalog
+__pycache__/

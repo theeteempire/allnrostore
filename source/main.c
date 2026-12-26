@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT
-// brewstore: a homebrew package browser for SD-card NROs and assets.
+﻿// SPDX-License-Identifier: MIT
+// All NRO Store: a homebrew package browser for SD-card NROs and assets.
 // It downloads GitHub releases/archives, verifies optional SHA-256, and installs
 // them under sdmc:/switch (or an explicit /iz2s module path). No NSP/NAND content.
 #include <switch.h>
@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,9 +22,15 @@
 #include <unistd.h>
 
 #include "archive.h"
+#include "favorites.h"
+#include "file_browser.h"
+#include "safe_update.h"
 #include "catalog.h"
 #include "github.h"
 #include "http.h"
+#include "transfer_server.h"
+#include "mtp_server.h"
+#include "usbmtp/status.h"
 #include "json_util.h"
 #include "manifest.h"
 #include "release.h"
@@ -31,11 +38,20 @@
 #include "repos.h"
 #include "settings.h"
 #include "shortcuts.h"
+#include "text_util.h"
+#include "theme.h"
 #include "ui.h"
 #include "version.h"
 #include "zip.h"
 
-#define BREWSTORE_ROOT "sdmc:/sw2store"
+/* Public brand. The on-disk folder, catalog name and update repository stay
+ * "allnrostore" is the canonical name. Legacy "sw2store" paths are migrated. */
+#define APP_BRAND "All NRO Store v" APP_VERSION
+#define APP_BRAND_TOP "ALL NRO"
+#define APP_BRAND_BOTTOM "STORE"
+
+#define BREWSTORE_ROOT "sdmc:/allnrostore"
+#define LEGACY_SW2STORE_ROOT "sdmc:/sw2store"
 #define LEGACY_BREWSTORE_ROOT "sdmc:/brewstore"
 #define LEGACY_BREWSTORE_ROOT_2 "sdmc:/switch/brewstore"
 #define MANIFEST_PATH BREWSTORE_ROOT "/packages.json"
@@ -46,11 +62,19 @@
 #define REPOS_PATH BREWSTORE_ROOT "/repos.json"
 #define TEST_REPO_PATH BREWSTORE_ROOT "/test-repo.json"
 #define INSTALLED_DIR BREWSTORE_ROOT "/installed"
-#define ERROR_LOG_PATH BREWSTORE_ROOT "/sw2store.log"
+#define ERROR_LOG_PATH BREWSTORE_ROOT "/allnrostore.log"
+#define LEGACY_ERROR_LOG_PATH LEGACY_SW2STORE_ROOT "/sw2store.log"
 #define README_DIR CACHE_DIR "/readme"
 #define SETTINGS_PATH BREWSTORE_ROOT "/settings.json"
 #define SHORTCUTS_PATH "sdmc:/switch/shortcuts.txt"
-#define DEFAULT_REPO_URL "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/catalog.json"
+/* hbMenu lists every /switch subfolder as a folder tile and has no hide
+ * option, so each app keeps the standard layout /switch/<name>/<name>.nro with
+ * its data next to it. The self-update still targets the file that was really
+ * launched. */
+#define SELF_NRO_PATH "sdmc:/switch/allnrostore/allnrostore.nro"
+#define LEGACY_SELF_NRO_PATH_2 "sdmc:/switch/sw2store/sw2store.nro"
+#define DEFAULT_REPO_URL "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
+#define LEGACY_DEFAULT_REPO_URL_2 "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/catalog.json"
 #define LEGACY_DEFAULT_REPO_URL "https://raw.githubusercontent.com/HerXayah/brewstore-repo/main/catalog.json"
 #define ASSET_URL_BASE "https://raw.githubusercontent.com/HerXayah/brewstore/main/assets/"
 #define PROGRESS_ASSET_COUNT 6
@@ -73,6 +97,18 @@ static const char* const kProgressAssets[PROGRESS_ASSET_COUNT] = {
 #define LIST_ROW_HEIGHT 64
 #define CARD_ROW_HEIGHT 264
 #define CARD_HEIGHT 248
+/* V3 shop layout: a persistent navigation rail on the left, the package grid
+ * in the middle and the detail column on the right. */
+#define SIDEBAR_WIDTH 168
+#define CONTENT_X SIDEBAR_WIDTH
+#define CONTENT_VIEW_WIDTH 740
+#define GRID_X (CONTENT_X + 14)
+#define CARD_WIDTH 232
+#define CARD_GAP 14
+#define GRID_PITCH (CARD_WIDTH + CARD_GAP)
+#define DETAIL_X 936
+#define DETAIL_WIDTH 312
+#define CARD_RADIUS 18
 /* Small catalogs load every icon behind a progress screen. Larger ones only
  * load the visible page plus one page ahead while scrolling. */
 #define ICON_LAZY_THRESHOLD 150
@@ -80,29 +116,84 @@ static const char* const kProgressAssets[PROGRESS_ASSET_COUNT] = {
 
 extern const u8 lisa_imai_gif[];
 extern const u32 lisa_imai_gif_size;
+extern const u8 app_icon_jpg[];
+extern const u32 app_icon_jpg_size;
+static u32* g_app_icon_pixels;
+static int g_app_icon_w;
+static int g_app_icon_h;
+static bool g_app_icon_loaded;
 
-#define COLOR_BACKGROUND RGBA8(7, 12, 18, 255)
-#define COLOR_PANEL RGBA8(13, 22, 32, 255)
-#define COLOR_CARD RGBA8(19, 32, 45, 255)
-#define COLOR_CARD_HOVER RGBA8(27, 49, 65, 255)
-#define COLOR_ACCENT RGBA8(45, 220, 190, 255)
-#define COLOR_ACCENT_DIM RGBA8(24, 110, 96, 255)
-#define COLOR_TEXT RGBA8(232, 246, 244, 255)
-#define COLOR_MUTED RGBA8(140, 168, 176, 255)
-#define COLOR_GREEN RGBA8(96, 230, 170, 255)
-#define COLOR_RED RGBA8(230, 120, 120, 255)
-#define COLOR_UPDATE RGBA8(255, 176, 48, 255)
-#define COLOR_UPDATE_DIM RGBA8(120, 72, 12, 255)
-#define COLOR_REINSTALL RGBA8(96, 160, 255, 255)
-#define COLOR_REINSTALL_DIM RGBA8(28, 52, 112, 255)
-#define CARD_ICON_SIZE 96
+/* V3 "Aurora" palette. Every screen reads these, so the whole app moves to the
+ * new indigo/violet identity instead of only the shop page. */
+static u32 COLOR_BACKGROUND = RGBA8(9, 12, 20, 255);
+static u32 COLOR_BACKGROUND_ALT = RGBA8(20, 24, 44, 255);
+static u32 COLOR_PANEL = RGBA8(15, 19, 30, 255);
+static u32 COLOR_PANEL_ALT = RGBA8(23, 28, 43, 255);
+static u32 COLOR_CARD = RGBA8(23, 28, 43, 255);
+static u32 COLOR_CARD_HOVER = RGBA8(36, 45, 68, 255);
+static u32 COLOR_OUTLINE = RGBA8(52, 62, 90, 255);
+static u32 COLOR_ACCENT = RGBA8(112, 140, 255, 255);
+static u32 COLOR_ACCENT_ALT = RGBA8(178, 124, 255, 255);
+static u32 COLOR_ACCENT_DIM = RGBA8(43, 54, 112, 255);
+static u32 COLOR_TEXT = RGBA8(238, 242, 252, 255);
+static u32 COLOR_MUTED = RGBA8(146, 157, 182, 255);
+static u32 COLOR_GREEN = RGBA8(86, 222, 168, 255);
+static u32 COLOR_RED = RGBA8(255, 110, 116, 255);
+static u32 COLOR_UPDATE = RGBA8(255, 184, 76, 255);
+static u32 COLOR_UPDATE_DIM = RGBA8(90, 58, 16, 255);
+static u32 COLOR_REINSTALL = RGBA8(96, 200, 255, 255);
+static u32 COLOR_REINSTALL_DIM = RGBA8(28, 62, 96, 255);
+
+typedef struct {
+    const char* name;
+    u32 bg;
+    u32 bg_alt;
+    u32 panel;
+    u32 panel_alt;
+    u32 card;
+    u32 card_hover;
+    u32 outline;
+    u32 accent;
+    u32 accent_alt;
+    u32 accent_dim;
+    u32 muted;
+} UiThemePreset;
+
+static const UiThemePreset kUiThemes[] = {
+    {"Aurora",      RGBA8(10,12,28,255),  RGBA8(28,18,52,255),  RGBA8(16,20,38,255), RGBA8(26,28,52,255), RGBA8(24,28,48,255), RGBA8(42,44,78,255), RGBA8(70,72,120,255), RGBA8(112,140,255,255), RGBA8(255,120,200,255), RGBA8(48,44,96,255),  RGBA8(156,160,196,255)},
+    {"Ocean",       RGBA8(6,14,26,255),   RGBA8(10,34,56,255),  RGBA8(10,22,38,255), RGBA8(14,34,56,255), RGBA8(14,30,50,255), RGBA8(22,52,82,255), RGBA8(40,90,130,255), RGBA8(80,200,255,255),  RGBA8(120,255,220,255), RGBA8(20,70,100,255), RGBA8(140,180,200,255)},
+    {"Sunset",      RGBA8(30,10,18,255),  RGBA8(60,20,28,255),  RGBA8(40,16,24,255), RGBA8(58,24,34,255), RGBA8(52,22,32,255), RGBA8(82,34,46,255), RGBA8(120,60,70,255), RGBA8(255,140,100,255), RGBA8(255,210,120,255), RGBA8(100,44,40,255), RGBA8(210,160,150,255)},
+    {"Forest",      RGBA8(8,18,12,255),   RGBA8(14,40,28,255),  RGBA8(12,26,20,255), RGBA8(18,38,30,255), RGBA8(18,36,28,255), RGBA8(30,60,46,255), RGBA8(50,96,74,255),  RGBA8(120,230,150,255), RGBA8(220,230,120,255), RGBA8(30,80,54,255),  RGBA8(150,185,160,255)},
+    {"Candy",       RGBA8(26,10,28,255),  RGBA8(52,18,54,255),  RGBA8(38,16,42,255), RGBA8(56,24,60,255), RGBA8(52,22,56,255), RGBA8(78,34,82,255), RGBA8(120,58,126,255),RGBA8(255,120,210,255), RGBA8(120,210,255,255), RGBA8(90,40,100,255), RGBA8(210,160,210,255)},
+    {"Graphite",    RGBA8(14,14,16,255),  RGBA8(28,28,34,255),  RGBA8(20,20,24,255), RGBA8(30,30,36,255), RGBA8(28,28,34,255), RGBA8(44,44,54,255), RGBA8(78,78,92,255),  RGBA8(255,190,90,255),  RGBA8(255,120,120,255), RGBA8(80,60,40,255),  RGBA8(170,170,180,255)},
+};
+#define UI_THEME_COUNT ((int)(sizeof(kUiThemes) / sizeof(kUiThemes[0])))
+
+static void apply_ui_theme(int index) {
+    if (index < 0) index = 0;
+    if (index >= UI_THEME_COUNT) index = index % UI_THEME_COUNT;
+    const UiThemePreset* t = &kUiThemes[index];
+    COLOR_BACKGROUND = t->bg;
+    COLOR_BACKGROUND_ALT = t->bg_alt;
+    COLOR_PANEL = t->panel;
+    COLOR_PANEL_ALT = t->panel_alt;
+    COLOR_CARD = t->card;
+    COLOR_CARD_HOVER = t->card_hover;
+    COLOR_OUTLINE = t->outline;
+    COLOR_ACCENT = t->accent;
+    COLOR_ACCENT_ALT = t->accent_alt;
+    COLOR_ACCENT_DIM = t->accent_dim;
+    COLOR_MUTED = t->muted;
+}
+
+#define CARD_ICON_SIZE 88
 
 static bool is_protected_path(const char* path) {
     static const char* const protected_paths[] = {
         "sdmc:/hbmenu.nro",
         "sdmc:/switch/ounceshell/ounceshell.nro",
         "sdmc:/switch/sw2transfer/sw2transfer.nro",
-        "sdmc:/switch/sw2store/sw2store.nro",
+        "sdmc:/switch/allnrostore/allnrostore.nro",
     };
     for (size_t i = 0; i < sizeof(protected_paths) / sizeof(protected_paths[0]); i++) {
         if (strcasecmp(path, protected_paths[i]) == 0)
@@ -121,7 +212,14 @@ typedef struct {
 static HbPackageList g_manifest;
 static RepoList g_repos;
 static int g_selected;
-enum { FILTER_ALL = 0, FILTER_UPDATES, FILTER_INSTALLED, FILTER_NOT_INSTALLED };
+enum { FILTER_ALL = 0, FILTER_UPDATES, FILTER_INSTALLED, FILTER_NOT_INSTALLED, FILTER_FAVORITES, FILTER_DISCOVER, FILTER_COUNT };
+static Favorites g_favorites;
+static bool g_favorites_ready;
+static Favorites g_queue_saved;
+static bool g_queue_ready;
+#define QUEUE_PATH BREWSTORE_ROOT "/queue.txt"
+static bool package_is_new(const HbPackage* package);
+#define FAVORITES_PATH BREWSTORE_ROOT "/favorites.txt"
 static int g_filter;
 enum {
     CAT_ALL = 0, CAT_SYSTEM, CAT_EMULATORS, CAT_MEDIA,
@@ -134,10 +232,10 @@ static const char* const kCategoryIds[CAT_COUNT] = {
 static const char* const kCategoryNames[CAT_COUNT] = {
     "All", "System", "Emulators", "Media", "Network", "Ports", "Other"
 };
-static const u32 kCategoryColors[CAT_COUNT] = {
-    COLOR_ACCENT, RGBA8(120, 180, 255, 255), RGBA8(205, 150, 255, 255),
-    RGBA8(255, 190, 110, 255), RGBA8(110, 210, 255, 255),
-    RGBA8(255, 140, 170, 255), COLOR_MUTED
+static u32 kCategoryColors[CAT_COUNT] = {
+    RGBA8(112, 140, 255, 255), RGBA8(120, 180, 255, 255), RGBA8(196, 150, 255, 255),
+    RGBA8(255, 190, 110, 255), RGBA8(110, 220, 255, 255),
+    RGBA8(255, 140, 190, 255), RGBA8(146, 157, 182, 255)
 };
 static HbPackage** g_visible;
 static int g_visible_count;
@@ -146,11 +244,14 @@ static bool g_visible_dirty = true;
 static char (*g_marked)[64];
 static int g_marked_count;
 static int g_marked_capacity;
-enum { SORT_NAME = 0, SORT_AUTHOR, SORT_UPDATED, SORT_CATEGORY };
+enum { SORT_NAME = 0, SORT_AUTHOR, SORT_UPDATED, SORT_CATEGORY, SORT_DOWNLOADS };
 static int g_sort;
 static bool g_sort_reverse;
 static bool g_context_menu;
 static int g_context_selected;
+static bool g_sort_picker;
+static int g_sort_picker_selected;
+static void save_nav_state_now(void);
 static PadState* g_pad;
 static bool g_return_to_repos;
 static bool g_batch_active;
@@ -179,7 +280,8 @@ enum {
     CONFIRM_DELETE_LOG,
     CONFIRM_DELETE_APP,
     CONFIRM_SELF_UPDATE,
-    CONFIRM_UPDATE_ALL
+    CONFIRM_UPDATE_ALL,
+    CONFIRM_RESTART_SELF_UPDATE
 };
 static int g_confirm_action;
 static int g_confirm_index;
@@ -195,19 +297,76 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.15"
+#define APP_VERSION "5.1.0"
 #endif
-#define SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
+#define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
+#define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
 static char g_self_update_url[1024];
 static char g_self_update_version[64];
 static char g_self_update_asset[128];
+/* Real path of the .nro currently running. Self-update and relaunch always
+ * target this file, so updates follow the app wherever the user keeps it. */
+static char g_self_nro_path[MAX_NRO_PATH] = SELF_NRO_PATH;
+static bool self_update_prompt_seen_for(const char* version) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/seen_self_update.txt", BREWSTORE_ROOT);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[64] = {0};
+    fgets(buf, sizeof(buf), f);
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = 0;
+    return version && version[0] && strcmp(buf, version) == 0;
+}
+static void mark_self_update_prompt_seen(const char* version) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/seen_self_update.txt", BREWSTORE_ROOT);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fputs(version ? version : "", f);
+    fclose(f);
+}
+
 static char g_self_update_sha[65];
 static bool g_self_update_available;
+static unsigned long long g_su_received;
+static unsigned long long g_su_total;
+static u64 g_su_start_tick;
+static u64 g_su_last_draw_tick;
+static int g_su_last_percent;
 static bool g_quit;
 static bool g_ignore_b;
 static int g_repo_selected;
 static int g_repo_scroll;
 static bool g_network_ready;
+static TransferServer* g_transfer_server;
+static bool g_transfer_enabled = false;
+/* Set while the HTTP server is paused so USB device mode gets the whole CPU. */
+static bool g_wifi_paused_for_usb;
+static bool g_show_transfer_panel = false;
+static int g_workspace_view; /* 1 queue, 2 files, 3 diagnostics */
+static int g_workspace_selected;
+static FileBrowser g_files;
+static MtpServerStatus g_mtp_status;
+static int g_transfer_scroll = 0;
+/* 0 = Wi-Fi (HTTP, port 7777), 1 = USB device mode (MTP). */
+static int g_transfer_tab = 0;
+/* USB link meter sampled from the MTP counters on every panel redraw. */
+#define USB_HISTORY_SAMPLES 48
+typedef struct {
+    uint64_t last_tick;
+    unsigned long long last_bytes;
+    float bps;
+    float peak;
+    float history[USB_HISTORY_SAMPLES];
+    int head;
+    int count;
+} UsbLinkMeter;
+static UsbLinkMeter g_usb_meter;
+static uint64_t g_remote_buttons_down = 0;
+static bool g_remote_touch_pending = false;
+static int g_remote_touch_x;
+static int g_remote_touch_y;
 static float g_auto_sync_elapsed_ms = 0.0f;
 static char g_status[256];
 static char g_manifest_error[256];
@@ -219,7 +378,7 @@ static u64 g_progress_gif_next_tick;
 /* Keep decoded icons for the whole catalog. Each entry is 96x96 RGBA, so a
  * few hundred icons still fit comfortably and pointers stay valid while the
  * background worker adds more. */
-#define ICON_MAX_CACHE 256
+#define ICON_MAX_CACHE 768
 #define ICON_SNAPSHOT_MAX (LIST_VISIBLE_COUNT * 2 + 4)
 #define AUTO_SYNC_INTERVAL_MS (1u * 60u * 60u * 1000u) /* hourly */
 static CachedIcon g_icons[ICON_MAX_CACHE];
@@ -230,7 +389,12 @@ static char g_icon_targets[ICON_SNAPSHOT_MAX][64];
 static int g_icon_target_count;
 static Ui* g_ui;
 static u64 g_previous_keys[4];
-static HidTouchScreenState g_touch;
+/* Screen lock: the applet keeps running (HTTP + MTP workers are untouched)
+ * while the LCD backlight is off, so a USB copy continues with the screen
+ * dark. Any controller/touch input turns it back on. */
+static bool g_keep_awake;
+static bool g_screen_off;
+static bool g_screen_off_requested;
 static bool g_touch_down;
 static bool g_touch_moved;
 static bool g_touch_handled;
@@ -254,6 +418,15 @@ static u64 g_touch_last_tick;
 typedef enum {
     TCH_NONE = 0,
     TCH_CATEGORY,
+    TCH_FILTER,
+    TCH_NAV_SETTINGS,
+    TCH_TRANSFER_TOGGLE,
+    TCH_TRANSFER_TAB_NET,
+    TCH_TRANSFER_TAB_USB,
+    TCH_TRANSFER_CLOSE,
+    TCH_USB_TOGGLE,
+    TCH_WIFI_TOGGLE,
+    TCH_SCREEN_OFF,
     TCH_ITEM,
     TCH_ITEM_ACTION,
     TCH_SCROLLBAR,
@@ -289,6 +462,7 @@ typedef enum {
     TCH_FOOTER_ICONS,
     TCH_FOOTER_UPDATE_ALL,
     TCH_FOOTER_EXIT,
+    TCH_WORKSPACE, TCH_WORKSPACE_TAB, TCH_WORKSPACE_ROW, TCH_WORKSPACE_ACTION,
 } TouchKind;
 
 static TouchKind g_touch_start_kind = TCH_NONE;
@@ -304,6 +478,18 @@ typedef struct {
 
 static TouchRegion g_touch_regions[MAX_TOUCH_REGIONS];
 static int g_touch_region_count;
+/* Snapshot of the control that was under the finger when it went down. The
+ * hit map is rebuilt on every redraw, so a tap must be resolved against this
+ * snapshot instead of whatever happens to be at those coordinates later. */
+static TouchRegion g_touch_start_region;
+static bool g_touch_start_valid;
+/* True once this gesture actually moved the list; taps are suppressed then. */
+static bool g_touch_scrolled;
+/* True when a second finger was seen; a resting thumb is not a tap. */
+static bool g_touch_multi;
+/* Ignore taps for a moment after a drag/scroll so a finger landing on a
+ * sidebar chip right as the list gesture ends cannot activate it. */
+static u64 g_tap_suppress_until_tick;
 
 static void touch_targets_clear(void) {
     g_touch_region_count = 0;
@@ -348,18 +534,46 @@ static void touch_mark_handled(void) {
     g_touch_handled = true;
 }
 
+/// True when the current gesture began inside the scrollable results viewport.
+/// Dragging there always scrolls the list; it can never reach a chip or button.
+static bool touch_started_in_list(void) {
+    return g_touch_start_x >= CONTENT_X && g_touch_start_x < DETAIL_X - 8 &&
+           g_touch_start_y >= CONTENT_TOP &&
+           g_touch_start_y < CONTENT_TOP + CONTENT_HEIGHT;
+}
+
 static bool touch_poll(int* x, int* y) {
-    memset(&g_touch, 0, sizeof(g_touch));
-    hidGetTouchScreenStates(&g_touch, 1);
-    if (g_touch.count > 0) {
-        const int tx = (int)g_touch.touches[0].x;
-        const int ty = (int)g_touch.touches[0].y;
+    /* Remote view click -> tap (from web UI). */
+    if (g_remote_touch_pending) {
+        g_remote_touch_pending = false;
+        if (x) *x = g_remote_touch_x;
+        if (y) *y = g_remote_touch_y;
+        /* mark as handled tap by returning true with coordinates; caller will
+         * resolve hit-test normally. */
+        return true;
+    }
+    /* Read every queued sample so a second finger is noticed. Using only one
+     * state hid multi-touch completely, which let a resting thumb be treated
+     * as a fresh tap on whatever control it happened to cover. */
+    HidTouchScreenState batch[8];
+    memset(batch, 0, sizeof(batch));
+    const s32 got = hidGetTouchScreenStates(batch, 8);
+    const HidTouchScreenState* state = NULL;
+    for (s32 i = 0; i < got; i++) {
+        if (!state || batch[i].sampling_number > state->sampling_number)
+            state = &batch[i];
+    }
+    if (state && state->count > 0) {
+        const int tx = (int)state->touches[0].x;
+        const int ty = (int)state->touches[0].y;
         const u64 tick = svcGetSystemTick();
         if (!g_touch_down) {
             const TouchRegion* start = touch_hit(tx, ty);
             g_touch_down = true;
             g_touch_moved = false;
             g_touch_handled = false;
+            g_touch_scrolled = false;
+            g_touch_multi = state->count > 1;
             g_touch_start_x = tx;
             g_touch_start_y = ty;
             g_touch_last_x = tx;
@@ -372,7 +586,14 @@ static bool touch_poll(int* x, int* y) {
             g_scroll_settling = false;
             g_touch_last_tick = tick;
             g_touch_start_kind = start ? start->kind : TCH_NONE;
+            g_touch_start_valid = start != NULL;
+            if (start)
+                g_touch_start_region = *start;
+            else
+                memset(&g_touch_start_region, 0, sizeof(g_touch_start_region));
         } else {
+            if (state->count > 1)
+                g_touch_multi = true;
             const int delta_y = ty - g_touch_last_y;
             g_touch_drag_dy += delta_y;
             g_touch_drag_dx += tx - g_touch_last_x;
@@ -395,28 +616,60 @@ static bool touch_poll(int* x, int* y) {
     if (!g_touch_down)
         return false;
     g_touch_down = false;
-    const bool shop_drag = g_touch_start_kind == TCH_ITEM ||
+    const bool shop_drag = touch_started_in_list() ||
+                           g_touch_start_kind == TCH_ITEM ||
                            g_touch_start_kind == TCH_ITEM_ACTION ||
-                           g_touch_start_kind == TCH_SCROLLBAR;
+                           g_touch_start_kind == TCH_SCROLLBAR ||
+                           g_touch_start_kind == TCH_DETAIL_INFO;
     if (g_touch_moved && shop_drag) {
         const u64 idle = svcGetSystemTick() - g_touch_last_tick;
         const float idle_ms = (float)idle * 1000.0f / (float)armGetSystemTickFreq();
         if (idle_ms > 80.0f)
             g_scroll_velocity = 0.0f;
+        /* Bound the fling: a fast flick used to keep sliding for several
+         * seconds after the finger was already gone. */
+        if (g_scroll_velocity > 3.0f)
+            g_scroll_velocity = 3.0f;
+        if (g_scroll_velocity < -3.0f)
+            g_scroll_velocity = -3.0f;
         g_scroll_settling = true;
-        if (abs(g_touch_drag_dx) > 80 &&
-            abs(g_touch_drag_dx) > abs(g_touch_drag_dy) * 3 / 2) {
+        /* Category swipe is a deliberate horizontal gesture from the sidebar/
+         * header area. Never infer it from a vertical scroll inside the results
+         * list (that was causing "Other" to be selected by itself). */
+        if (!touch_started_in_list() &&
+            abs(g_touch_drag_dx) > 96 &&
+            abs(g_touch_drag_dx) > abs(g_touch_drag_dy) * 2) {
             g_touch_category_swipe = g_touch_drag_dx < 0 ? 1 : -1;
             g_scroll_velocity = 0.0f;
             g_scroll_settling = false;
         }
+        /* The list moved: nothing under the finger may fire as a tap for a
+         * short while, so a chip that ends up under the finger stays inert. */
+        g_tap_suppress_until_tick =
+            svcGetSystemTick() + armNsToTicks(250000000ULL);
     } else {
         g_scroll_velocity = 0.0f;
+        if (g_touch_multi)
+            g_tap_suppress_until_tick =
+                svcGetSystemTick() + armNsToTicks(250000000ULL);
     }
-    if (g_touch_moved || g_touch_handled ||
+    if (g_touch_moved || g_touch_handled || g_touch_scrolled || g_touch_multi)
+        return false;
+    if (svcGetSystemTick() < g_tap_suppress_until_tick)
+        return false;
+    if (!g_touch_start_valid ||
         g_touch_start_x < 0 || g_touch_start_x >= UI_WIDTH ||
         g_touch_start_y < 0 || g_touch_start_y >= UI_HEIGHT)
         return false;
+    /* Resolve the tap against the control that was under the finger at
+     * press time. If the hit map changed (scroll, redraw, filter), drop it
+     * instead of activating a different button. */
+    {
+        const TouchRegion* release = touch_hit(g_touch_start_x, g_touch_start_y);
+        if (!release || release->kind != g_touch_start_region.kind ||
+            release->index != g_touch_start_region.index)
+            return false;
+    }
     if (x)
         *x = g_touch_start_x;
     if (y)
@@ -489,7 +742,6 @@ static int max_scroll_page(void) {
 }
 
 static void refresh_catalogs(bool fetch);
-static bool ends_with_ci(const char* text, const char* suffix);
 static bool name_contains_ci(const char* text, const char* needle);
 static bool prompt_text(const char* header, const char* guide, const char* initial,
                         char* out, size_t out_size);
@@ -504,10 +756,6 @@ static void clamp_selection(void);
 static void draw_shop(Ui* ui);
 static void save_nav_state_throttled(void);
 static void catalog_sync_request(void);
-
-static bool path_equal_ci(const char* left, const char* right) {
-    return left[0] && right[0] && strcasecmp(left, right) == 0;
-}
 
 static void canonical_repo_key(const char* url, char* out, size_t out_size) {
     size_t used = 0;
@@ -524,24 +772,6 @@ static bool same_variant(const HbPackage* left, const HbPackage* right) {
     if (!left->variant[0] || !right->variant[0])
         return true;
     return strcasecmp(left->variant, right->variant) == 0;
-}
-
-static void sanitize_name_component(const char* in, char* out, size_t out_size) {
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 1 < out_size; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-            out[j++] = (char)c;
-        } else if (j && out[j - 1] != '-') {
-            out[j++] = '-';
-        }
-    }
-    while (j > 0 && (out[j - 1] == '-' || out[j - 1] == '.'))
-        j--;
-    out[j] = '\0';
-    if (!out[0])
-        snprintf(out, out_size, "app");
 }
 
 /* Canonical installed NRO path. One package => one predictable location.
@@ -562,6 +792,8 @@ static bool hbmenu_visible_nro_path(const char* path) {
 }
 
 static void package_canonical_nro(const HbPackage* package, char* out, size_t out_size) {
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) { snprintf(out,out_size,"%s",plugin); return; }
     out[0] = '\0';
     if (package->install_as[0] && strncmp(package->install_as, "sdmc:/", 6) == 0) {
         if (hbmenu_visible_nro_path(package->install_as) || ends_with_ci(package->install_as, ".nro")) {
@@ -713,10 +945,16 @@ static void set_status(const char* format, ...) {
     va_end(args);
 }
 
-/* Persistent diagnostic log at /sw2store/sw2store.log. Install, update,
+/* Persistent diagnostic log at /allnrostore/allnrostore.log. Install, update,
  * self-update and delete failures are written here so they can be reviewed
  * after the console status line has come and gone. */
 static void log_event(const char* format, ...) {
+    /* Reopen if the file was cleared while we held it open (clear_logs
+     * unlinks it), otherwise writes would go to an unlinked file. */
+    if (g_error_log && access(ERROR_LOG_PATH, F_OK) != 0) {
+        fclose(g_error_log);
+        g_error_log = NULL;
+    }
     if (!g_error_log) {
         path_mkdirs(BREWSTORE_ROOT);
         g_error_log = fopen(ERROR_LOG_PATH, "a");
@@ -748,6 +986,30 @@ static void log_status_failure(const char* action, const char* detail) {
     log_event("FAIL %s: %s", action, detail && detail[0] ? detail : "unknown error");
 }
 
+/* --- Self NRO location -------------------------------------------------- */
+static void self_nro_set_path(const char* path) {
+    if (!path || strncmp(path, "sdmc:/", 6) != 0 || !ends_with_ci(path, ".nro"))
+        return;
+    snprintf(g_self_nro_path, sizeof(g_self_nro_path), "%s", path);
+}
+
+static void self_nro_detect(int argc, char** argv) {
+    if (argc > 0 && argv && argv[0] && argv[0][0])
+        self_nro_set_path(argv[0]);
+    if (access(g_self_nro_path, F_OK) == 0)
+        return;
+    static const char* const candidates[] = {
+        SELF_NRO_PATH, LEGACY_SELF_NRO_PATH_2
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], F_OK) == 0) {
+            self_nro_set_path(candidates[i]);
+            return;
+        }
+    }
+    self_nro_set_path(SELF_NRO_PATH);
+}
+
 static void clear_logs(void) {
     log_close();
     remove(ERROR_LOG_PATH);
@@ -761,7 +1023,7 @@ static void clean_stale_cache(void) {
     static const char* const fixed[] = {
         CACHE_DIR "/release-asset",
         CACHE_DIR "/package.zip",
-        CACHE_DIR "/sw2store-update.nro",
+        CACHE_DIR "/allnrostore-update.nro",
     };
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         remove(fixed[i]);
@@ -783,10 +1045,6 @@ static void clean_stale_cache(void) {
 static int state_path(const HbPackage* package, char* out, size_t out_size) {
     const int written = snprintf(out, out_size, INSTALLED_DIR "/%s", package->name);
     return written > 0 && (size_t)written < out_size ? 0 : -1;
-}
-
-static void trim_newline(char* text) {
-    text[strcspn(text, "\r\n")] = '\0';
 }
 
 static bool file_sha256(const char* path, char out[65]) {
@@ -1029,6 +1287,7 @@ static bool find_installed_nro(const HbPackage* package, char* out, size_t out_s
         snprintf(out, out_size, "%s", expected);
         return true;
     }
+    if (catalog_plugin_path(package)) return false;
     if (!g_nro_index_ready)
         rebuild_nro_index();
     int best = 0;
@@ -1053,6 +1312,8 @@ static bool find_installed_nro(const HbPackage* package, char* out, size_t out_s
 }
 
 static bool is_installed(const HbPackage* package) {
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) return access(plugin,F_OK)==0;
     char path[512];
     const bool has_state =
         state_path(package, path, sizeof(path)) == 0 && access(path, F_OK) == 0;
@@ -1073,12 +1334,22 @@ static bool is_installed(const HbPackage* package) {
         return true;
     if (package->marker[0] && access(package->marker, F_OK) == 0)
         return true;
+    /* Cheap state checks only on UI path. Deep scans are skipped for responsiveness. */
+    return false;
+}
+
+static bool is_installed_deep(const HbPackage* package) {
+    if (catalog_plugin_path(package)) return is_installed(package);
+    if (is_installed(package))
+        return true;
+    char path[512];
+    const bool has_state =
+        state_path(package, path, sizeof(path)) == 0 && access(path, F_OK) == 0;
     if (file_list_has_existing(package))
         return true;
     char found[MAX_NRO_PATH];
     if (find_installed_nro(package, found, sizeof(found)))
         return true;
-    /* Last resort for legacy non-NRO targets: only a package-specific dir. */
     if (has_state && package->target[0] &&
         strcmp(package->target, "sdmc:/switch") != 0 &&
         strcmp(package->target, "sdmc:/") != 0 &&
@@ -1095,6 +1366,7 @@ static bool package_delete_target(const HbPackage* package, char* out, size_t ou
         snprintf(out, out_size, "%s", expected);
         return true;
     }
+    if (catalog_plugin_path(package)) return false;
     char version[64];
     char hash[65];
     char file[512];
@@ -1159,9 +1431,12 @@ static unsigned long long package_published_timestamp(const HbPackage* package) 
     return published && end && *end == '\0' ? published : 0;
 }
 
+static int ensure_installed_capacity(int needed);
 static const InstalledState* package_state(const HbPackage* package) {
     const int index = (int)(package - g_manifest.items);
     if (index < 0 || index >= g_manifest.count)
+        return NULL;
+    if (ensure_installed_capacity(g_manifest.count) != 0)
         return NULL;
     if (!g_installed[index].checked) {
         InstalledState* state = &g_installed[index];
@@ -1189,8 +1464,8 @@ static const InstalledState* package_state(const HbPackage* package) {
                     installed_status.st_mtime > 0 &&
                     (unsigned long long)installed_status.st_mtime < published)
                     state->update = true;
-                /* No store state: use external file hash as a best-effort hint only. */
-                check_external_update(package, state);
+                /* No store state: avoid hashing large files on UI thread.
+                 * External hash hint is deferred; keep UI responsive. */
             }
         } else {
             state->times_known = true;
@@ -1234,17 +1509,53 @@ static bool package_matches_status(const HbPackage* package) {
         case FILTER_UPDATES: return state->update;
         case FILTER_INSTALLED: return state->installed;
         case FILTER_NOT_INSTALLED: return !state->installed;
+        case FILTER_FAVORITES: return favorites_has(&g_favorites, package->name);
+        case FILTER_DISCOVER: return package_is_new(package);
         default: return true;
     }
+}
+
+/* Case-insensitive substring test that does not rely on strcasestr(), so the
+ * filter behaves identically on every toolchain/libc combination. */
+static bool text_contains_nocase(const char* haystack, const char* needle) {
+    if (!needle || !needle[0])
+        return true;
+    if (!haystack || !haystack[0])
+        return false;
+    const size_t need = strlen(needle);
+    for (const char* p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < need && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == need)
+            return true;
+    }
+    return false;
 }
 
 static bool package_matches_search(const HbPackage* package) {
     if (!g_search[0])
         return true;
-    return strcasestr(package->name, g_search) ||
-           strcasestr(package->title, g_search) ||
-           strcasestr(package->author, g_search) ||
-           strcasestr(package->category, g_search);
+    /* Every space-separated word must match somewhere, in any order. */
+    char words[sizeof(g_search)];
+    memcpy(words, g_search, sizeof(words));
+    words[sizeof(words) - 1] = '\0';
+    int tokens = 0;
+    char* save = NULL;
+    for (char* token = strtok_r(words, " \t\r\n", &save); token;
+         token = strtok_r(NULL, " \t\r\n", &save)) {
+        tokens++;
+        if (!text_contains_nocase(package->name, token) &&
+            !text_contains_nocase(package->title, token) &&
+            !text_contains_nocase(package->author, token) &&
+            !text_contains_nocase(package->category, token) &&
+            !text_contains_nocase(package->description, token) &&
+            !text_contains_nocase(package->alias, token) &&
+            !text_contains_nocase(package->install_as, token))
+            return false;
+    }
+    return tokens > 0;
 }
 
 static int category_count(int category) {
@@ -1331,6 +1642,8 @@ static const char* filter_name(void) {
         case FILTER_UPDATES: return "Updates";
         case FILTER_INSTALLED: return "Installed";
         case FILTER_NOT_INSTALLED: return "Not installed";
+        case FILTER_FAVORITES: return "Favorites";
+        case FILTER_DISCOVER: return "Discover";
         default: return "All";
     }
 }
@@ -1343,21 +1656,32 @@ static bool is_marked(const HbPackage* package) {
     return false;
 }
 
-static void toggle_mark(const HbPackage* package) {
-    for (int i = 0; i < g_marked_count; i++) {
-        if (strcmp(g_marked[i], package->name) == 0) {
-            memmove(&g_marked[i], &g_marked[i + 1],
-                    sizeof(g_marked[0]) * (size_t)(g_marked_count - i - 1));
-            g_marked_count--;
-            return;
-        }
-    }
-    if (ensure_marked_capacity(g_marked_count + 1) == 0)
-        snprintf(g_marked[g_marked_count++], sizeof(g_marked[0]), "%s", package->name);
+static bool queue_mirror(void) {
+    if(ensure_marked_capacity((int)g_queue_saved.count+1)!=0)return false;
+    memcpy(g_marked,g_queue_saved.names,(size_t)g_queue_saved.count*sizeof *g_marked);
+    g_marked_count=(int)g_queue_saved.count;return true;
 }
-
-static void clear_marks(void) {
-    g_marked_count = 0;
+static bool queue_toggle_name(const char* name) {
+    if(!g_queue_ready||ensure_marked_capacity(FAVORITES_MAX+1)!=0||
+       !favorites_toggle(&g_queue_saved,QUEUE_PATH,name)) {
+        set_status("Queue not saved. Check SD storage or queue capacity.");return false;
+    }
+    return queue_mirror();
+}
+static void toggle_mark(const HbPackage* package) {
+    if(!package)return;
+    if((package->local_only||package->protected_entry)&&!is_marked(package)) {
+        set_status("Protected or local app cannot be queued.");return;
+    }
+    queue_toggle_name(package->name);
+}
+static bool clear_marks(void) {
+    Favorites* empty=calloc(1,sizeof *empty);
+    if(!empty)return false;
+    bool ok=g_queue_ready&&favorites_save(empty,QUEUE_PATH);
+    if(ok){g_queue_saved=*empty;queue_mirror();}
+    else set_status("Queue not saved; previous selection retained.");
+    free(empty);return ok;
 }
 
 static int visible_count(void) {
@@ -1374,6 +1698,27 @@ static unsigned long long package_timestamp(const HbPackage* package, bool insta
     const InstalledState* state = package_state(package);
     if (state && state->times_known)
         return installed ? state->installed_at : state->updated_at;
+    if (state) {
+        /* Resolve state times once and cache them: the comparator calls this
+         * O(n log n) times, so a state-file probe per comparison makes the
+         * Updated sort crawl when a package has no store state file. */
+        const int index = (int)(package - g_manifest.items);
+        if (index >= 0 && index < g_manifest.count) {
+            char version2[64];
+            char hash2[65];
+            char file2[512];
+            unsigned long long installed_at2 = 0;
+            unsigned long long updated_at2 = 0;
+            InstalledState* mut = &g_installed[index];
+            if (read_state(package, version2, sizeof(version2), hash2, sizeof(hash2),
+                           file2, sizeof(file2), &installed_at2, &updated_at2)) {
+                mut->installed_at = installed_at2;
+                mut->updated_at = updated_at2;
+            }
+            mut->times_known = true;
+            return installed ? mut->installed_at : mut->updated_at;
+        }
+    }
     char version[64];
     char hash[65];
     char file[512];
@@ -1398,6 +1743,9 @@ static int compare_packages(const void* left, const void* right) {
         const int b_category = package_category_index(b);
         if (a_category != b_category)
             result = a_category < b_category ? -1 : 1;
+    } else if (g_sort == SORT_DOWNLOADS) {
+        if (a->downloads != b->downloads)
+            result = a->downloads > b->downloads ? -1 : 1;
     } else {
         const unsigned long long a_time = package_timestamp(a, false);
         const unsigned long long b_time = package_timestamp(b, false);
@@ -1421,7 +1769,22 @@ static const char* sort_name(void) {
         return g_sort_reverse ? "Author Z-A" : "Author A-Z";
     if (g_sort == SORT_CATEGORY)
         return g_sort_reverse ? "Category Z-A" : "Category A-Z";
+    if (g_sort == SORT_DOWNLOADS)
+        return g_sort_reverse ? "Downloads low-high" : "Downloads high-low";
     return g_sort_reverse ? "Updated newest" : "Updated oldest";
+}
+
+static int sort_option_index(void) {
+    return g_sort * 2 + (g_sort_reverse ? 1 : 0);
+}
+
+static const char* sort_option_label(int index) {
+    static const char* labels[] = {
+        "Name A-Z", "Name Z-A", "Author A-Z", "Author Z-A",
+        "Updated oldest", "Updated newest", "Category A-Z", "Category Z-A",
+        "Downloads high-low", "Downloads low-high"
+    };
+    return index >= 0 && index < 10 ? labels[index] : labels[0];
 }
 
 static void clamp_selection(void) {
@@ -1509,6 +1872,7 @@ static void scroll_by_touch(int dy) {
     /* Finger movement is applied pixel-for-pixel; page boundaries are crossed
      * continuously instead of waiting for a fixed gesture threshold. */
     g_scroll_pixels += (float)dy;
+    g_touch_scrolled = true;
     apply_scroll_motion();
 }
 
@@ -1593,6 +1957,14 @@ static void icon_cache_put(const HbPackage* package, u32* pixels,
         free(pixels);
         return;
     }
+    /* Scale outside the lock so the draw thread never waits on resize work. */
+    u32* scaled = scale_icon(pixels, width, height);
+    if (scaled) {
+        free(pixels);
+        pixels = scaled;
+        width = CARD_ICON_SIZE;
+        height = CARD_ICON_SIZE;
+    }
     mutexLock(&g_icon_lock);
     for (int i = 0; i < g_icon_count; i++) {
         if (strcmp(g_icons[i].name, package->name) == 0) {
@@ -1605,13 +1977,6 @@ static void icon_cache_put(const HbPackage* package, u32* pixels,
         mutexUnlock(&g_icon_lock);
         free(pixels);
         return;
-    }
-    u32* scaled = scale_icon(pixels, width, height);
-    if (scaled) {
-        free(pixels);
-        pixels = scaled;
-        width = CARD_ICON_SIZE;
-        height = CARD_ICON_SIZE;
     }
     CachedIcon* slot = &g_icons[g_icon_count++];
     snprintf(slot->name, sizeof(slot->name), "%s", package->name);
@@ -1683,16 +2048,58 @@ static HbPackage* package_by_name(const char* name) {
 
 /* Downloading and decoding both happen here. The draw path only reads ready
  * pixels, so neither network timeouts nor PNG decoding can freeze a frame. */
-static void icon_prepare_package(const HbPackage* package) {
-    if (!package || !package->icon[0] || icon_cached(package->name))
+static void package_icon_url(const HbPackage* package, char* out, size_t out_size) {
+    if (!out || !out_size)
         return;
+    out[0] = 0;
+    if (!package)
+        return;
+    if (package->icon[0]) {
+        snprintf(out, out_size, "%s", package->icon);
+        return;
+    }
+    /* Fallback: GitHub owner avatar (real image) when package has no icon. */
+    char owner[128];
+    char repo[128];
+    if (github_repo_parts(package->url, owner, sizeof(owner), repo, sizeof(repo)) == 0 && owner[0]) {
+        snprintf(out, out_size, "https://github.com/%s.png?size=128", owner);
+    }
+}
+
+static bool package_has_icon_source(const HbPackage* package) {
+    char url[256];
+    package_icon_url(package, url, sizeof(url));
+    return url[0] != 0;
+}
+
+
+static void icon_prepare_package(const HbPackage* package) {
+    if (!package || icon_cached(package->name))
+        return;
+    char icon_url[1024];
+    package_icon_url(package, icon_url, sizeof(icon_url));
+    if (!icon_url[0]) {
+        icon_cache_put(package, NULL, 0, 0);
+        return;
+    }
     char path[512];
     snprintf(path, sizeof(path), ICON_DIR "/%s.img", package->name);
     if (access(path, F_OK) != 0) {
+        /* Download to a temp file first: an interrupted transfer must never
+         * leave a truncated .img that then fails to decode on every visit. */
+        char tmppath[512];
         char hash[65];
         char error[128];
-        if (http_download_cancel(package->icon, path, hash, error, sizeof(error),
+        snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
+        if (http_download_cancel(icon_url, tmppath, hash, error, sizeof(error),
                                  NULL, NULL, icon_prefetch_cancelled, NULL) != 0) {
+            remove(tmppath);
+            icon_cache_put(package, NULL, 0, 0);
+            return;
+        }
+        remove(path);
+        if (rename(tmppath, path) != 0) {
+            remove(tmppath);
             icon_cache_put(package, NULL, 0, 0);
             return;
         }
@@ -1701,6 +2108,8 @@ static void icon_prepare_package(const HbPackage* package) {
     int width = 0;
     int height = 0;
     if (ui_load_image(path, &pixels, &width, &height) != 0) {
+        /* Drop a corrupt cached image so the next attempt re-downloads it. */
+        remove(path);
         icon_cache_put(package, NULL, 0, 0);
         return;
     }
@@ -1720,7 +2129,7 @@ static void icon_prefetch_worker(void* user) {
         if (full) {
             for (int i = 0; i < g_manifest.count; i++) {
                 const HbPackage* package = &g_manifest.items[i];
-                if (package->icon[0] && !icon_cached(package->name))
+                if (package_has_icon_source(package) && !icon_cached(package->name))
                     total++;
             }
         } else {
@@ -1731,7 +2140,7 @@ static void icon_prefetch_worker(void* user) {
             mutexUnlock(&g_icon_snapshot_lock);
             for (int i = 0; i < name_count; i++) {
                 const HbPackage* package = package_by_name(names[i]);
-                if (package && package->icon[0] && !icon_cached(names[i]))
+                if (package && package_has_icon_source(package) && !icon_cached(names[i]))
                     total++;
             }
         }
@@ -1743,7 +2152,7 @@ static void icon_prefetch_worker(void* user) {
         if (full) {
             for (int i = 0; i < g_manifest.count && !g_icon_prefetch.stop; i++) {
                 HbPackage* package = &g_manifest.items[i];
-                if (!package->icon[0] || icon_cached(package->name))
+                if (!package_has_icon_source(package) || icon_cached(package->name))
                     continue;
                 icon_prepare_package(package);
                 g_icon_prefetch.done = ++done;
@@ -1751,7 +2160,7 @@ static void icon_prefetch_worker(void* user) {
         } else {
             for (int i = 0; i < name_count && !g_icon_prefetch.stop; i++) {
                 HbPackage* package = package_by_name(names[i]);
-                if (!package || !package->icon[0] || icon_cached(names[i]))
+                if (!package || !package_has_icon_source(package) || icon_cached(names[i]))
                     continue;
                 icon_prepare_package(package);
                 g_icon_prefetch.done = ++done;
@@ -1839,53 +2248,260 @@ static const char* display_version(const HbPackage* package) {
     return package->version;
 }
 
-static void draw_loading(Ui* ui, const char* message) {
+static void format_compact_count(unsigned long long value, char* out, size_t out_size) {
+    if (!out || !out_size)
+        return;
+    if (value >= 1000000ULL)
+        snprintf(out, out_size, "%.1fM", (double)value / 1000000.0);
+    else if (value >= 1000ULL)
+        snprintf(out, out_size, "%.1fk", (double)value / 1000.0);
+    else
+        snprintf(out, out_size, "%llu", value);
+    /* Trim trailing ".0" for cleaner badges (1.0k -> 1k). */
+    char* dot = strchr(out, '.');
+    if (dot && dot[1] == '0' && (dot[2] == 'k' || dot[2] == 'M' || dot[2] == '\0')) {
+        memmove(dot, dot + 2, strlen(dot + 2) + 1);
+    }
+}
+
+static void draw_small_star(Ui* ui, int x, int y, u32 color) {
+    /* 9x9 simple star, drawn with small rects so it renders without emoji font support. */
+    ui_rect(ui, x + 3, y + 0, 3, 2, color);
+    ui_rect(ui, x + 2, y + 2, 5, 2, color);
+    ui_rect(ui, x + 0, y + 3, 9, 2, color);
+    ui_rect(ui, x + 1, y + 5, 7, 2, color);
+    ui_rect(ui, x + 1, y + 7, 2, 2, color);
+    ui_rect(ui, x + 6, y + 7, 2, 2, color);
+}
+
+static void draw_small_download(Ui* ui, int x, int y, u32 color) {
+    /* 9x9 down-arrow. */
+    ui_rect(ui, x + 3, y + 0, 3, 5, color);
+    ui_rect(ui, x + 1, y + 4, 7, 2, color);
+    ui_rect(ui, x + 3, y + 6, 3, 2, color);
+    ui_rect(ui, x + 0, y + 8, 9, 1, color);
+}
+
+static void ensure_app_icon_loaded(void) {
+    if (g_app_icon_loaded)
+        return;
+    char path[256];
+    snprintf(path, sizeof(path), CACHE_DIR "/app_icon.jpg");
+    path_mkdirs(CACHE_DIR);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(app_icon_jpg, 1, (size_t)app_icon_jpg_size, f);
+        fclose(f);
+    }
+    if (ui_load_image(path, &g_app_icon_pixels, &g_app_icon_w, &g_app_icon_h) == 0) {
+        g_app_icon_loaded = true;
+    } else {
+        g_app_icon_pixels = NULL;
+        g_app_icon_w = g_app_icon_h = 0;
+        /* Keep retrying on next frame until dirs are ready. */
+    }
+}
+
+
+
+static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top, u32 bottom, const char* label, int font, u32 text_color);
+static void draw_pill_outline(Ui* ui, int x, int y, int width, int height, const char* label, int font, u32 outline, u32 text_color);
+static u32 lighten_color(u32 color, int amount);
+/// Flat panel surface used by the transfer views: solid fill + hairline rim,
+/// aligned with the shop cards. No blur, no drop shadows, no sheen.
+static void draw_panel_surface(Ui* ui, int x, int y, int width, int height,
+                               int radius, u32 tint);
+
+static void draw_loading(Ui* ui, const char* message, int percent) {
     if (!ui)
         return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24 + ui_text_width(ui, "SW2 Store", 24) + 10, 27,
-            "Community catalog · auto-sync", 9, COLOR_MUTED);
-    ui_text(ui, 24, 300, message, 18, COLOR_MUTED);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, RGBA8(18, 20, 42, 255), RGBA8(44, 24, 72, 255));
+    /* Decorative soft blocks */
+    ui_fill_gradient(ui, 760, -40, 420, 420, 180, RGBA8(112, 140, 255, 48), RGBA8(178, 124, 255, 10));
+    ui_fill_gradient(ui, -80, 420, 420, 420, 180, RGBA8(255, 122, 184, 28), RGBA8(18, 20, 42, 0));
+
+    const int card_w = 620;
+    const int card_h = 280;
+    const int card_x = (UI_WIDTH - card_w) / 2;
+    const int card_y = 210;
+    ui_rect_rounded(ui, card_x + 6, card_y + 10, card_w, card_h, 34, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 34, RGBA8(30, 36, 62, 240), RGBA8(18, 22, 40, 240));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 34, 1, RGBA8(120, 140, 255, 90));
+
+    if (g_app_icon_pixels && g_app_icon_w > 0 && g_app_icon_h > 0) {
+        ui_image_rounded(ui, card_x + 48, card_y + 56, 96, 96, 28,
+                         g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
+        ui_rect_rounded_outline(ui, card_x + 45, card_y + 53, 102, 102, 30, 2, RGBA8(140, 160, 255, 120));
+    } else {
+        ui_fill_gradient(ui, card_x + 48, card_y + 56, 96, 96, 28, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        ui_text(ui, card_x + 78, card_y + 84, "N", 40, RGBA8(12, 14, 24, 255));
+    }
+    ui_text(ui, card_x + 168, card_y + 68, APP_BRAND_TOP, 34, COLOR_TEXT);
+    ui_text(ui, card_x + 168, card_y + 112, APP_BRAND_BOTTOM, 26, COLOR_ACCENT);
+    ui_text(ui, card_x + 168, card_y + 156, "Fast homebrew browser for Switch 2", 14, COLOR_MUTED);
+
+    /* Progress bar */
+    const int bar_x = card_x + 48;
+    const int bar_y = card_y + 214;
+    const int bar_w = card_w - 96;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_w, 10, 5, RGBA8(255, 255, 255, 18));
+    const int fill = bar_w * percent / 100;
+    if (fill > 0)
+        ui_fill_gradient(ui, bar_x, bar_y, fill, 10, 5, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    char pct[16];
+    snprintf(pct, sizeof(pct), "%d%%", percent);
+    const int pct_w = ui_text_width(ui, pct, 12);
+    ui_text(ui, bar_x + bar_w - pct_w, bar_y - 18, pct, 12, COLOR_ACCENT);
+    ui_text_truncated(ui, bar_x, bar_y + 22, message ? message : "Loading...", 13, COLOR_MUTED, bar_w - pct_w - 10);
     ui_end(ui);
 }
 
 static void draw_icon_loading(Ui* ui, int done, int total, const char* message) {
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24, 280, message, 22, COLOR_TEXT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(28, 34, 72, 255), COLOR_BACKGROUND);
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, 47, 44, "N", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Loading icons", 12, COLOR_MUTED);
+
+    const int card_x = 72;
+    const int card_y = 190;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 260;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(30, 36, 62, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, COLOR_OUTLINE);
+    ui_text_truncated(ui, card_x + 36, card_y + 40, message ? message : "Loading icons...", 22, COLOR_TEXT, card_w - 72);
     char progress[64];
     snprintf(progress, sizeof(progress), "%d / %d", done, total);
-    ui_text(ui, 24, 330, progress, 34, COLOR_ACCENT);
+    ui_text(ui, card_x + 36, card_y + 86, progress, 30, COLOR_ACCENT);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 150;
+    const int bar_width = card_w - 72;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, 16, 8, RGBA8(255, 255, 255, 14));
     if (total > 0) {
-        const int bar_width = 872;
-        ui_rect(ui, 24, 390, bar_width, 12, COLOR_CARD);
-        ui_rect(ui, 24, 390, bar_width * done / total, 12, COLOR_ACCENT);
+        int filled = bar_width * done / total;
+        if (filled < 0) filled = 0;
+        if (filled > bar_width) filled = bar_width;
+        ui_fill_gradient(ui, bar_x, bar_y, filled, 16, 8, COLOR_ACCENT, COLOR_ACCENT_ALT);
     }
-    ui_text(ui, 24, 430, "B to skip and continue", 15, COLOR_MUTED);
+    draw_pill_outline(ui, card_x + 36, card_y + 196, 180, 38, "B  Skip", 13, COLOR_OUTLINE, COLOR_TEXT);
+    ui_text(ui, card_x + 236, card_y + 206, "Icons continue loading in background.", 12, COLOR_MUTED);
     ui_end(ui);
 }
 
-static void draw_category_tabs(Ui* ui) {
-    int x = 24;
-    for (int i = CAT_ALL; i < CAT_COUNT; i++) {
-        char label[64];
-        snprintf(label, sizeof(label), "%s %d", kCategoryNames[i], category_count(i));
-        const int width = ui_text_width(ui, label, 13) + 24;
-        const bool active = i == g_category;
-        ui_rect(ui, x, 62, width, 38, active ? COLOR_ACCENT_DIM : COLOR_CARD);
-        ui_rect(ui, x, 62, width, 3, active ? COLOR_ACCENT : kCategoryColors[i]);
-        ui_text(ui, x + 12, 72, label, 13, active ? COLOR_TEXT : COLOR_MUTED);
-        touch_add(x, 62, width, 38, TCH_CATEGORY, i);
-        x += width + 8;
+static void draw_panel_surface(Ui* ui, int x, int y, int width, int height,
+                               int radius, u32 tint) {
+    if (!ui || width <= 0 || height <= 0)
+        return;
+    ui_rect_rounded(ui, x, y, width, height, radius,
+                    (tint & 0x00ffffffu) | 0xff000000u);
+    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1, COLOR_OUTLINE);
+}
+
+/* -------------------------------------------------------------------------
+ * V3 widgets. Everything below is built from the rounded/gradient primitives
+ * added in M0, so the shop no longer looks like the V2 teal grid.
+ * ---------------------------------------------------------------------- */
+
+/// Picks black or white text for the brightest end of a gradient.
+static u32 pill_text_color(u32 top, u32 bottom) {
+    unsigned brightest = 0;
+    const u32 samples[2] = {top, bottom};
+    for (int i = 0; i < 2; i++) {
+        const u32 c = samples[i];
+        const unsigned r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff;
+        const unsigned luma = 299 * r + 587 * g + 114 * b;
+        if (luma > brightest)
+            brightest = luma;
     }
-    const char* hint = "ZL+LR category";
-    const int hint_width = ui_text_width(ui, hint, 11);
-    ui_text(ui, UI_WIDTH - 24 - hint_width, 74, hint, 11, COLOR_MUTED);
+    return brightest > 170000 ? RGBA8(12, 14, 20, 255)
+                              : RGBA8(255, 255, 255, 255);
+}
+
+/// Filled gradient pill with a centred label.
+static void draw_pill(Ui* ui, int x, int y, int width, int height, u32 top,
+                      u32 bottom, const char* label, int font, u32 text_color) {
+    const int radius = height / 2;
+    ui_fill_gradient(ui, x, y, width, height, radius, top, bottom);
+    if (!label || !label[0])
+        return;
+    const int text_width = ui_text_width(ui, label, font);
+    ui_text(ui, x + (width - text_width) / 2, y + (height - font) / 2, label, font,
+            text_color);
+}
+
+/// Outlined pill used for secondary actions.
+static void draw_pill_outline(Ui* ui, int x, int y, int width, int height,
+                              const char* label, int font, u32 outline,
+                              u32 text_color) {
+    const int radius = height / 2;
+    ui_rect_rounded(ui, x, y, width, height, radius, RGBA8(0, 0, 0, 46));
+    ui_rect_rounded_outline(ui, x, y, width, height, radius, 1, outline);
+    if (!label || !label[0])
+        return;
+    const int text_width = ui_text_width(ui, label, font);
+    ui_text(ui, x + (width - text_width) / 2, y + (height - font) / 2, label, font,
+            text_color);
+}
+
+static bool g_sidebar_focus;
+static int g_sidebar_selected;
+
+enum {
+    SIDEBAR_NAV_ALL = 0,
+    SIDEBAR_NAV_UPDATES,
+    SIDEBAR_NAV_INSTALLED,
+    SIDEBAR_NAV_AVAILABLE,
+    SIDEBAR_NAV_FAVORITES,
+    SIDEBAR_NAV_DISCOVER,
+    SIDEBAR_NAV_CATEGORY_FIRST,
+    SIDEBAR_NAV_CATEGORY_LAST = SIDEBAR_NAV_CATEGORY_FIRST + (CAT_COUNT - CAT_SYSTEM) - 1,
+    SIDEBAR_NAV_SYNC,
+    SIDEBAR_NAV_SEARCH,
+    SIDEBAR_NAV_VIEW,
+    SIDEBAR_NAV_SETTINGS,
+    SIDEBAR_NAV_WORKSPACE,
+    SIDEBAR_NAV_COUNT
+};
+
+/// Counts packages for one sidebar entry, independent of the active filter so
+/// the rail does not shuffle every time a filter is toggled.
+static int sidebar_count(int category, int filter) {
+    int total = 0;
+    for (int i = 0; i < g_manifest.count; i++) {
+        const HbPackage* package = &g_manifest.items[i];
+        if (category != CAT_ALL && package_category_index(package) != category)
+            continue;
+        const InstalledState* state = package_state(package);
+        const bool installed = state && state->installed;
+        if (filter == FILTER_UPDATES && !(installed && state->update))
+            continue;
+        if (filter == FILTER_INSTALLED && !installed)
+            continue;
+        if (filter == FILTER_NOT_INSTALLED && installed)
+            continue;
+        if (filter == FILTER_FAVORITES && !favorites_has(&g_favorites, package->name))
+            continue;
+        if (filter == FILTER_DISCOVER && !package_is_new(package))
+            continue;
+        total++;
+    }
+    return total;
+}
+
+/// A package counts as "new" for two weeks after its release timestamp.
+static bool package_is_new(const HbPackage* package) {
+    const unsigned long long published = package_published_timestamp(package);
+    if (!published)
+        return false;
+    const unsigned long long now = (unsigned long long)time(NULL);
+    return now > published && now - published < 14ULL * 86400ULL;
 }
 
 static bool package_touch_installable(const HbPackage* package) {
@@ -1911,71 +2527,274 @@ static const char* package_action_label(const HbPackage* package) {
     return state->update ? "Update" : "Reinstall";
 }
 
-static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selected,
-                      bool marked, int index) {
-    const int width = 276;
-    const int height = CARD_HEIGHT;
-    if (selected) {
-        ui_rect(ui, x - 2, y - 2, width + 4, height + 4, COLOR_ACCENT);
-        ui_rect(ui, x, y, width, height, COLOR_CARD_HOVER);
+/// One navigation row in the left rail.
+static void draw_sidebar_item(Ui* ui, int y, const char* label, int count,
+                              bool active, u32 accent, TouchKind kind,
+                              int index, int nav_index) {
+    const int x = 10;
+    const int width = SIDEBAR_WIDTH - 20;
+    const int height = 31;
+    const bool focused = g_sidebar_focus && g_sidebar_selected == nav_index;
+    if (active || focused) {
+        const u32 top = focused ? RGBA8(62, 76, 150, 255) : RGBA8(46, 58, 122, 255);
+        const u32 bot = focused ? RGBA8(78, 56, 138, 255) : RGBA8(58, 42, 108, 255);
+        ui_fill_gradient(ui, x, y, width, height, 12, top, bot);
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                focused ? COLOR_ACCENT : RGBA8(126, 152, 255, 150));
+        ui_rect_rounded(ui, x + 1, y + 9, 3, height - 18, 2, accent);
+    }
+    ui_circle(ui, x + 19, y + height / 2, 3,
+              active ? accent : RGBA8(74, 86, 118, 255));
+    ui_text(ui, x + 30, y + (height - 13) / 2, label, 13,
+            (active || focused) ? COLOR_TEXT : COLOR_MUTED);
+    if (count >= 0) {
+        char buffer[16];
+        snprintf(buffer, sizeof(buffer), "%d", count);
+        const int count_width = ui_text_width(ui, buffer, 11);
+        ui_text(ui, x + width - 10 - count_width, y + (height - 11) / 2, buffer, 11,
+                active ? accent : RGBA8(104, 116, 146, 255));
+    }
+    touch_add(x, y, width, height, kind, index);
+}
+
+static void draw_sidebar_action(Ui* ui, int x, int y, int width, int height,
+                               const char* label, bool primary, int nav_index,
+                               TouchKind kind, int index) {
+    const bool focused = g_sidebar_focus && g_sidebar_selected == nav_index;
+    if (primary) {
+        draw_pill(ui, x, y, width, height,
+                  focused ? lighten_color(COLOR_ACCENT, 20) : COLOR_ACCENT,
+                  focused ? lighten_color(COLOR_ACCENT_ALT, 20) : COLOR_ACCENT_ALT,
+                  label, 13, RGBA8(255, 255, 255, 255));
+        if (focused)
+            ui_rect_rounded_outline(ui, x, y, width, height, height / 2, 2, COLOR_TEXT);
     } else {
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
+        draw_pill_outline(ui, x, y, width, height, label, 11,
+                          focused ? COLOR_ACCENT : COLOR_OUTLINE,
+                          focused ? COLOR_TEXT : COLOR_TEXT);
+        if (focused)
+            ui_rect_rounded_outline(ui, x - 1, y - 1, width + 2, height + 2,
+                                    height / 2 + 1, 1, COLOR_ACCENT);
+    }
+    touch_add(x, y, width, height, kind, index);
+}
+
+/// Persistent left navigation rail: brand, filters, categories, quick actions.
+static void draw_sidebar(Ui* ui) {
+    ui_rect(ui, 0, 0, SIDEBAR_WIDTH, UI_HEIGHT, COLOR_PANEL);
+    ui_fill_gradient(ui, SIDEBAR_WIDTH - 1, 0, 1, UI_HEIGHT, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+
+    ensure_app_icon_loaded();
+    {
+        const int icon_x = 14;
+        const int icon_y = 16;
+        const int icon_s = 44;
+        if (g_app_icon_pixels && g_app_icon_w > 0 && g_app_icon_h > 0) {
+            ui_image_rounded(ui, icon_x, icon_y, icon_s, icon_s, 13,
+                             g_app_icon_pixels, g_app_icon_w, g_app_icon_h);
+        } else {
+            ui_fill_gradient(ui, icon_x, icon_y, icon_s, icon_s, 13, COLOR_ACCENT, COLOR_ACCENT_ALT);
+        }
+    }
+    ui_text(ui, 68, 20, APP_BRAND_TOP, 15, COLOR_TEXT);
+    ui_text(ui, 68, 38, APP_BRAND_BOTTOM, 12, COLOR_ACCENT);
+
+    ui_text(ui, 14, 78, "LIBRARY", 9, RGBA8(104, 116, 146, 255));
+    int y = 92;
+    draw_sidebar_item(ui, y, "All", sidebar_count(CAT_ALL, FILTER_ALL),
+                      g_filter == FILTER_ALL && g_category == CAT_ALL && !g_show_transfer_panel,
+                      COLOR_ACCENT, TCH_FILTER, FILTER_ALL, SIDEBAR_NAV_ALL);
+    y += 33;
+    draw_sidebar_item(ui, y, "Updates", sidebar_count(CAT_ALL, FILTER_UPDATES),
+                      g_filter == FILTER_UPDATES && !g_show_transfer_panel,
+                      COLOR_UPDATE, TCH_FILTER, FILTER_UPDATES, SIDEBAR_NAV_UPDATES);
+    y += 33;
+    draw_sidebar_item(ui, y, "Installed", sidebar_count(CAT_ALL, FILTER_INSTALLED),
+                      g_filter == FILTER_INSTALLED && !g_show_transfer_panel,
+                      COLOR_GREEN, TCH_FILTER, FILTER_INSTALLED, SIDEBAR_NAV_INSTALLED);
+    y += 33;
+    draw_sidebar_item(ui, y, "Available",
+                      sidebar_count(CAT_ALL, FILTER_NOT_INSTALLED),
+                      g_filter == FILTER_NOT_INSTALLED && !g_show_transfer_panel,
+                      COLOR_REINSTALL, TCH_FILTER, FILTER_NOT_INSTALLED, SIDEBAR_NAV_AVAILABLE);
+
+    y += 33;
+    draw_sidebar_item(ui, y, "Favorites", sidebar_count(CAT_ALL, FILTER_FAVORITES),
+                      g_filter == FILTER_FAVORITES && !g_show_transfer_panel,
+                      COLOR_ACCENT, TCH_FILTER, FILTER_FAVORITES, SIDEBAR_NAV_FAVORITES);
+    y += 33;
+    draw_sidebar_item(ui, y, "Discover", sidebar_count(CAT_ALL, FILTER_DISCOVER),
+                      g_filter == FILTER_DISCOVER && !g_show_transfer_panel,
+                      COLOR_GREEN, TCH_FILTER, FILTER_DISCOVER, SIDEBAR_NAV_DISCOVER);
+    y += 33;
+    ui_text(ui, 14, y + 6, "CATEGORIES", 9, RGBA8(104, 116, 146, 255));
+    y += 20;
+    for (int i = CAT_SYSTEM; i < CAT_COUNT; i++) {
+        draw_sidebar_item(ui, y, kCategoryNames[i], sidebar_count(i, g_filter),
+                          g_category == i, kCategoryColors[i], TCH_CATEGORY, i,
+                          SIDEBAR_NAV_CATEGORY_FIRST + (i - CAT_SYSTEM));
+        y += 33;
     }
 
-    if (marked) {
-        ui_rect(ui, x + width - 30, y + 10, 20, 20, COLOR_ACCENT);
-        ui_text(ui, x + width - 25, y + 11, "*", 16, COLOR_BACKGROUND);
+    draw_sidebar_action(ui, 10, 520, SIDEBAR_WIDTH - 20, 36, "Transfer port", true,
+                        SIDEBAR_NAV_SYNC, TCH_FOOTER_SYNC, 0);
+    draw_sidebar_action(ui, 10, 562, SIDEBAR_WIDTH - 20, 34,
+                        g_search[0] ? "Search *" : "Search", false,
+                        SIDEBAR_NAV_SEARCH, TCH_FOOTER_FIND, 0);
+    draw_sidebar_action(ui, 10, 602, 70, 32, g_list_view ? "List" : "Grid", false,
+                        SIDEBAR_NAV_VIEW, TCH_FOOTER_VIEW, 0);
+    draw_sidebar_action(ui, 88, 602, 70, 32, "Settings", false,
+                        SIDEBAR_NAV_SETTINGS, TCH_NAV_SETTINGS, 0);
+
+    char workspace_label[48];
+    snprintf(workspace_label,sizeof workspace_label,"Workspace (%d)",g_marked_count);
+    draw_sidebar_action(ui,10,642,SIDEBAR_WIDTH-20,32,workspace_label,false,
+                        SIDEBAR_NAV_WORKSPACE,TCH_WORKSPACE,0);
+    ui_text(ui,14,686,"v" APP_VERSION,10,COLOR_MUTED);
+}
+
+static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selected,
+                      bool marked, int index) {
+    const int width = CARD_WIDTH;
+    const int height = CARD_HEIGHT;
+    const int radius = CARD_RADIUS;
+
+    /* Soft depth: a dark drop rect for every card, an accent halo for the
+     * focused one. Both are span-filled, so six cards stay cheap. */
+    if (selected) {
+        ui_rect_rounded(ui, x - 3, y - 3, width + 6, height + 6, radius + 3,
+                        COLOR_ACCENT);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
+                         RGBA8(24, 30, 52, 255));
+    } else {
+        ui_rect_rounded(ui, x + 2, y + 5, width, height, radius,
+                        RGBA8(0, 0, 0, 80));
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
+                         RGBA8(18, 22, 36, 255));
+        ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
+                                COLOR_OUTLINE);
     }
 
     {
         const int category = package_category_index(package);
-        const int badge_width = ui_text_width(ui, kCategoryNames[category], 11) + 14;
-        ui_rect(ui, x + 10, y + 8, badge_width, 20, COLOR_ACCENT_DIM);
-        ui_rect(ui, x + 10, y + 8, 3, 20, kCategoryColors[category]);
-        ui_text(ui, x + 17, y + 11, kCategoryNames[category], 11, COLOR_TEXT);
+        const int badge_width = ui_text_width(ui, kCategoryNames[category], 10) + 16;
+        ui_rect_rounded(ui, x + 12, y + 10, badge_width, 18, 9, RGBA8(0, 0, 0, 90));
+        ui_text(ui, x + 20, y + 13, kCategoryNames[category], 10,
+                kCategoryColors[category]);
+    }
+
+    {
+        const bool update = package_has_update(package);
+        const bool installed = package_is_installed(package);
+        const bool fresh = !installed && package_is_new(package);
+        const bool has_metrics = package->stars_known || package->downloads_known;
+        int badge_right = x + width - 12;
+
+        if (update) {
+            const char* label = "UPDATE";
+            const int label_width = ui_text_width(ui, label, 9) + 14;
+            ui_rect_rounded(ui, badge_right - label_width, y + 10, label_width, 18, 9, COLOR_UPDATE_DIM);
+            ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, COLOR_UPDATE);
+            badge_right -= label_width + 6;
+        }
+
+        if (has_metrics) {
+            /* Real catalog metrics replace READY/NEW text: star + downloads. */
+            char stars[16] = {0};
+            char downloads[16] = {0};
+            if (package->stars_known)
+                format_compact_count(package->stars, stars, sizeof(stars));
+            if (package->downloads_known)
+                format_compact_count(package->downloads, downloads, sizeof(downloads));
+
+            int metrics_w = 10;
+            if (stars[0]) metrics_w += 12 + ui_text_width(ui, stars, 9);
+            if (stars[0] && downloads[0]) metrics_w += 8;
+            if (downloads[0]) metrics_w += 12 + ui_text_width(ui, downloads, 9);
+            int mx = badge_right - metrics_w;
+            if (mx < x + 74) mx = x + 74;
+            ui_rect_rounded(ui, mx - 6, y + 10, metrics_w + 2, 18, 9, RGBA8(0, 0, 0, 95));
+            int cx = mx;
+            if (stars[0]) {
+                draw_small_star(ui, cx, y + 14, RGBA8(255, 204, 84, 255));
+                cx += 12;
+                ui_text(ui, cx, y + 14, stars, 9, RGBA8(255, 228, 150, 255));
+                cx += ui_text_width(ui, stars, 9);
+            }
+            if (stars[0] && downloads[0]) cx += 8;
+            if (downloads[0]) {
+                draw_small_download(ui, cx, y + 14, RGBA8(140, 200, 255, 255));
+                cx += 12;
+                ui_text(ui, cx, y + 14, downloads, 9, COLOR_MUTED);
+            }
+        } else if (!update) {
+            const char* label = installed ? "READY" : (fresh ? "NEW" : NULL);
+            if (label) {
+                const u32 fill = installed ? RGBA8(18, 64, 50, 255) : COLOR_ACCENT_DIM;
+                const u32 text = installed ? COLOR_GREEN : COLOR_TEXT;
+                const int label_width = ui_text_width(ui, label, 9) + 14;
+                ui_rect_rounded(ui, badge_right - label_width, y + 10, label_width, 18, 9, fill);
+                ui_text(ui, badge_right - label_width + 7, y + 14, label, 9, text);
+            } else if (marked) {
+                ui_circle(ui, x + width - 20, y + 19, 5, COLOR_ACCENT);
+            }
+        } else if (marked) {
+            ui_circle(ui, x + 18, y + 19, 4, COLOR_ACCENT);
+        }
     }
 
     const int icon_size = CARD_ICON_SIZE;
     const int icon_x = x + (width - icon_size) / 2;
-    const int icon_y = y + 34;
-    ui_rect(ui, icon_x, icon_y, icon_size, icon_size, COLOR_PANEL);
+    const int icon_y = y + 40;
+    ui_fill_gradient(ui, icon_x - 4, icon_y - 4, icon_size + 8, icon_size + 8, 22,
+                     RGBA8(112, 140, 255, 34), RGBA8(178, 124, 255, 30));
+    ui_rect_rounded(ui, icon_x, icon_y, icon_size, icon_size, 20, COLOR_PANEL);
     const CachedIcon* icon = icon_for(package);
     if (icon) {
-        ui_image(ui, icon_x, icon_y, icon_size, icon_size,
-                 icon->pixels, icon->width, icon->height);
+        ui_image_rounded(ui, icon_x, icon_y, icon_size, icon_size, 20,
+                         icon->pixels, icon->width, icon->height);
     } else {
         char initial[2] = { package->title[0] ? package->title[0] : '?', '\0' };
-        const int initial_width = ui_text_width(ui, initial, 44);
+        const int initial_width = ui_text_width(ui, initial, 38);
         ui_text(ui, icon_x + (icon_size - initial_width) / 2, icon_y + 24,
-                initial, 44, COLOR_MUTED);
+                initial, 38, COLOR_MUTED);
     }
+    ui_rect_rounded_outline(ui, icon_x - 4, icon_y - 4, icon_size + 8,
+                            icon_size + 8, 22, 1, RGBA8(112, 140, 255, 80));
 
-    ui_text_truncated(ui, x + 14, y + 140, package->title, 19, COLOR_TEXT, width - 28);
-    ui_text_truncated(ui, x + 14, y + 167, package->author, 13, COLOR_MUTED, width - 28);
-    ui_text_truncated(ui, x + 14, y + 191, display_version(package), 12, COLOR_MUTED,
+    ui_text_truncated(ui, x + 14, y + 142, package->title, 16, COLOR_TEXT,
+                      width - 28);
+    ui_text_truncated(ui, x + 14, y + 162, package->author, 12, COLOR_MUTED,
                       width - 28);
 
-    const int button_x = x + width - 98;
-    const int button_y = y + 216;
-    const int button_width = 86;
-    const int button_height = 28;
+    ui_text_truncated(ui, x + 14, y + 210, display_version(package), 10,
+                      COLOR_MUTED, width - 120);
+
     const bool active = package_touch_installable(package);
     const bool update_action = active && package_has_update(package);
     const bool reinstall_action = active && !update_action && package_is_installed(package);
     const char* label = package_action_label(package);
-    ui_rect(ui, button_x, button_y, button_width, button_height,
-            update_action ? COLOR_UPDATE_DIM
-                          : (reinstall_action ? COLOR_REINSTALL_DIM
-                                              : (active ? COLOR_ACCENT_DIM : COLOR_PANEL)));
-    if (update_action)
-        ui_rect(ui, button_x, button_y, button_width, 3, COLOR_UPDATE);
-    else if (reinstall_action)
-        ui_rect(ui, button_x, button_y, button_width, 3, COLOR_REINSTALL);
-    const int label_width = ui_text_width(ui, label, 12);
-    ui_text(ui, button_x + (button_width - label_width) / 2, button_y + 7,
-            label, 12, update_action ? COLOR_UPDATE
-                                     : (reinstall_action ? COLOR_REINSTALL
-                                                         : (active ? COLOR_TEXT : COLOR_MUTED)));
+    const int button_width = 94;
+    const int button_height = 32;
+    const int button_x = x + width - 12 - button_width;
+    const int button_y = y + 198;
+    if (update_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_UPDATE,
+                  RGBA8(255, 138, 60, 255), label, 12,
+                  pill_text_color(COLOR_UPDATE, RGBA8(255, 138, 60, 255)));
+    } else if (reinstall_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height,
+                  COLOR_REINSTALL, RGBA8(90, 230, 200, 255), label, 12,
+                  RGBA8(10, 24, 24, 255));
+    } else if (active) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_ACCENT,
+                  COLOR_ACCENT_ALT, label, 12, RGBA8(255, 255, 255, 255));
+    } else {
+        draw_pill_outline(ui, button_x, button_y, button_width, button_height,
+                          label, 12, COLOR_OUTLINE, COLOR_MUTED);
+    }
+
     touch_add(x, y, width, height, TCH_ITEM, index);
     if (active)
         touch_add(button_x, button_y, button_width, button_height,
@@ -1985,40 +2804,48 @@ static void draw_card(Ui* ui, const HbPackage* package, int x, int y, bool selec
 static void draw_scrollbar(Ui* ui, int first, int visible, int total) {
     if (total <= visible)
         return;
-    const int x = 912, y = 112, width = 8, height = 512;
+    const int x = 912, y = 112, width = 6, height = 512;
     int thumb_height = height * visible / total;
-    if (thumb_height < 24)
-        thumb_height = 24;
+    if (thumb_height < 28)
+        thumb_height = 28;
     int max_first = total - visible;
     if (first > max_first)
         first = max_first;
     if (first < 0)
         first = 0;
-    ui_rect(ui, x, y, width, height, COLOR_PANEL);
+    ui_rect_rounded(ui, x, y, width, height, 3, RGBA8(255, 255, 255, 16));
     const int thumb_y = y + (height - thumb_height) * first / max_first;
-    ui_rect(ui, x, thumb_y, width, thumb_height, COLOR_ACCENT);
-    touch_add(x - 8, y - 8, width + 16, height + 16, TCH_SCROLLBAR, first);
+    ui_fill_gradient(ui, x, thumb_y, width, thumb_height, 3, COLOR_ACCENT,
+                     COLOR_ACCENT_ALT);
+    touch_add(x - 10, y - 8, width + 20, height + 16, TCH_SCROLLBAR, first);
 }
 
 static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int width,
                           bool selected, bool marked, int index) {
     const int height = 64;
+    const int radius = 14;
     if (selected) {
-        ui_rect(ui, x - 2, y - 2, width + 4, height + 4, COLOR_ACCENT);
-        ui_rect(ui, x, y, width, height, COLOR_CARD_HOVER);
+        ui_rect_rounded(ui, x - 2, y - 2, width + 4, height + 4, radius + 2,
+                        COLOR_ACCENT);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD_HOVER,
+                         RGBA8(24, 30, 52, 255));
     } else {
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
+        ui_fill_gradient(ui, x, y, width, height, radius, COLOR_CARD,
+                         RGBA8(18, 22, 36, 255));
+        ui_rect_rounded_outline(ui, x, y, width, height, radius, 1,
+                                COLOR_OUTLINE);
     }
-    ui_rect(ui, x, y, 3, height, kCategoryColors[package_category_index(package)]);
+    ui_rect_rounded(ui, x + 2, y + 12, 3, height - 24, 2,
+                    kCategoryColors[package_category_index(package)]);
 
     const int icon_size = 44;
-    const int icon_x = x + 10;
+    const int icon_x = x + 12;
     const int icon_y = y + 10;
-    ui_rect(ui, icon_x, icon_y, icon_size, icon_size, COLOR_PANEL);
+    ui_rect_rounded(ui, icon_x, icon_y, icon_size, icon_size, 12, COLOR_PANEL);
     const CachedIcon* icon = icon_for(package);
     if (icon) {
-        ui_image(ui, icon_x, icon_y, icon_size, icon_size,
-                 icon->pixels, icon->width, icon->height);
+        ui_image_rounded(ui, icon_x, icon_y, icon_size, icon_size, 12,
+                         icon->pixels, icon->width, icon->height);
     } else {
         char initial[2] = { package->title[0] ? package->title[0] : '?', '\0' };
         const int initial_width = ui_text_width(ui, initial, 20);
@@ -2026,43 +2853,67 @@ static void draw_list_row(Ui* ui, const HbPackage* package, int x, int y, int wi
                 initial, 20, COLOR_MUTED);
     }
 
-    const int text_x = x + 66;
-    const int text_width = width - 78;
-    ui_text_truncated(ui, text_x, y + 8, package->title, 16, COLOR_TEXT, text_width - 100);
-    ui_text_truncated(ui, text_x, y + 28, package->author, 11, COLOR_MUTED, text_width - 100);
-    ui_text_truncated(ui, text_x, y + 44, package_category_name(package), 11, COLOR_ACCENT,
-                      text_width - 100);
-    const int version_width = ui_text_width(ui, display_version(package), 11);
-    ui_text(ui, x + width - 12 - version_width, y + 42, display_version(package), 11,
+    const int button_width = 96;
+    const int button_height = 28;
+    const int button_x = x + width - 12 - button_width;
+    const int button_y = y + 18;
+    const int text_x = x + 70;
+    const int text_width = width - 82 - button_width - 12;
+    ui_text_truncated(ui, text_x, y + 10, package->title, 15, COLOR_TEXT, text_width);
+    ui_text_truncated(ui, text_x, y + 29, package->author, 11, COLOR_MUTED,
+                      text_width);
+    const char* category = package_category_name(package);
+    int meta_x = text_x;
+    ui_text(ui, meta_x, y + 46, category, 10, COLOR_ACCENT);
+    meta_x += ui_text_width(ui, category, 10) + 10;
+    if (package->stars_known) {
+        char stars[16] = {0};
+        format_compact_count(package->stars, stars, sizeof(stars));
+        draw_small_star(ui, meta_x, y + 46, RGBA8(255, 204, 84, 255));
+        meta_x += 12;
+        ui_text(ui, meta_x, y + 46, stars, 10, RGBA8(255, 228, 150, 255));
+        meta_x += ui_text_width(ui, stars, 10) + 10;
+    }
+    if (package->downloads_known) {
+        char downloads[16] = {0};
+        format_compact_count(package->downloads, downloads, sizeof(downloads));
+        draw_small_download(ui, meta_x, y + 46, RGBA8(140, 200, 255, 255));
+        meta_x += 12;
+        ui_text(ui, meta_x, y + 46, downloads, 10, COLOR_MUTED);
+        meta_x += ui_text_width(ui, downloads, 10) + 10;
+    }
+    const char* version = display_version(package);
+    const int version_width = ui_text_width(ui, version, 10);
+    ui_text(ui, text_x + text_width - version_width, y + 46, version, 10,
             COLOR_MUTED);
 
-    const int button_x = x + width - 102;
-    const int button_y = y + 6;
-    const int button_width = 90;
-    const int button_height = 24;
     const bool active = package_touch_installable(package);
     const bool update_action = active && package_has_update(package);
     const bool reinstall_action = active && !update_action && package_is_installed(package);
     const char* label = package_action_label(package);
-    ui_rect(ui, button_x, button_y, button_width, button_height,
-            update_action ? COLOR_UPDATE_DIM
-                          : (reinstall_action ? COLOR_REINSTALL_DIM
-                                              : (active ? COLOR_ACCENT_DIM : COLOR_PANEL)));
-    if (update_action)
-        ui_rect(ui, button_x, button_y, button_width, 2, COLOR_UPDATE);
-    else if (reinstall_action)
-        ui_rect(ui, button_x, button_y, button_width, 2, COLOR_REINSTALL);
-    const int label_width = ui_text_width(ui, label, 11);
-    ui_text(ui, button_x + (button_width - label_width) / 2, button_y + 6,
-            label, 11, update_action ? COLOR_UPDATE
-                                     : (reinstall_action ? COLOR_REINSTALL
-                                                         : (active ? COLOR_TEXT : COLOR_MUTED)));
+    if (update_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_UPDATE,
+                  RGBA8(255, 138, 60, 255), label, 11,
+                  pill_text_color(COLOR_UPDATE, RGBA8(255, 138, 60, 255)));
+    } else if (reinstall_action) {
+        draw_pill(ui, button_x, button_y, button_width, button_height,
+                  COLOR_REINSTALL, RGBA8(90, 230, 200, 255), label, 11,
+                  RGBA8(10, 24, 24, 255));
+    } else if (active) {
+        draw_pill(ui, button_x, button_y, button_width, button_height, COLOR_ACCENT,
+                  COLOR_ACCENT_ALT, label, 11, RGBA8(255, 255, 255, 255));
+    } else {
+        draw_pill_outline(ui, button_x, button_y, button_width, button_height,
+                          label, 11, COLOR_OUTLINE, COLOR_MUTED);
+    }
+
     touch_add(x, y, width, height, TCH_ITEM, index);
     if (active)
         touch_add(button_x, button_y, button_width, button_height,
                   TCH_ITEM_ACTION, index);
-    if (marked)
-        ui_text(ui, x + width - 14, y + 40, "*", 14, COLOR_ACCENT);
+    if (marked) {
+        ui_circle(ui, button_x - 12, y + 14, 4, COLOR_ACCENT);
+    }
 }
 
 typedef struct {
@@ -2072,28 +2923,16 @@ typedef struct {
 } ButtonTheme;
 
 static const ButtonTheme kButtonThemes[BUTTON_THEME_COUNT] = {
-    {"Light blue", 1, {RGBA8(74, 144, 184, 255)}},
-    {"Lesbian", 5, {RGBA8(213, 45, 0, 255), RGBA8(239, 118, 39, 255),
-                    RGBA8(255, 154, 86, 255), RGBA8(209, 98, 164, 255),
-                    RGBA8(181, 86, 144, 255)}},
-    {"Trans", 5, {RGBA8(91, 206, 250, 255), RGBA8(245, 169, 184, 255),
-                  RGBA8(255, 255, 255, 255), RGBA8(245, 169, 184, 255),
-                  RGBA8(91, 206, 250, 255)}},
-    {"Aromantic", 5, {RGBA8(61, 165, 66, 255), RGBA8(167, 211, 121, 255),
-                      RGBA8(255, 255, 255, 255), RGBA8(169, 169, 169, 255),
-                      RGBA8(0, 0, 0, 255)}},
-    {"Gay", 6, {RGBA8(228, 3, 3, 255), RGBA8(255, 140, 0, 255),
-                RGBA8(255, 237, 0, 255), RGBA8(0, 128, 38, 255),
-                RGBA8(0, 77, 255, 255), RGBA8(117, 7, 135, 255)}},
-    {"Bisexual", 3, {RGBA8(214, 2, 112, 255), RGBA8(155, 79, 150, 255),
-                     RGBA8(0, 56, 168, 255)}},
-    {"Pansexual", 3, {RGBA8(255, 33, 140, 255), RGBA8(255, 216, 0, 255),
-                      RGBA8(33, 177, 255, 255)}},
-    {"Nonbinary", 4, {RGBA8(255, 244, 48, 255), RGBA8(255, 255, 255, 255),
-                      RGBA8(156, 89, 209, 255), RGBA8(0, 0, 0, 255)}},
-    {"Asexual", 4, {RGBA8(0, 0, 0, 255), RGBA8(163, 163, 163, 255),
-                    RGBA8(255, 255, 255, 255), RGBA8(128, 0, 128, 255)}},
-    {"SW2 Teal", 2, {RGBA8(16, 104, 96, 255), RGBA8(45, 220, 190, 255)}},
+    {"Ocean Blue", 2, {RGBA8(74, 144, 255, 255), RGBA8(90, 210, 255, 255)}},
+    {"Sunset Glow", 3, {RGBA8(255, 120, 110, 255), RGBA8(255, 170, 90, 255), RGBA8(255, 210, 120, 255)}},
+    {"Mint Fresh", 2, {RGBA8(90, 220, 180, 255), RGBA8(120, 240, 210, 255)}},
+    {"Violet Dream", 2, {RGBA8(160, 120, 255, 255), RGBA8(220, 140, 255, 255)}},
+    {"Rose Gold", 3, {RGBA8(255, 140, 170, 255), RGBA8(255, 190, 160, 255), RGBA8(255, 220, 190, 255)}},
+    {"Neon Lime", 2, {RGBA8(170, 235, 90, 255), RGBA8(120, 220, 120, 255)}},
+    {"Ice Silver", 2, {RGBA8(200, 215, 235, 255), RGBA8(150, 175, 210, 255)}},
+    {"Fire Ember", 3, {RGBA8(255, 90, 80, 255), RGBA8(255, 150, 70, 255), RGBA8(255, 210, 90, 255)}},
+    {"Sky Breeze", 2, {RGBA8(100, 190, 255, 255), RGBA8(170, 230, 255, 255)}},
+    {"Aurora", 2, {RGBA8(112, 140, 255, 255), RGBA8(178, 124, 255, 255)}},
 };
 
 static const char* button_theme_name(int theme) {
@@ -2102,58 +2941,45 @@ static const char* button_theme_name(int theme) {
     return kButtonThemes[theme].name;
 }
 
+static u32 lighten_color(u32 color, int amount) {
+    int r = (int)(color & 0xff);
+    int g = (int)((color >> 8) & 0xff);
+    int b = (int)((color >> 16) & 0xff);
+    r += (255 - r) * amount / 100;
+    g += (255 - g) * amount / 100;
+    b += (255 - b) * amount / 100;
+    return RGBA8(r, g, b, (color >> 24) & 0xff);
+}
+
 static void draw_primary_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
     int theme = g_settings.button_theme;
     if (theme < 0 || theme >= BUTTON_THEME_COUNT)
         theme = DEFAULT_BUTTON_THEME;
     const ButtonTheme* style = &kButtonThemes[theme];
-    for (int i = 0; i < style->count; i++) {
-        const int top = y + height * i / style->count;
-        const int bottom = y + height * (i + 1) / style->count;
-        ui_rect(ui, x, top, width, bottom - top, style->colors[i]);
-    }
-    const int text_width = ui_text_width(ui, label, 15);
-    const int text_x = x + (width - text_width) / 2;
-    const int text_y = y + 13;
-    unsigned brightest = 0;
-    for (int i = 0; i < style->count; i++) {
-        const u32 c = style->colors[i];
-        const unsigned r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff;
-        const unsigned luma = 299 * r + 587 * g + 114 * b;
-        if (luma > brightest)
-            brightest = luma;
-    }
-    const u32 text_color = brightest > 170000
-                               ? RGBA8(12, 14, 18, 255)
-                               : RGBA8(255, 255, 255, 255);
-    ui_text(ui, text_x, text_y, label, 15, text_color);
+    const u32 top = style->colors[0];
+    const u32 bottom = style->count > 1 ? style->colors[style->count - 1]
+                                        : lighten_color(top, 22);
+    draw_pill(ui, x, y, width, height, top, bottom, label, 15,
+              pill_text_color(top, bottom));
 }
 
 static void draw_update_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_UPDATE_DIM);
-    ui_rect(ui, x, y, width, 4, COLOR_UPDATE);
-    ui_rect(ui, x, y + height - 3, width, 3, COLOR_UPDATE);
-    const int text_width = ui_text_width(ui, label, 15);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 15,
-            RGBA8(28, 16, 4, 255));
+    draw_pill(ui, x, y, width, height, COLOR_UPDATE, RGBA8(255, 132, 54, 255),
+              label, 15, RGBA8(32, 18, 4, 255));
 }
 
 static void draw_reinstall_button(Ui* ui, int x, int y, int width, int height,
                                   const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_REINSTALL_DIM);
-    ui_rect(ui, x, y, width, 4, COLOR_REINSTALL);
-    ui_rect(ui, x, y + height - 3, width, 3, COLOR_REINSTALL);
-    const int text_width = ui_text_width(ui, label, 15);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 15, COLOR_TEXT);
+    draw_pill(ui, x, y, width, height, COLOR_REINSTALL, RGBA8(96, 230, 200, 255),
+              label, 15, RGBA8(8, 24, 24, 255));
 }
 
 static void draw_danger_button(Ui* ui, int x, int y, int width, int height,
                                const char* label) {
-    ui_rect(ui, x, y, width, height, COLOR_RED);
-    const int text_width = ui_text_width(ui, label, 14);
-    ui_text(ui, x + (width - text_width) / 2, y + 13, label, 14, COLOR_TEXT);
+    draw_pill(ui, x, y, width, height, COLOR_RED, RGBA8(170, 44, 72, 255), label,
+              14, RGBA8(255, 240, 244, 255));
 }
 
 static bool readme_for(HbPackage* package) {
@@ -2184,15 +3010,37 @@ static bool readme_for(HbPackage* package) {
 }
 
 static void draw_shop_content(Ui* ui);
+static bool catalog_sync_active(void);
 
+static void draw_workspace(Ui* ui);
 static void draw_shop(Ui* ui) {
+    if (g_workspace_view) {draw_workspace(ui);return;}
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND,
+                     COLOR_BACKGROUND_ALT);
+    /* Soft Aurora glow for a less flat background. */
+    ui_fill_gradient(ui, UI_WIDTH - 420, -60, 460, 320, 160,
+                     RGBA8(112, 140, 255, 26), RGBA8(18, 20, 42, 0));
+    ui_fill_gradient(ui, SIDEBAR_WIDTH + 40, UI_HEIGHT - 260, 520, 280, 160,
+                     RGBA8(255, 122, 184, 14), RGBA8(10, 12, 24, 0));
     draw_shop_content(ui);
     ui_end(ui);
     icon_prefetch_ensure();
+}
+
+/// Page title shown in the header for the current filter/category.
+static const char* browse_title(void) {
+    if (g_filter == FILTER_UPDATES)
+        return "Updates";
+    if (g_filter == FILTER_INSTALLED)
+        return "Installed";
+    if (g_filter == FILTER_NOT_INSTALLED)
+        return "Available";
+    if (g_filter == FILTER_FAVORITES) return "Favorites";
+    if (g_filter == FILTER_DISCOVER) return "Discover - last 14 days";
+    return kCategoryNames[g_category];
 }
 
 typedef struct {
@@ -2202,44 +3050,582 @@ typedef struct {
 
 static void draw_footer_chips(Ui* ui) {
     static const FooterChip chips[] = {
-        {"A install", TCH_FOOTER_INSTALL},
-        {"ZR  Delete", TCH_FOOTER_DELETE},
-        {"Sync GitHub catalog", TCH_FOOTER_SYNC},
-        {"X menu", TCH_FOOTER_MENU},
-        {"Y status", TCH_FOOTER_STATUS},
-        {"L select", TCH_FOOTER_SELECT},
-        {"- view", TCH_FOOTER_VIEW},
-        {"L3 find", TCH_FOOTER_FIND},
-        {"RS ver", TCH_FOOTER_VERSIONS},
+        {"A Install", TCH_FOOTER_INSTALL},
+        {"ZR Delete", TCH_FOOTER_DELETE},
+        {"X Menu", TCH_FOOTER_MENU},
+        {"Filter", TCH_FOOTER_STATUS},
+        {"Y Mark", TCH_FOOTER_SELECT},
+        {"- View", TCH_FOOTER_VIEW},
+        {"L3 Find", TCH_FOOTER_FIND},
+        {"RS Ver", TCH_FOOTER_VERSIONS},
         {"Cat", TCH_FOOTER_CATEGORY},
-        {"Icons wait", TCH_FOOTER_ICONS},
-        {"+ update all", TCH_FOOTER_UPDATE_ALL},
-        {"B exit", TCH_FOOTER_EXIT},
+        {"Icons", TCH_FOOTER_ICONS},
+        {"R Update all", TCH_FOOTER_UPDATE_ALL},
+        {"+ Exit", TCH_FOOTER_EXIT},
     };
-    ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
+    const int bar_x = SIDEBAR_WIDTH;
+    ui_rect(ui, bar_x, 660, UI_WIDTH - bar_x, 60, COLOR_PANEL);
+    ui_fill_gradient(ui, bar_x, 660, UI_WIDTH - bar_x, 1, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+    const int text_x = bar_x + 20;
+    const int right_edge = UI_WIDTH - 24;
+    char frame[32];
+    snprintf(frame, sizeof(frame), "%.1f ms", (double)ui->last_frame_ms);
+    const int frame_width = ui_text_width(ui, frame, 11);
+    ui_text(ui, right_edge - frame_width, 668, frame, 11,
+            RGBA8(104, 116, 146, 255));
     if (g_status[0])
-        ui_text_truncated(ui, 24, 668, g_status, 13, COLOR_TEXT, UI_WIDTH - 48);
+        ui_text_truncated(ui, text_x, 668, g_status, 13, COLOR_TEXT,
+                          right_edge - frame_width - 16 - text_x);
     if (!g_icon_prefetch.complete && g_icon_prefetch.total > 0) {
         char icon_progress[48];
         snprintf(icon_progress, sizeof(icon_progress), "Icons %d/%d",
                  g_icon_prefetch.done, g_icon_prefetch.total);
-        const int progress_width = ui_text_width(ui, icon_progress, 13);
-        ui_text(ui, UI_WIDTH - 24 - progress_width, 668, icon_progress, 13,
-                COLOR_ACCENT);
+        const int progress_width = ui_text_width(ui, icon_progress, 11);
+        ui_text(ui, right_edge - frame_width - 16 - progress_width, 668,
+                icon_progress, 11, COLOR_ACCENT);
     }
-    int x = 24;
+    int x = text_x;
     const int y = 688;
     const int height = 24;
     for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
         const int width = ui_text_width(ui, chips[i].label, 11) + 16;
-        if (x + width > UI_WIDTH - 24)
+        if (x + width > right_edge)
             break;
-        ui_rect(ui, x, y, width, height, COLOR_CARD);
-        ui_rect(ui, x, y, width, 2, COLOR_ACCENT_DIM);
+        ui_rect_rounded(ui, x, y, width, height, 12,
+                        RGBA8(255, 255, 255, 12));
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                RGBA8(52, 62, 90, 170));
         ui_text(ui, x + 8, y + 6, chips[i].label, 11, COLOR_MUTED);
         touch_add(x, y, width, height, chips[i].kind, 0);
         x += width + 6;
     }
+}
+
+/* ---- USB (MTP) page ---------------------------------------------------- */
+
+static void format_byte_size(unsigned long long bytes, char* out, size_t out_size) {
+    if (!out || out_size == 0)
+        return;
+    if (bytes >= 1024ull * 1024ull * 1024ull)
+        snprintf(out, out_size, "%.2f GB", (double)bytes / 1073741824.0);
+    else if (bytes >= 1024ull * 1024ull)
+        snprintf(out, out_size, "%.1f MB", (double)bytes / 1048576.0);
+    else if (bytes >= 1024ull)
+        snprintf(out, out_size, "%.0f KB", (double)bytes / 1024.0);
+    else
+        snprintf(out, out_size, "%llu B", bytes);
+}
+
+/// Bytes moved in this USB session, including the file that is in flight.
+static unsigned long long usb_session_bytes(const MtpServerStatus* s) {
+    unsigned long long bytes = s->bytes_to_pc + s->bytes_to_switch;
+    if (s->direction != 0 && s->done != UINT64_MAX)
+        bytes += s->done;
+    return bytes;
+}
+
+static void usb_meter_reset(void) {
+    memset(&g_usb_meter, 0, sizeof(g_usb_meter));
+}
+
+/// Derives an instantaneous rate from the monotonic MTP byte counters. The
+/// sample cadence is bounded so a redraw storm cannot inflate the rate.
+static void usb_meter_sample(const MtpServerStatus* s) {
+    const uint64_t now = svcGetSystemTick();
+    const uint64_t freq = armGetSystemTickFreq();
+    const unsigned long long bytes = usb_session_bytes(s);
+    if (!g_usb_meter.last_tick || now <= g_usb_meter.last_tick ||
+        now - g_usb_meter.last_tick > freq * 3) {
+        g_usb_meter.last_tick = now;
+        g_usb_meter.last_bytes = bytes;
+        return;
+    }
+    const uint64_t elapsed = now - g_usb_meter.last_tick;
+    if (elapsed * 3 < freq) /* at most ~3 samples/s */
+        return;
+    const unsigned long long delta =
+        bytes > g_usb_meter.last_bytes ? bytes - g_usb_meter.last_bytes : 0;
+    const double seconds = (double)elapsed / (double)freq;
+    float instant = (float)((double)delta / seconds);
+    const bool busy = s->running && (s->direction != 0) &&
+                      s->state != ST_ERROR && s->state != ST_STARTING;
+    if (!busy)
+        instant = 0.0f;
+    if (!busy)
+        g_usb_meter.bps *= 0.30f; /* drops to zero ~2 s after a copy ends */
+    else
+        g_usb_meter.bps = g_usb_meter.bps * 0.45f + instant * 0.55f;
+    if (g_usb_meter.bps < 16384.0f) /* settle to a clean zero when idle */
+        g_usb_meter.bps = 0.0f;
+    g_usb_meter.history[g_usb_meter.head] = g_usb_meter.bps;
+    g_usb_meter.head = (g_usb_meter.head + 1) % USB_HISTORY_SAMPLES;
+    if (g_usb_meter.count < USB_HISTORY_SAMPLES)
+        g_usb_meter.count++;
+    if (g_usb_meter.bps > g_usb_meter.peak)
+        g_usb_meter.peak = g_usb_meter.bps;
+    g_usb_meter.last_tick = now;
+    g_usb_meter.last_bytes = bytes;
+}
+
+static void ensure_transfer_server(void) {
+    if (!g_transfer_enabled || g_transfer_server || mtp_server_running() || catalog_sync_active())
+        return;
+    char terr[128] = {0};
+    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
+        set_status("Transfer port ready: 7777");
+    else
+        set_status("Transfer server: %s", terr);
+}
+
+static void toggle_transfer_server(void) {
+    if (mtp_server_running()) {
+        set_status("Stop TurboLink USB before starting Wi-Fi 7777.");
+        return;
+    }
+    if (!g_network_ready) { set_status("Network unavailable. USB is independent."); return; }
+    if (g_transfer_server) {
+        transfer_server_stop(g_transfer_server);
+        g_transfer_server = NULL;
+        g_transfer_enabled = false;
+        set_status("Transfer server stopped.");
+        log_event("Wi-Fi transfer server stopped by user");
+    } else {
+        if (catalog_sync_active()) {set_status("Wait for catalog sync before starting Wi-Fi.");return;}
+        char terr[128] = {0};
+        g_transfer_enabled = true;
+        if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0) {
+            set_status("Transfer server started on port 7777.");
+            log_event("Wi-Fi transfer server started on port 7777");
+        } else {
+            g_transfer_enabled = false;
+            set_status("Transfer server failed: %s", terr);
+        }
+    }
+}
+
+static void open_transfer_panel(int tab) {
+    g_show_transfer_panel = true;
+    g_transfer_tab = tab ? 1 : 0;
+    g_transfer_scroll = 0x3fffffff; /* newest transfer stays in view */
+    usb_meter_reset();
+    if (g_transfer_tab == 0)
+        ensure_transfer_server();
+    if (g_transfer_tab == 1)
+        set_status("USB panel. Y starts device mode. B closes, + exits.");
+    else
+        set_status("Wi-Fi 7777: enable on a trusted LAN only. B closes.");
+}
+
+/// Starts/stops the vendored OunceMTP worker. The panel calls this from the
+/// UI thread only; mtp_server_stop() joins the worker before returning.
+static void toggle_usb_mode(void) {
+    if (mtp_server_running()) {
+        usb_meter_reset();
+        mtp_server_stop();
+        if (g_wifi_paused_for_usb) {
+            g_wifi_paused_for_usb = false;
+            ensure_transfer_server();
+            set_status("USB stopped. Wi-Fi 7777 is available again.");
+        } else {
+            set_status("USB transfer stopped.");
+        }
+    } else {
+        if (catalog_sync_active()) {set_status("Wait for catalog sync before starting USB.");return;}
+        /* The reference USB app runs with no HTTP server at all. Pausing :7777
+         * hands the whole CPU and the SD queue to the MTP worker, then it is
+         * restored as soon as USB mode stops. */
+        if (g_transfer_server && g_transfer_enabled) {
+            transfer_server_stop(g_transfer_server);
+            g_transfer_server = NULL;
+            g_wifi_paused_for_usb = true;
+        }
+        char usb_error[160] = "";
+        if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
+            if (g_wifi_paused_for_usb) {
+                g_wifi_paused_for_usb = false;
+                ensure_transfer_server();
+            }
+            set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
+        } else {
+            usb_meter_reset();
+            set_status(g_wifi_paused_for_usb
+                           ? "USB mode on, Wi-Fi paused. Plug the bottom USB-C port into the PC."
+                           : "USB mode on. Connect the bottom USB-C port to your PC.");
+        }
+    }
+    mtp_server_get_status(&g_mtp_status);
+}
+
+/// Two tabs shared by both transfer views. 0 = Wi-Fi, 1 = USB.
+static void draw_transfer_tabs(Ui* ui, int x, int y, int active) {
+    static const struct {
+        const char* label;
+        int width;
+        TouchKind kind;
+    } tabs[2] = {
+        {"Wi-Fi  7777", 160, TCH_TRANSFER_TAB_NET},
+        {"TurboLink USB", 160, TCH_TRANSFER_TAB_USB},
+    };
+    const int height = 32;
+    int tx = x;
+    for (int i = 0; i < 2; i++) {
+        const bool on = active == i;
+        const bool usb = i == 1;
+        if (on) {
+            if (usb)
+                ui_fill_gradient(ui, tx, y, tabs[i].width, height, 10,
+                                 RGBA8(52, 176, 196, 255), RGBA8(76, 116, 240, 255));
+            else
+                ui_fill_gradient(ui, tx, y, tabs[i].width, height, 10,
+                                 COLOR_ACCENT, COLOR_ACCENT_ALT);
+            ui_rect_rounded_outline(ui, tx, y, tabs[i].width, height, 10, 1,
+                                    RGBA8(255, 255, 255, 90));
+        } else {
+            ui_rect_rounded(ui, tx, y, tabs[i].width, height, 10,
+                            RGBA8(255, 255, 255, 12));
+            ui_rect_rounded_outline(ui, tx, y, tabs[i].width, height, 10, 1,
+                                    RGBA8(132, 162, 226, 60));
+        }
+        const int label_w = ui_text_width(ui, tabs[i].label, 12);
+        ui_text(ui, tx + (tabs[i].width - label_w) / 2, y + 9, tabs[i].label, 12,
+                on ? RGBA8(255, 255, 255, 255) : COLOR_MUTED);
+        if (usb && mtp_server_running())
+            ui_circle(ui, tx + tabs[i].width - 13, y + 16, 3, COLOR_GREEN);
+        touch_add(tx, y, tabs[i].width, height, tabs[i].kind, 0);
+        tx += tabs[i].width + 8;
+    }
+}
+
+/// Contextual footer for the transfer panel: the shop's install/delete chips
+/// do not apply while the panel owns the input.
+static void draw_transfer_footer(Ui* ui) {
+    if (!ui)
+        return;
+    const int bar_x = SIDEBAR_WIDTH;
+    ui_rect(ui, bar_x, 660, UI_WIDTH - bar_x, 60, COLOR_PANEL);
+    ui_fill_gradient(ui, bar_x, 660, UI_WIDTH - bar_x, 1, 0,
+                     RGBA8(52, 62, 90, 255), RGBA8(30, 36, 56, 255));
+    const int text_x = bar_x + 20;
+    const int right_edge = UI_WIDTH - 24;
+    char frame[32];
+    snprintf(frame, sizeof(frame), "%.1f ms", (double)ui->last_frame_ms);
+    const int frame_width = ui_text_width(ui, frame, 11);
+    ui_text(ui, right_edge - frame_width, 668, frame, 11,
+            RGBA8(104, 116, 146, 255));
+    if (g_status[0])
+        ui_text_truncated(ui, text_x, 668, g_status, 13, COLOR_TEXT,
+                          right_edge - frame_width - 16 - text_x);
+    struct {
+        const char* label;
+        TouchKind kind;
+    } chips[7];
+    chips[0].label = "ZL/ZR Tabs";
+    chips[0].kind = TCH_NONE;
+    chips[1].label = g_transfer_tab == 1 ? "A Start/stop" : "A Refresh";
+    chips[1].kind = TCH_NONE;
+    chips[2].label = "Y USB on/off";
+    chips[2].kind = TCH_USB_TOGGLE;
+    chips[3].label = "X Wi-Fi on/off";
+    chips[3].kind = TCH_WIFI_TOGGLE;
+    chips[4].label = "B Close";
+    chips[4].kind = TCH_TRANSFER_CLOSE;
+    chips[5].label = "- Lock screen";
+    chips[5].kind = TCH_SCREEN_OFF;
+    chips[6].label = "+ Exit";
+    chips[6].kind = TCH_NONE;
+    int x = text_x;
+    const int y = 688;
+    const int height = 24;
+    for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
+        const int width = ui_text_width(ui, chips[i].label, 11) + 16;
+        if (x + width > right_edge)
+            break;
+        ui_rect_rounded(ui, x, y, width, height, 12,
+                        RGBA8(255, 255, 255, 12));
+        ui_rect_rounded_outline(ui, x, y, width, height, 12, 1,
+                                RGBA8(52, 62, 90, 170));
+        ui_text(ui, x + 8, y + 6, chips[i].label, 11, COLOR_MUTED);
+        if (chips[i].kind != TCH_NONE)
+            touch_add(x, y, width, height, chips[i].kind, 0);
+        x += width + 6;
+    }
+}
+
+/// USB tab: link state, session totals, live transfer, throughput and a short
+/// how-to. All values come from mtp_server_get_status()); nothing is guessed.
+static void draw_usb_tab(Ui* ui, int x, int y, int width) {
+    if (!ui)
+        return;
+    const MtpServerStatus* s = &g_mtp_status;
+    const int gap = 12;
+    const int left_w = width * 50 / 100;
+    const int right_w = width - left_w - gap;
+
+    const char* label;
+    const char* hint;
+    u32 accent;
+    if (!s->running) {
+        label = "USB transfer off";
+        hint = "Start native MTP; no PC helper required.";
+        accent = COLOR_MUTED;
+    } else {
+        switch (s->state) {
+            case ST_STARTING:
+                label = "Starting USB device mode";
+                hint = "Preparing the USB stack. This takes a second.";
+                accent = COLOR_UPDATE;
+                break;
+            case ST_WAITING_CABLE:
+                label = "Waiting for the PC";
+                hint = "Connect the bottom USB-C port to your computer.";
+                accent = COLOR_UPDATE;
+                break;
+            case ST_CONNECTED:
+                label = "Connected";
+                hint = "Your PC can open the SD card now.";
+                accent = COLOR_GREEN;
+                break;
+            case ST_SESSION:
+                label = "Connected - idle";
+                hint = "Browse All NRO Store from your PC file manager.";
+                accent = COLOR_GREEN;
+                break;
+            case ST_TRANSFER:
+                label = "Transferring";
+                hint = "Keep the console awake until the copy finishes.";
+                accent = COLOR_ACCENT;
+                break;
+            case ST_ERROR:
+                label = "USB unavailable";
+                hint = "The console refused device mode.";
+                accent = COLOR_RED;
+                break;
+            default:
+                label = "USB on";
+                hint = "Waiting for a transfer.";
+                accent = COLOR_REINSTALL;
+                break;
+        }
+    }
+
+    /* Link + state card */
+    draw_panel_surface(ui, x, y, left_w, 104, 14, RGBA8(30, 38, 68, 255));
+    ui_circle(ui, x + 24, y + 30, 9, (accent & 0x00ffffffu) | (64u << 24));
+    ui_circle(ui, x + 24, y + 30, 5, accent);
+    ui_text(ui, x + 42, y + 16, label, 17, COLOR_TEXT);
+    char link[128];
+    if (!s->running)
+        snprintf(link, sizeof(link), "Native MTP - Windows Explorer");
+    else if (s->link_mps >= 1024)
+        snprintf(link, sizeof(link), "%s - negotiated class",
+                 mtp_server_link_label(s->link_mps));
+    else if (s->link_mps >= 512)
+        snprintf(link, sizeof(link), "%s link · 480 Mbps",
+                 mtp_server_link_label(s->link_mps));
+    else
+        snprintf(link, sizeof(link), "No USB link yet - check the cable");
+    ui_text(ui, x + 16, y + 46, link, 11,
+            s->link_mps ? COLOR_REINSTALL : COLOR_MUTED);
+    const int btn_w = 138;
+    const int btn_h = 34;
+    const int btn_x = x + left_w - btn_w - 16;
+    const int wifi_btn_x = btn_x - btn_w - 10;
+    const int btn_y = y + 58;
+    const int hint_w = wifi_btn_x - x - 24;
+    ui_text_truncated(ui, x + 16, y + 68, s->error[0] ? s->error : hint, 10,
+                      s->error[0] ? COLOR_RED : COLOR_MUTED, hint_w > 40 ? hint_w : 40);
+    if (s->running)
+        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
+                  RGBA8(76, 26, 40, 255), "Y  Stop USB", 12, COLOR_TEXT);
+    else
+        draw_pill(ui, btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
+                  "Y  Start USB", 12, RGBA8(255, 255, 255, 255));
+    touch_add(btn_x, btn_y, btn_w, btn_h, TCH_USB_TOGGLE, 0);
+    /* Wi-Fi toggle remains available; USB and Wi-Fi are mutually exclusive. */
+    if (wifi_btn_x >= x + 8) {
+        if (g_transfer_server)
+            draw_pill(ui, wifi_btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
+                      RGBA8(76, 26, 40, 255), "Stop Wi-Fi", 12, COLOR_TEXT);
+        else
+            draw_pill(ui, wifi_btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
+                      "Start Wi-Fi", 12, RGBA8(255, 255, 255, 255));
+        touch_add(wifi_btn_x, btn_y, btn_w, btn_h, TCH_WIFI_TOGGLE, 0);
+    }
+
+    /* Session totals */
+    const int sx = x + left_w + gap;
+    draw_panel_surface(ui, sx, y, right_w, 104, 14, RGBA8(24, 31, 56, 255));
+    ui_text(ui, sx + 18, y + 12, "THIS SESSION", 9, RGBA8(124, 138, 172, 255));
+    const int half = (right_w - 52) / 2;
+    char value[48];
+    format_byte_size(s->bytes_to_pc, value, sizeof(value));
+    ui_text(ui, sx + 18, y + 30, "To PC", 10, COLOR_MUTED);
+    ui_text(ui, sx + 18, y + 46, value, 20, COLOR_TEXT);
+    snprintf(value, sizeof(value), "%u file%s", s->files_to_pc,
+             s->files_to_pc == 1 ? "" : "s");
+    ui_text(ui, sx + 18, y + 78, value, 10, RGBA8(140, 152, 182, 255));
+    ui_rect(ui, sx + 18 + half + 10, y + 28, 1, 64, RGBA8(132, 162, 226, 60));
+    format_byte_size(s->bytes_to_switch, value, sizeof(value));
+    ui_text(ui, sx + 18 + half + 22, y + 30, "To Switch", 10, COLOR_MUTED);
+    ui_text(ui, sx + 18 + half + 22, y + 46, value, 20, COLOR_TEXT);
+    snprintf(value, sizeof(value), "%u file%s", s->files_to_switch,
+             s->files_to_switch == 1 ? "" : "s");
+    ui_text(ui, sx + 18 + half + 22, y + 78, value, 10,
+            RGBA8(140, 152, 182, 255));
+
+    /* Current transfer */
+    const int cy = y + 104 + gap;
+    draw_panel_surface(ui, x, cy, width, 100, 14, RGBA8(24, 31, 56, 255));
+    ui_text(ui, x + 18, cy + 12, "CURRENT TRANSFER", 9,
+            RGBA8(124, 138, 172, 255));
+    const float speed = g_usb_meter.bps;
+    const bool moving = s->running && s->direction != 0 &&
+                        s->state != ST_ERROR && s->state != ST_STARTING;
+    if (moving) {
+        const char* dir = s->direction == 1 ? "SD -> PC"
+                          : s->direction == 2 ? "PC -> SD" : "COPY";
+        const u32 dir_color = s->direction == 2 ? COLOR_GREEN : COLOR_REINSTALL;
+        const int badge_w = ui_text_width(ui, dir, 10) + 16;
+        ui_rect_rounded(ui, x + 18, cy + 28, badge_w, 20, 6,
+                        RGBA8(48, 56, 84, 220));
+        ui_text(ui, x + 26, cy + 32, dir, 10, dir_color);
+
+        char speed_text[64];
+        snprintf(speed_text, sizeof(speed_text), "%.1f MB/s",
+                 (double)speed / 1048576.0);
+        const int speed_w = ui_text_width(ui, speed_text, 16);
+        ui_text(ui, x + width - 18 - speed_w, cy + 8, speed_text, 16,
+                speed > 0.0f ? COLOR_GREEN : COLOR_MUTED);
+
+        ui_text_truncated(ui, x + 30 + badge_w, cy + 30,
+                          s->name[0] ? s->name : "(file)", 13, COLOR_TEXT,
+                          width - 60 - badge_w - 150);
+
+        ui_rect_rounded(ui, x + 18, cy + 56, width - 36, 12, 6,
+                        RGBA8(255, 255, 255, 16));
+        float frac = 0.0f;
+        if (s->total > 0 && s->total != UINT64_MAX)
+            frac = (float)((double)s->done / (double)s->total);
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        const int fill = (int)((float)(width - 36) * frac);
+        if (fill >= 2)
+            ui_fill_gradient(ui, x + 18, cy + 56, fill, 12, 6, dir_color,
+                             COLOR_ACCENT_ALT);
+        char stats[192];
+        if (s->total > 0 && s->total != UINT64_MAX) {
+            snprintf(stats, sizeof(stats), "%.1f / %.1f MB  ·  %.0f%%",
+                     (double)s->done / 1048576.0,
+                     (double)s->total / 1048576.0, (double)frac * 100.0);
+        } else {
+            snprintf(stats, sizeof(stats), "%.1f MB copied",
+                     (double)s->done / 1048576.0);
+        }
+        ui_text(ui, x + 18, cy + 74, stats, 10, COLOR_MUTED);
+        if (speed > 65536.0f && s->total > s->done && s->total != UINT64_MAX) {
+            const unsigned long long eta =
+                (unsigned long long)((double)(s->total - s->done) /
+                                     (double)speed);
+            char eta_text[64];
+            snprintf(eta_text, sizeof(eta_text), "~%llu:%02llu left",
+                     eta / 60, eta % 60);
+            const int eta_w = ui_text_width(ui, eta_text, 10);
+            ui_text(ui, x + width - 18 - eta_w, cy + 74, eta_text, 10,
+                    COLOR_GREEN);
+        }
+    } else {
+        ui_text(ui, x + 18, cy + 32, "No file in progress", 16, COLOR_TEXT);
+        ui_text_truncated(ui, x + 18, cy + 58,
+                          s->running
+                              ? "Copy files in Explorer or Finder; they land on the SD card."
+                              : "Start USB mode to mount the SD card on your PC.",
+                          11, COLOR_MUTED, width - 36);
+        ui_rect_rounded(ui, x + 18, cy + 78, width - 36, 10, 5,
+                        RGBA8(255, 255, 255, 12));
+    }
+
+    /* Throughput + how-to */
+    const int card_y = cy + 100 + gap;
+    const int graph_h = 164;
+    const int graph_w = width * 57 / 100;
+    const int guide_w = width - graph_w - gap;
+    draw_panel_surface(ui, x, card_y, graph_w, graph_h, 14,
+                       RGBA8(20, 27, 48, 255));
+    ui_text(ui, x + 18, card_y + 12, "USB THROUGHPUT", 9,
+            RGBA8(124, 138, 172, 255));
+    {
+        char sp[48];
+        snprintf(sp, sizeof(sp), "%.1f MB/s",
+                 (double)g_usb_meter.bps / 1048576.0);
+        const int spw = ui_text_width(ui, sp, 14);
+        ui_text(ui, x + graph_w - 18 - spw, card_y + 8, sp, 14,
+                g_usb_meter.bps > 65536.0f ? COLOR_GREEN : COLOR_MUTED);
+    }
+    {
+        const int gx = x + 18;
+        const int gy = card_y + 32;
+        const int gw = graph_w - 36;
+        const int gh = 96;
+        ui_rect_rounded(ui, gx, gy, gw, gh, 8, RGBA8(10, 14, 26, 150));
+        for (int line = 1; line <= 3; line++)
+            ui_rect(ui, gx, gy + gh * line / 4, gw, 1,
+                    RGBA8(132, 162, 226, 22));
+        const int slot_w = gw / USB_HISTORY_SAMPLES;
+        float scale = g_usb_meter.peak;
+        if (scale < 1048576.0f)
+            scale = 1048576.0f;
+        const int start = (g_usb_meter.head + USB_HISTORY_SAMPLES -
+                           g_usb_meter.count) % USB_HISTORY_SAMPLES;
+        for (int i = 0; i < g_usb_meter.count; i++) {
+            const float v =
+                g_usb_meter.history[(start + i) % USB_HISTORY_SAMPLES];
+            int bh = (int)(v / scale * (float)(gh - 10));
+            if (bh < 1 && v > 0.0f)
+                bh = 1;
+            if (bh <= 0)
+                continue;
+            int bx = gx + i * slot_w + 1;
+            int bw = slot_w - 2;
+            if (bw < 1)
+                bw = 1;
+            ui_fill_gradient(ui, bx, gy + gh - 5 - bh, bw, bh,
+                             bw > 2 ? 1 : 0, RGBA8(120, 200, 255, 235),
+                             RGBA8(72, 120, 240, 235));
+        }
+        ui_rect(ui, gx, gy + gh - 4, gw, 1, RGBA8(132, 162, 226, 60));
+        char peak_text[64];
+        snprintf(peak_text, sizeof(peak_text), "peak %.1f MB/s",
+                 (double)g_usb_meter.peak / 1048576.0);
+        ui_text(ui, x + 18, card_y + 134, peak_text, 9,
+                RGBA8(140, 152, 182, 255));
+    }
+
+    const int hx = x + graph_w + gap;
+    draw_panel_surface(ui, hx, card_y, guide_w, graph_h, 14,
+                       RGBA8(28, 35, 62, 255));
+    ui_text(ui, hx + 16, card_y + 12, "HOW TO TRANSFER", 9,
+            RGBA8(124, 138, 172, 255));
+    {
+        static const char* const steps[] = {
+            "1  Connect the bottom USB-C port to your PC.",
+            "2  Press Y to start USB device mode.",
+            "3  Open All NRO Store in Explorer or OpenMTP.",
+            "4  Copy files - the SD card is writable.",
+        };
+        int ly = card_y + 34;
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            ui_text_truncated(ui, hx + 16, ly, steps[i], 11, COLOR_MUTED,
+                              guide_w - 32);
+            ly += 22;
+        }
+        ui_text_truncated(ui, hx + 16, card_y + 132,
+                          "Windows Explorer · macOS OpenMTP · Linux gvfs", 9,
+                          RGBA8(138, 180, 255, 220), guide_w - 32);
+    }
+    ui_text(ui, x, card_y + graph_h + 14,
+            "ZL/ZR or Left/Right switches tab  ·  Y starts or stops USB  ·  - locks the screen  ·  B closes this panel",
+            10, RGBA8(120, 134, 168, 255));
 }
 
 static void draw_shop_content(Ui* ui) {
@@ -2248,8 +3634,7 @@ static void draw_shop_content(Ui* ui) {
     touch_targets_clear();
     const int visible = visible_count();
     HbPackage* selected = visible ? visible_package(g_selected) : NULL;
-    if (selected)
-        readme_for(selected);
+    /* README is loaded lazily; never block navigation/draw on SD I/O. */
     const int page_size = view_page_size();
     const int first = g_scroll_page * page_size;
     icon_publish_targets(first, page_size, visible);
@@ -2261,55 +3646,355 @@ static void draw_shop_content(Ui* ui) {
                 icon_for(package);
         }
     }
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "SW2 Store", 24, COLOR_TEXT);
-    ui_text(ui, 24 + ui_text_width(ui, "SW2 Store", 24) + 10, 27,
-            "Community catalog · auto-sync", 9, COLOR_MUTED);
-    touch_add(24, 6, 330, 44, TCH_FOOTER_STATUS, 0);
-    char filter_label[192];
-    snprintf(filter_label, sizeof(filter_label), "%d / %d · %s · %s · %s",
-             visible, g_manifest.count, kCategoryNames[g_category],
-             filter_name(), sort_name());
-    const int filter_width = ui_text_width(ui, filter_label, 13);
-    int filter_x = UI_WIDTH - 32 - filter_width;
-    if (filter_x < 360)
-        filter_x = 360;
-    ui_text_truncated(ui, filter_x, 25, filter_label, 13, COLOR_ACCENT,
-                      UI_WIDTH - 24 - filter_x);
-    touch_add(filter_x, 14, UI_WIDTH - 24 - filter_x, 34, TCH_FOOTER_STATUS, 0);
-    if (g_search[0]) {
-        char search_label[192];
-        snprintf(search_label, sizeof(search_label), "Search: %s", g_search);
-        const int min_search_x = 300;
-        const int available = filter_x - 16 - min_search_x;
-        if (available >= 40) {
-            int search_width = ui_text_width(ui, search_label, 13);
-            if (search_width > available)
-                search_width = available;
-            ui_text_truncated(ui, filter_x - 16 - search_width, 25, search_label,
-                              13, COLOR_TEXT, search_width);
-            touch_add(filter_x - 16 - search_width, 14, search_width, 34,
-                      TCH_FOOTER_FIND, 0);
-        }
+    draw_sidebar(ui);
+    ui_fill_gradient(ui, SIDEBAR_WIDTH, 0, UI_WIDTH - SIDEBAR_WIDTH, CONTENT_TOP, 0,
+                     RGBA8(21, 25, 46, 255), COLOR_BACKGROUND);
+    const int header_x = CONTENT_X + 20;
+    ui_text(ui, header_x, 22, browse_title(), 30, COLOR_TEXT);
+    ui_fill_gradient(ui, header_x, 70, 46, 4, 2, COLOR_ACCENT, COLOR_ACCENT_ALT);
+
+    {
+        char subtitle[192];
+        snprintf(subtitle, sizeof(subtitle), "%d apps · %s · %s", visible,
+                 filter_name(), sort_name());
+        ui_text_truncated(ui, header_x, 86, subtitle, 12, COLOR_MUTED, 360);
     }
 
-    draw_category_tabs(ui);
+    if (!g_show_transfer_panel) {
+        const int right = CONTENT_X + CONTENT_VIEW_WIDTH;
+        const int sync_width = 120;
+        const int search_width = 172;
+        const int usb_width = 94;
+        const int sync_x = right - sync_width;
+        const int search_x = sync_x - 10 - search_width;
+        const int usb_x = search_x - 10 - usb_width;
+        const bool sync_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SYNC;
+        const bool search_focused = g_sidebar_focus && g_sidebar_selected == SIDEBAR_NAV_SEARCH;
+        draw_pill(ui, sync_x, 38, sync_width, 40,
+                  sync_focused ? lighten_color(COLOR_ACCENT, 20) : COLOR_ACCENT,
+                  sync_focused ? lighten_color(COLOR_ACCENT_ALT, 20) : COLOR_ACCENT_ALT,
+                  "Transfer", 13, RGBA8(255, 255, 255, 255));
+        if (sync_focused)
+            ui_rect_rounded_outline(ui, sync_x - 2, 36, sync_width + 4, 44, 22, 2, COLOR_TEXT);
+        touch_add(sync_x, 38, sync_width, 40, TCH_TRANSFER_TOGGLE, 0);
+
+        /* USB shortcut: opens the transfer panel on the USB (MTP) tab. */
+        {
+            const bool usb_on = mtp_server_running();
+            draw_pill_outline(ui, usb_x, 38, usb_width, 40, "USB", 13,
+                              usb_on ? COLOR_GREEN : COLOR_OUTLINE,
+                              usb_on ? COLOR_TEXT : COLOR_MUTED);
+            ui_circle(ui, usb_x + usb_width - 15, 50, 3,
+                      usb_on ? COLOR_GREEN : RGBA8(96, 108, 140, 255));
+            touch_add(usb_x, 38, usb_width, 40, TCH_TRANSFER_TAB_USB, 0);
+        }
+
+        char search_label[96];
+        if (g_search[0])
+            snprintf(search_label, sizeof(search_label), "Search: %.56s", g_search);
+        else
+            snprintf(search_label, sizeof(search_label), "Search");
+        draw_pill_outline(ui, search_x, 38, search_width, 40, search_label, 12,
+                          search_focused ? COLOR_ACCENT : COLOR_OUTLINE,
+                          (g_search[0] || search_focused) ? COLOR_TEXT : COLOR_MUTED);
+        if (search_focused)
+            ui_rect_rounded_outline(ui, search_x - 2, 36, search_width + 4, 44, 22, 2, COLOR_ACCENT);
+        touch_add(search_x, 38, search_width, 40, TCH_FOOTER_FIND, 0);
+    }
+
+    if (g_show_transfer_panel) {
+        /* Transfer panel: flat surface with Wi-Fi and USB tabs. */
+        const int panel_x = CONTENT_X + 8;
+        const int panel_y = CONTENT_TOP - 6;
+        const int panel_w = (UI_WIDTH - 18) - panel_x;
+        const int panel_h = CONTENT_HEIGHT + 8;
+        mtp_server_get_status(&g_mtp_status);
+        usb_meter_sample(&g_mtp_status);
+        draw_panel_surface(ui, panel_x, panel_y, panel_w, panel_h, 16,
+                           RGBA8(24, 28, 46, 255));
+
+        const int px = panel_x + 20;
+        const int py = panel_y + 14;
+        ui_text(ui, px, py, "Connection Manager", 22, COLOR_TEXT);
+        ui_text(ui, px + 230, py + 9,
+                "v" APP_VERSION "  ·  ZL/ZR switches tab  ·  B closes  ·  + exits",
+                11, COLOR_MUTED);
+
+        const int tab_y = py + 34;
+        draw_transfer_tabs(ui, px, tab_y, g_transfer_tab);
+
+        TransferServerStatus st;
+        memset(&st, 0, sizeof(st));
+        uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
+        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip)
+            snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+        if (g_transfer_server) transfer_server_get_status(g_transfer_server, &st);
+
+        char line[320];
+        const int urly = tab_y + 1;
+        if (g_transfer_tab == 0) {
+            /* URL + status pill, right-aligned on the tab row. */
+            snprintf(line, sizeof(line), "http://%s:%u%s%s", ipbuf,
+                     g_transfer_server ? (unsigned)st.port : 7777u,
+                     g_transfer_server ? "  Code: " : "", st.pair_code);
+            int urlw = ui_text_width(ui, line, 13) + 24;
+            if (urlw < 220) urlw = 220;
+            const int stw = 62;
+            int urlx = panel_x + panel_w - 20 - stw - 8 - urlw;
+            ui_rect_rounded(ui, urlx, urly, urlw, 30, 9, RGBA8(36, 44, 72, 210));
+            ui_rect_rounded_outline(ui, urlx, urly, urlw, 30, 9, 1,
+                                    RGBA8(90, 110, 170, 160));
+            ui_text(ui, urlx + 12, urly + 7, line, 13,
+                    RGBA8(138, 180, 255, 255));
+            ui_rect_rounded(ui, urlx + urlw + 8, urly + 1, stw, 28, 14,
+                            RGBA8(34, 50, 44, 230));
+            ui_text(ui, urlx + urlw + 22, urly + 7,
+                    g_transfer_server ? "OPEN" : "OFF", 12,
+                    g_transfer_server ? COLOR_GREEN : COLOR_RED);
+        } else {
+            /* Link badge mirrors the MTP snapshot; no invented capabilities. */
+            const bool usb_on = g_mtp_status.running;
+            const int badge_w = 210;
+            const int badge_x = panel_x + panel_w - 20 - badge_w;
+            ui_rect_rounded(ui, badge_x, urly, badge_w, 30, 9,
+                            usb_on ? RGBA8(30, 54, 48, 220)
+                                   : RGBA8(36, 44, 72, 200));
+            ui_rect_rounded_outline(ui, badge_x, urly, badge_w, 30, 9, 1,
+                                    usb_on ? RGBA8(86, 222, 168, 140)
+                                           : RGBA8(90, 110, 170, 140));
+            char badge[96];
+            snprintf(badge, sizeof(badge), "%s%s",
+                     g_mtp_status.link_mps
+                         ? mtp_server_link_label(g_mtp_status.link_mps)
+                         : (usb_on ? "Waiting" : "No link"),
+                     g_mtp_status.configured ? " · connected" : "");
+            ui_text(ui, badge_x + 14, urly + 7, badge, 12,
+                    usb_on ? COLOR_GREEN : COLOR_MUTED);
+        }
+
+        const int content_y = tab_y + 32 + 12;
+        if (g_transfer_tab == 0) {
+            /* Speed panel, same design as SW2Transfer: total speed on the left,
+             * stacked upload/download bars on the right, peak label over them. */
+            const u32 G_UP = RGBA8(0x4f, 0xa3, 0xff, 255);   /* upload: blue */
+            const u32 G_DOWN = RGBA8(0x5b, 0xd1, 0x7a, 255); /* download: green */
+            const u32 G_BG = RGBA8(0x12, 0x15, 0x1c, 255);
+            int graph_x = px;
+            int graph_y = content_y;
+            int graph_w = panel_w - 40;
+            int graph_h = 100;
+            draw_panel_surface(ui, graph_x, graph_y, graph_w, graph_h, 14,
+                               RGBA8(27, 31, 44, 255));
+
+            /* left column: total, upload, download, connection count. */
+            ui_text(ui, graph_x + 24, graph_y + 8, "Total", 10, COLOR_MUTED);
+            snprintf(line, sizeof(line), "%.1f MB/s", (double)st.speed_bps / 1048576.0);
+            ui_text(ui, graph_x + 24, graph_y + 20, line, 24, COLOR_TEXT);
+            unsigned int curd = (st.hist_count > 0) ? st.hist_down[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+            unsigned int curu = (st.hist_count > 0) ? st.hist_up[st.hist_count < TS_HIST ? st.hist_count-1 : TS_HIST-1] : 0;
+            /* hist_* is stored in KB/s by the server. */
+            snprintf(line, sizeof(line), "Upload  %.1f MB/s", (double)curu / 1024.0);
+            ui_text(ui, graph_x + 24, graph_y + 52, line, 12, G_UP);
+            snprintf(line, sizeof(line), "Download  %.1f MB/s", (double)curd / 1024.0);
+            ui_text(ui, graph_x + 24, graph_y + 68, line, 12, G_DOWN);
+            snprintf(line, sizeof(line), "%d connection%s", st.active_transfers, st.active_transfers == 1 ? "" : "s");
+            ui_text(ui, graph_x + 24, graph_y + 84, line, 10, COLOR_MUTED);
+
+        /* bars: download at the bottom, upload stacked on top (1 sample/s) */
+        int bars_x = graph_x + 300, bars_y = graph_y + 10;
+        int bars_w = graph_w - 300 - 24, bars_h = graph_h - 22;
+        ui_rect_rounded(ui, bars_x, bars_y, bars_w, bars_h, 8, G_BG);
+        unsigned int peak = 5u * 1024u; /* KB/s: at least 5 MB/s so flat bars stay small */
+        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
+            unsigned int v = st.hist_down[i] + st.hist_up[i];
+            if (v > peak) peak = v;
+        }
+        int slot_w = bars_w / TS_HIST;
+        if (slot_w < 3) slot_w = 3;
+        int first_slot = TS_HIST - (st.hist_count < TS_HIST ? st.hist_count : TS_HIST);
+        bool anybars = false;
+        for (int i = 0; i < st.hist_count && i < TS_HIST; i++) {
+            int sx = bars_x + (first_slot + i) * slot_w + 1;
+            int hd = (int)((unsigned long long)st.hist_down[i] * (unsigned)(bars_h - 8) / peak);
+            int hu = (int)((unsigned long long)st.hist_up[i] * (unsigned)(bars_h - 8) / peak);
+            if (hd > 1) ui_rect(ui, sx, bars_y + bars_h - 4 - hd, slot_w - 1, hd, G_DOWN);
+            if (hu > 1) ui_rect(ui, sx, bars_y + bars_h - 4 - hd - hu, slot_w - 1, hu, G_UP);
+            if (hd > 1 || hu > 1) anybars = true;
+        }
+        /* peak label over the bars, on a dark backing so it stays readable */
+        char plabel[96];
+        if (anybars)
+            snprintf(plabel, sizeof(plabel), "peak %.1f MB/s  (%d s)",
+                     (double)peak / 1024.0, TS_HIST);
+        else
+            snprintf(plabel, sizeof(plabel), "The graph moves while files are transferring");
+        int pw = ui_text_width(ui, plabel, 10) + 14;
+        ui_rect_rounded(ui, bars_x + 8, bars_y + 6, pw, 20, 5, RGBA8(17, 19, 23, 220));
+        ui_text(ui, bars_x + 15, bars_y + 9, plabel, 10, COLOR_MUTED);
+
+        /* Transfers section (acts as live list + history/log) */
+        int ly = graph_y + graph_h + 10;
+        int title_y = ly;
+        ui_text(ui, px, ly, "Transfers / Log", 16, COLOR_TEXT);
+        ui_text(ui, px + 150, ly + 3, "(uploads + downloads)", 10, COLOR_MUTED);
+        ly += 24;
+        ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 24, 6, RGBA8(40,46,70,255));
+        ui_text(ui, px + 6, ly + 6, "File", 10, COLOR_MUTED);
+        int col_prog = px + (panel_w * 46 / 100);
+        int col_speed = px + (panel_w * 72 / 100);
+        ui_text(ui, col_prog, ly + 6, "Progress", 10, COLOR_MUTED);
+        ui_text(ui, col_speed + 10, ly + 6, "Speed / Time left", 10, COLOR_MUTED);
+        ly += 30;
+
+        int row_h = 40;
+        int max_rows = (panel_y + panel_h - ly - 10) / row_h;
+        if (max_rows < 1) max_rows = 1;
+        int tstart = g_transfer_scroll;
+        if (tstart > st.job_count - max_rows) tstart = st.job_count - max_rows;
+        if (tstart < 0) tstart = 0;
+        g_transfer_scroll = tstart; /* keep the view inside the list */
+
+        /* Scroll hint (only when there is something to scroll). */
+        if (st.job_count > max_rows) {
+            int shown_end = tstart + max_rows;
+            if (shown_end > st.job_count) shown_end = st.job_count;
+            snprintf(line, sizeof(line), "UP/DOWN or left stick: scroll   %d-%d of %d",
+                     tstart + 1, shown_end, st.job_count);
+            ui_text(ui, px + panel_w - 420, title_y + 3, line, 10, COLOR_MUTED);
+            /* Scrollbar */
+            int track_x = px + panel_w - 30;
+            int track_y = ly + 2;
+            int track_h = max_rows * row_h - 10;
+            ui_rect_rounded(ui, track_x, track_y, 6, track_h, 3, RGBA8(40, 46, 70, 255));
+            int thumb_h = track_h * max_rows / st.job_count;
+            if (thumb_h < 24) thumb_h = 24;
+            if (thumb_h > track_h) thumb_h = track_h;
+            int thumb_y = track_y;
+            if (st.job_count > max_rows)
+                thumb_y = track_y + (track_h - thumb_h) * tstart / (st.job_count - max_rows);
+            ui_rect_rounded(ui, track_x, thumb_y, 6, thumb_h, 3, RGBA8(120, 160, 255, 230));
+        }
+
+        if (st.job_count == 0) {
+            ui_rect_rounded(ui, px - 4, ly, panel_w - 28, 80, 10, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ly, panel_w - 28, 80, 10, 1, RGBA8(62, 72, 100, 160));
+            ui_text(ui, px + 14, ly + 12, "No transfers yet", 16, COLOR_TEXT);
+            if (g_mtp_status.running) {
+                snprintf(line, sizeof(line), "USB %s: %s",
+                         mtp_server_link_label(g_mtp_status.link_mps),
+                         g_mtp_status.configured
+                             ? "connected - browse the SD card on your PC"
+                             : "plug the bottom USB-C cable into your PC");
+                ui_text_truncated(ui, px + 14, ly + 36, line, 11, COLOR_GREEN, panel_w - 60);
+            } else {
+                ui_text(ui, px + 14, ly + 36, "Open the web page from your computer on the same network.", 11, COLOR_MUTED);
+            }
+            snprintf(line, sizeof(line), "Files: http://%s:%u/    Remote: http://%s:%u/remote", ipbuf, g_transfer_server ? (unsigned)st.port : 7777u, ipbuf, g_transfer_server ? (unsigned)st.port : 7777u);
+            ui_text_truncated(ui, px + 14, ly + 56, line, 11, RGBA8(138, 180, 255, 255), panel_w - 60);
+        }
+
+        for (int i = 0; i < max_rows; i++) {
+            int idx = tstart + i;
+            if (idx >= st.job_count) break;
+            TransferJobInfo* j = &st.jobs[idx];
+            int ry = ly + i * row_h;
+            ui_rect_rounded(ui, px - 4, ry, panel_w - 28, row_h - 4, 8, RGBA8(34, 40, 62, 255));
+            ui_rect_rounded_outline(ui, px - 4, ry, panel_w - 28, row_h - 4, 8, 1, RGBA8(58, 68, 96, 150));
+
+            const char* dir = j->direction == 1 ? "UP" : "DN";
+            u32 dc = j->direction == 1 ? RGBA8(255, 190, 110, 255) : RGBA8(120, 200, 255, 255);
+            ui_rect_rounded(ui, px + 4, ry + 8, 34, 18, 5, RGBA8(48, 56, 84, 255));
+            ui_text(ui, px + 8, ry + 11, dir, 9, dc);
+
+            char namebuf[320];
+            const char* showp = j->path[0] ? j->path : (j->name[0] ? j->name : "(file)");
+            char shortp[240];
+            size_t sl = strlen(showp);
+            if (sl > 72) {
+                /* keep start of path, but always keep file extension/end */
+                const char* ext = strrchr(showp, '.');
+                size_t tail = 28;
+                if (ext && (size_t)(showp + sl - ext) < 24) tail = (size_t)(showp + sl - ext) + 18;
+                if (tail > sl - 20) tail = sl - 20;
+                snprintf(shortp, sizeof(shortp), "%.30s...%s", showp, showp + sl - tail);
+            } else {
+                snprintf(shortp, sizeof(shortp), "%s", showp);
+            }
+            if (j->bytes_total > 0)
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f/%.1f MB)", shortp, (double)j->bytes_done/1048576.0, (double)j->bytes_total/1048576.0);
+            else
+                snprintf(namebuf, sizeof(namebuf), "%s  (%.1f MB)", shortp, (double)j->bytes_done/1048576.0);
+            ui_text_truncated(ui, px + 46, ry + 10, namebuf, 11, COLOR_TEXT, col_prog - (px + 54));
+
+            float frac = (j->bytes_total > 0) ? (float)j->bytes_done / (float)j->bytes_total : (j->done ? 1.0f : 0.0f);
+            if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+            int barw = (panel_w * 18 / 100); if (barw < 90) barw = 90;
+            int barx = col_prog;
+            int bary = ry + 12;
+            ui_rect_rounded(ui, barx, bary, barw, 10, 5, RGBA8(50,56,80,255));
+            if ((int)(barw * frac) >= 2)
+                ui_fill_gradient(ui, barx, bary, (int)(barw * frac), 10, 5,
+                                 j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_ACCENT),
+                                 j->failed ? COLOR_RED : (j->done ? RGBA8(120, 220, 160, 255) : COLOR_ACCENT_ALT));
+            char pct[16]; snprintf(pct, sizeof(pct), "%.0f%%", frac*100.0f);
+            ui_text(ui, barx + barw + 8, ry + 10, pct, 10, COLOR_TEXT);
+
+            char sp[96];
+            double mbpsj = (double)j->bps / (1024.0*1024.0);
+            if (j->active && j->bps > 0 && j->bytes_total > j->bytes_done) {
+                unsigned long long rem = (j->bytes_total - j->bytes_done);
+                unsigned long long eta = rem / (unsigned long long)j->bps;
+                snprintf(sp, sizeof(sp), "%.2f MB/s | %llum %02llus", mbpsj, eta/60, eta%60);
+            } else if (j->active) {
+                snprintf(sp, sizeof(sp), "%.2f MB/s", mbpsj);
+            } else if (j->done) snprintf(sp, sizeof(sp), "Completed");
+            else if (j->failed) snprintf(sp, sizeof(sp), "Failed");
+            else snprintf(sp, sizeof(sp), "Waiting");
+            ui_text_truncated(ui, col_speed + 10, ry + 10, sp, 10, j->failed ? COLOR_RED : (j->done ? COLOR_GREEN : COLOR_MUTED), panel_x + panel_w - (col_speed + 26));
+        }
+        } else {
+            draw_usb_tab(ui, px, content_y, panel_w - 40);
+        }
+
+        draw_transfer_footer(ui);
+        return;
+    }
 
     if (!g_manifest.count) {
-        ui_text(ui, 24, 132, "Nothing here yet", 26, COLOR_TEXT);
-        ui_text(ui, 24, 174, "Press R for a catalog, or ZR for repo actions.", 16, COLOR_MUTED);
-        ui_text(ui, 24, 202, REPOS_PATH, 13, COLOR_ACCENT);
-        touch_add(24, 120, 700, 110, TCH_FOOTER_SYNC, 0);
+        if (catalog_sync_active()) {
+            static int spin = 0;
+            spin = (spin + 1) % 60;
+            const int cx = CONTENT_X + CONTENT_VIEW_WIDTH / 2;
+            const int cy = 320;
+            for (int i = 0; i < 12; i++) {
+                const float a = (float)(i * 30 + spin * 6) * 0.0174533f;
+                const int px = cx + (int)(cosf(a) * 26.0f);
+                const int py = cy + (int)(sinf(a) * 26.0f);
+                const u8 alpha = (u8)(60 + (i * 16));
+                ui_rect_rounded(ui, px - 4, py - 4, 8, 8, 4, RGBA8(112, 140, 255, alpha));
+            }
+            ui_text(ui, cx - 54, cy + 44, "Loading catalog...", 16, COLOR_TEXT);
+        } else {
+            ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
+            ui_text(ui, CONTENT_X + 24, 198,
+                    "Press R to update all, or ZR for repo actions.", 16, COLOR_MUTED);
+            ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
+            touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
+        }
     } else if (!selected) {
-        ui_text(ui, 24, 132, "Nothing matches this filter", 26, COLOR_TEXT);
-        ui_text(ui, 24, 174, "Press Y for status, ZL+LR for category.", 16, COLOR_MUTED);
-        touch_add(24, 120, 700, 90, TCH_FOOTER_STATUS, 0);
+        ui_text(ui, CONTENT_X + 24, 156, "Nothing matches this filter", 26,
+                COLOR_TEXT);
+        ui_text(ui, CONTENT_X + 24, 198,
+                "Pick another category on the left, or change the filter.", 16,
+                COLOR_MUTED);
+        touch_add(CONTENT_X + 24, 144, 700, 90, TCH_FOOTER_STATUS, 0);
     } else {
         const int shift = (int)lroundf(g_scroll_pixels);
         int slot_start = 0;
         int slot_end = 0;
         scroll_visible_slots(shift, &slot_start, &slot_end);
-        ui_clip_set(ui, 0, CONTENT_TOP, 920, CONTENT_HEIGHT);
+        /* Small top/bottom breathing room so selection halo is not clipped. */
+        ui_clip_set(ui, CONTENT_X, CONTENT_TOP - 6, CONTENT_VIEW_WIDTH, CONTENT_HEIGHT + 8);
         if (g_list_view) {
             for (int slot = slot_start; slot <= slot_end; slot++) {
                 const int index = first + slot;
@@ -2320,8 +4005,10 @@ static void draw_shop_content(Ui* ui) {
                 HbPackage* package = visible_package(index);
                 if (!package)
                     break;
-                draw_list_row(ui, package, 24, CONTENT_TOP + slot * LIST_ROW_HEIGHT + shift,
-                              872, index == g_selected, is_marked(package), index);
+                draw_list_row(ui, package, CONTENT_X + 14,
+                              CONTENT_TOP + slot * LIST_ROW_HEIGHT + shift,
+                              CONTENT_VIEW_WIDTH - 20, index == g_selected,
+                              is_marked(package), index);
             }
         } else {
             for (int slot = slot_start; slot <= slot_end; slot++) {
@@ -2336,16 +4023,21 @@ static void draw_shop_content(Ui* ui) {
                 const int row = (int)floorf((float)slot / (float)VISIBLE_COLUMNS);
                 const int column = ((slot % VISIBLE_COLUMNS) + VISIBLE_COLUMNS) %
                                    VISIBLE_COLUMNS;
-                draw_card(ui, package, 32 + column * 292,
+                draw_card(ui, package, GRID_X + column * GRID_PITCH,
                           CONTENT_TOP + row * CARD_ROW_HEIGHT + shift,
                           index == g_selected, is_marked(package), index);
             }
         }
-        draw_scrollbar(ui, first, page_size, visible);
         ui_clip_clear(ui);
+        draw_scrollbar(ui, first, page_size, visible);
 
-        ui_rect(ui, 936, 76, 312, 568, COLOR_PANEL);
-        touch_add(936, 76, 312, 470, TCH_DETAIL_INFO, g_selected);
+        ui_fill_gradient(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22,
+                         RGBA8(26, 31, 50, 255), COLOR_PANEL);
+        ui_rect_rounded_outline(ui, DETAIL_X, 76, DETAIL_WIDTH, 568, 22, 1,
+                                COLOR_OUTLINE);
+        ui_fill_gradient(ui, DETAIL_X + 22, 86, 42, 3, 1, COLOR_ACCENT,
+                         COLOR_ACCENT_ALT);
+        touch_add(DETAIL_X, 76, DETAIL_WIDTH, 470, TCH_DETAIL_INFO, g_selected);
 
         ui_text_truncated(ui, 958, 96, selected->title, 24, COLOR_TEXT, 268);
         {
@@ -2493,7 +4185,7 @@ static void draw_repo_manager(Ui* ui) {
     const int entries = repo_entry_count();
     if (!entries) {
         ui_text(ui, 24, 100, "No repositories.", 20, COLOR_TEXT);
-        ui_text(ui, 24, 132, "Press R on the shop screen to add one.", 15, COLOR_MUTED);
+        ui_text(ui, 24, 132, "Press + on this screen to add one.", 15, COLOR_MUTED);
     } else {
         for (int row = 0; row < REPO_VISIBLE_ROWS; row++) {
             const int i = g_repo_scroll + row;
@@ -2631,56 +4323,77 @@ static void draw_confirm(Ui* ui) {
     touch_targets_clear();
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONFIRM_NO, 0);
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Confirm", 24, COLOR_TEXT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
 
     const char* message = "Are you sure?";
+    const char* subtitle = "";
     switch (g_confirm_action) {
-        case CONFIRM_DISABLE_REPO: message = "Disable this repository?"; break;
-        case CONFIRM_ENABLE_REPO: message = "Enable this repository?"; break;
-        case CONFIRM_REMOVE_TEST: message = "Remove the test repository?"; break;
-        case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; break;
-        case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; break;
-        case CONFIRM_SELF_UPDATE: message = "A new SW2 Store version is available. Update now?"; break;
+        case CONFIRM_DISABLE_REPO: message = "Disable this repository?"; subtitle = "Repository"; break;
+        case CONFIRM_ENABLE_REPO: message = "Enable this repository?"; subtitle = "Repository"; break;
+        case CONFIRM_REMOVE_TEST: message = "Remove the test repository?"; subtitle = "Repository"; break;
+        case CONFIRM_DELETE_LOG: message = "Delete catalog.log?"; subtitle = "Maintenance"; break;
+        case CONFIRM_DELETE_APP: message = "Delete this app from SD?"; subtitle = "Delete"; break;
+        case CONFIRM_SELF_UPDATE: message = "A new app version is available."; subtitle = "Update"; break;
         case CONFIRM_UPDATE_ALL:
             message = g_pending_update_count == 1
-                          ? "One app update is available. Update it now?"
-                          : "App updates are available. Update all now?";
+                          ? "One app update is available."
+                          : "App updates are available.";
+            subtitle = "Update all";
+            break;
+        case CONFIRM_RESTART_SELF_UPDATE:
+            message = "Download successful. Restart now to apply the update?";
+            subtitle = "Restart";
             break;
         default: break;
     }
-    ui_text(ui, 24, 120, message, 22, COLOR_TEXT);
+
+    const int card_x = 220;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 440;
+    const int card_h = 360;
+    ui_rect_rounded(ui, card_x + 6, card_y + 10, card_w, card_h, 30, RGBA8(0, 0, 0, 80));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 30, RGBA8(32, 38, 66, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 30, 1, COLOR_OUTLINE);
+    ui_fill_gradient(ui, card_x + 28, card_y + 28, 52, 52, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, card_x + 46, card_y + 42, "?", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, card_x + 94, card_y + 34, subtitle[0] ? subtitle : "Confirm", 13, COLOR_ACCENT);
+    ui_text_truncated(ui, card_x + 94, card_y + 56, message, 24, COLOR_TEXT, card_w - 130);
+
     if (g_confirm_action == CONFIRM_DELETE_APP) {
-        ui_text_truncated(ui, 24, 158, g_delete_path, 14, COLOR_MUTED, UI_WIDTH - 48);
-        ui_text(ui, 24, 188, "This cannot be undone.", 14, COLOR_RED);
+        ui_text_truncated(ui, card_x + 36, card_y + 126, g_delete_path, 14, COLOR_MUTED, card_w - 72);
+        ui_text(ui, card_x + 36, card_y + 156, "This removes installed files. This cannot be undone.", 14, COLOR_RED);
     } else if (g_confirm_action == CONFIRM_DELETE_LOG) {
-        ui_text(ui, 24, 158, CACHE_DIR "/catalog.log", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, CACHE_DIR "/catalog.log", 14, COLOR_MUTED);
     } else if (g_confirm_action == CONFIRM_SELF_UPDATE) {
         char line[256];
         snprintf(line, sizeof(line), "Installed: %s    Latest: %s", APP_VERSION, g_self_update_version);
-        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
-        ui_text_truncated(ui, 24, 186, g_self_update_asset, 14, COLOR_MUTED, UI_WIDTH - 48);
-        ui_text(ui, 24, 214, "The app will be written to SD and you should restart it.", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, line, 16, COLOR_MUTED);
+        ui_text_truncated(ui, card_x + 36, card_y + 154, g_self_update_asset, 14, COLOR_MUTED, card_w - 72);
+        ui_text(ui, card_x + 36, card_y + 182, "The new .nro will overwrite the current app.", 14, COLOR_MUTED);
     } else if (g_confirm_action == CONFIRM_UPDATE_ALL) {
         char line[128];
-        snprintf(line, sizeof(line), "%d app%s can be updated from the GitHub catalog.",
+        snprintf(line, sizeof(line), "%d app%s will be updated from the catalog.",
                  g_pending_update_count, g_pending_update_count == 1 ? "" : "s");
-        ui_text(ui, 24, 158, line, 16, COLOR_MUTED);
-        ui_text(ui, 24, 186, "Install to /switch and overwrite the running file.", 14, COLOR_MUTED);
-        ui_text(ui, 24, 214, "Progress and errors are written to the log.", 14, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 126, line, 16, COLOR_MUTED);
+        ui_text(ui, card_x + 36, card_y + 154, "Installed to /switch. Running file is replaced.", 14, COLOR_MUTED);
     } else if (g_confirm_index >= 0 && g_confirm_index < g_repos.count) {
-        ui_text_truncated(ui, 24, 158, g_repos.urls[g_confirm_index], 14,
-                          COLOR_MUTED, UI_WIDTH - 48);
+        ui_text_truncated(ui, card_x + 36, card_y + 126, g_repos.urls[g_confirm_index], 14,
+                          COLOR_MUTED, card_w - 72);
     }
 
-    ui_rect(ui, 24, 260, 180, 46, g_confirm_yes ? COLOR_ACCENT : COLOR_CARD);
-    ui_text(ui, 90, 273, "Yes", 17, g_confirm_yes ? COLOR_TEXT : COLOR_MUTED);
-    touch_add(24, 260, 180, 46, TCH_CONFIRM_YES, 0);
-    ui_rect(ui, 220, 260, 180, 46, g_confirm_yes ? COLOR_CARD : COLOR_ACCENT);
-    ui_text(ui, 292, 273, "No", 17, g_confirm_yes ? COLOR_MUTED : COLOR_TEXT);
-    touch_add(220, 260, 180, 46, TCH_CONFIRM_NO, 0);
-    ui_text(ui, 24, 696, "Left/Right select   A confirm   B cancel", 13, COLOR_MUTED);
+    const int yes_x = card_x + card_w - 36 - 150 - 12 - 150;
+    const int no_x = card_x + card_w - 36 - 150;
+    const int btn_y = card_y + card_h - 74;
+    if (g_confirm_yes) {
+        draw_pill(ui, yes_x, btn_y, 150, 44, COLOR_ACCENT, COLOR_ACCENT_ALT, "Yes", 16, RGBA8(255,255,255,255));
+        draw_pill_outline(ui, no_x, btn_y, 150, 44, "No", 16, COLOR_OUTLINE, COLOR_MUTED);
+    } else {
+        draw_pill_outline(ui, yes_x, btn_y, 150, 44, "Yes", 16, COLOR_OUTLINE, COLOR_MUTED);
+        draw_pill(ui, no_x, btn_y, 150, 44, COLOR_ACCENT, COLOR_ACCENT_ALT, "No", 16, RGBA8(255,255,255,255));
+    }
+    touch_add(yes_x, btn_y, 150, 44, TCH_CONFIRM_YES, 0);
+    touch_add(no_x, btn_y, 150, 44, TCH_CONFIRM_NO, 0);
+    ui_text(ui, card_x + 36, card_y + card_h - 24, "Left/Right select   A confirm   B cancel", 12, COLOR_MUTED);
     ui_end(ui);
 }
 
@@ -2690,18 +4403,19 @@ static void update_all_apps(PadState* pad);
 static void check_self_update(void) {
     if (!g_network_ready || g_self_update_available)
         return;
-    /* The catalog carries a "sw2store" entry that GitHub Actions refreshes
+    /* The catalog carries an "allnrostore"/"sw2store" entry that GitHub Actions refreshes
      * daily. It is the primary source and avoids unauthenticated API limits. */
     for (int i = 0; i < g_manifest.count; i++) {
         const HbPackage* package = &g_manifest.items[i];
-        if (strcasecmp(package->name, "sw2store") != 0)
+        if (strcasecmp(package->name, "allnrostore") != 0 && strcasecmp(package->name, "sw2store") != 0)
             continue;
         if (!package->version[0] || !package->download_url[0] ||
-            !version_is_newer(package->version, APP_VERSION))
+            !version_is_newer(package->version, APP_VERSION) ||
+            !update_url_allowed(package->download_url) || !update_sha_valid(package->sha256))
             continue;
         snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", package->download_url);
         snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s",
-                 package->asset[0] ? package->asset : "sw2store.nro");
+                 package->asset[0] ? package->asset : "allnrostore.nro");
         snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", package->version);
         snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", package->sha256);
         g_self_update_available = true;
@@ -2717,19 +4431,17 @@ static void check_self_update(void) {
         log_event("SELF-UPDATE check: %s", err[0] ? err : "no release list");
         return;
     }
-    /* Find newest non-prerelease; fall back to newest entry. */
+    /* Only stable releases with a verified digest and official asset URL. */
     const ReleaseChoice* best = NULL;
     for (int i = 0; i < count; i++) {
-        if (!choices[i].prerelease) { best = &choices[i]; break; }
+        if (!choices[i].prerelease && update_sha_valid(choices[i].sha256) && update_url_allowed(choices[i].url)) { best = &choices[i]; break; }
     }
-    if (!best)
-        best = &choices[0];
-    if (!best->tag[0] || !best->url[0])
+    if (!best || !best->tag[0] || !best->url[0])
         return;
     if (!version_is_newer(best->tag, APP_VERSION))
         return;
     snprintf(g_self_update_url, sizeof(g_self_update_url), "%s", best->url);
-    snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "sw2store.nro");
+    snprintf(g_self_update_asset, sizeof(g_self_update_asset), "%s", best->asset[0] ? best->asset : "allnrostore.nro");
     snprintf(g_self_update_version, sizeof(g_self_update_version), "%s", best->tag);
     snprintf(g_self_update_sha, sizeof(g_self_update_sha), "%s", best->sha256);
     g_self_update_available = true;
@@ -2741,7 +4453,7 @@ static void manual_self_update_check(void) {
         draw_settings(g_ui);
         return;
     }
-    set_status("Checking SW2 Store update... (current %s)", APP_VERSION);
+    set_status("Checking All NRO Store update... (current %s)", APP_VERSION);
     draw_settings(g_ui);
     g_self_update_available = false;
     g_self_update_version[0] = '\0';
@@ -2761,47 +4473,135 @@ static void manual_self_update_check(void) {
     /* Show the catalog's known version when available. */
     const char* catalog_version = NULL;
     for (int i = 0; i < g_manifest.count; i++) {
-        if (strcasecmp(g_manifest.items[i].name, "sw2store") == 0) {
+        if (strcasecmp(g_manifest.items[i].name, "allnrostore") == 0 || strcasecmp(g_manifest.items[i].name, "sw2store") == 0) {
             catalog_version = g_manifest.items[i].version;
             break;
         }
     }
     if (catalog_version && catalog_version[0])
-        set_status("SW2 Store is up to date. Installed %s / catalog %s.", APP_VERSION, catalog_version);
+        set_status("App is up to date. Installed %s / catalog %s.", APP_VERSION, catalog_version);
     else
-        set_status("SW2 Store is up to date. Installed %s.", APP_VERSION);
+        set_status("App is up to date. Installed %s.", APP_VERSION);
     log_event("SELF-UPDATE manual check: up to date (installed %s)", APP_VERSION);
     draw_settings(g_ui);
 }
 
+static void draw_self_update_progress(const char* state_text) {
+    Ui* ui = g_ui;
+    if (!ui)
+        return;
+    const u64 freq = armGetSystemTickFreq();
+    const u64 elapsed_ticks = g_su_start_tick ? svcGetSystemTick() - g_su_start_tick : 0;
+    const unsigned long long elapsed_ds = freq ? (unsigned long long)(elapsed_ticks * 10 / freq) : 0;
+    int percent = 0;
+    if (g_su_total > 0) {
+        percent = (int)(g_su_received * 100 / g_su_total);
+        if (percent > 100)
+            percent = 100;
+    }
+    ui_begin(ui);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    const int panel_w = 760;
+    const int panel_h = 330;
+    const int panel_x = (UI_WIDTH - panel_w) / 2;
+    const int panel_y = (UI_HEIGHT - panel_h) / 2;
+    ui_rect_rounded(ui, panel_x + 6, panel_y + 10, panel_w, panel_h, 24, RGBA8(0, 0, 0, 80));
+    ui_fill_gradient(ui, panel_x, panel_y, panel_w, panel_h, 24,
+                     RGBA8(32, 38, 66, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 24, 1, COLOR_OUTLINE);
+    const char* title = "Updating All NRO Store";
+    const int title_w = ui_text_width(ui, title, 24);
+    ui_text(ui, panel_x + (panel_w - title_w) / 2, panel_y + 30, title, 24, COLOR_TEXT);
+    char line[192];
+    snprintf(line, sizeof(line), "Version %s", g_self_update_version);
+    const int version_w = ui_text_width(ui, line, 15);
+    ui_text(ui, panel_x + (panel_w - version_w) / 2, panel_y + 72, line, 15, COLOR_MUTED);
+    const int bar_x = panel_x + 60;
+    const int bar_y = panel_y + 118;
+    const int bar_w = panel_w - 120;
+    const int bar_h = 26;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_w, bar_h, 13, RGBA8(10, 12, 24, 255));
+    const int fill_w = g_su_total > 0 ? bar_w * percent / 100 : bar_w / 2;
+    if (fill_w > 0)
+        ui_rect_rounded(ui, bar_x, bar_y, fill_w, bar_h, 13, COLOR_ACCENT);
+    if (g_su_total > 0)
+        snprintf(line, sizeof(line), "%d%%   %.1f MB / %.1f MB", percent,
+                 (double)g_su_received / 1048576.0, (double)g_su_total / 1048576.0);
+    else
+        snprintf(line, sizeof(line), "%.1f MB downloaded", (double)g_su_received / 1048576.0);
+    const int info_w = ui_text_width(ui, line, 16);
+    ui_text(ui, panel_x + (panel_w - info_w) / 2, bar_y + 42, line, 16, COLOR_TEXT);
+    snprintf(line, sizeof(line), "Elapsed %llu.%llus", elapsed_ds / 10, elapsed_ds % 10);
+    const int elapsed_w = ui_text_width(ui, line, 14);
+    ui_text(ui, panel_x + (panel_w - elapsed_w) / 2, bar_y + 70, line, 14, COLOR_MUTED);
+    const int state_w = ui_text_width(ui, state_text, 17);
+    ui_text(ui, panel_x + (panel_w - state_w) / 2, panel_y + panel_h - 48, state_text, 17, COLOR_ACCENT);
+    ui_end(ui);
+}
+
+static void self_update_progress(unsigned long long received, unsigned long long total, void* user) {
+    (void)user;
+    g_su_received = received;
+    g_su_total = total;
+    const u64 now = svcGetSystemTick();
+    const u64 freq = armGetSystemTickFreq();
+    int percent = total > 0 ? (int)(received * 100 / total) : -1;
+    if (percent > 100)
+        percent = 100;
+    const bool due = freq != 0 && (now - g_su_last_draw_tick) * 10 >= freq;
+    if (!due && percent == g_su_last_percent)
+        return;
+    g_su_last_draw_tick = now;
+    g_su_last_percent = percent;
+    draw_self_update_progress("Downloading update...");
+}
+
+static bool verify_update_file(const char* path, const char* expected) {
+    char hash[65];
+    return file_sha256(path, hash) && strcasecmp(hash, expected) == 0;
+}
+
 static void perform_self_update(void) {
-    if (!g_self_update_available || !g_self_update_url[0]) {
+    if(g_transfer_server||mtp_server_running()||catalog_sync_active()) {set_status("Wait for catalog sync; stop USB/Wi-Fi before updating the store.");draw_shop(g_ui);return;}
+    if (!g_self_update_available || !update_url_allowed(g_self_update_url) || !update_sha_valid(g_self_update_sha)) {
         set_status("No app update available.");
         draw_shop(g_ui);
         return;
     }
     log_event("SELF-UPDATE start %s -> %s", g_self_update_version, g_self_update_url);
     char cache[512];
-    snprintf(cache, sizeof(cache), CACHE_DIR "/sw2store-update.nro");
+    snprintf(cache, sizeof(cache), CACHE_DIR "/allnrostore-update.nro");
     char err[256] = {0};
     char hash[65] = {0};
-    set_status("Downloading SW2 Store %s...", g_self_update_version);
-    draw_shop(g_ui);
-    if (http_download(g_self_update_url, cache, hash, err, sizeof(err)) != 0) {
+    g_su_received = 0;
+    g_su_total = 0;
+    g_su_last_percent = -1;
+    g_su_start_tick = svcGetSystemTick();
+    g_su_last_draw_tick = 0;
+    draw_self_update_progress("Downloading update...");
+    if (http_download_progress(g_self_update_url, cache, hash, err, sizeof(err),
+                               self_update_progress, NULL) != 0) {
         log_status_failure("self-update download", err);
         set_status("Update download failed: %s", err[0] ? err : "network error");
         draw_shop(g_ui);
         return;
     }
-    if (g_self_update_sha[0] && strcasecmp(hash, g_self_update_sha) != 0) {
+    if (strcasecmp(hash, g_self_update_sha) != 0) {
         remove(cache);
         log_event("FAIL self-update SHA-256: got %s expected %s", hash, g_self_update_sha);
         set_status("Update SHA-256 mismatch. Nothing was written.");
         draw_shop(g_ui);
         return;
     }
-    const char* target = "sdmc:/switch/sw2store/sw2store.nro";
-    path_mkdirs("sdmc:/switch/sw2store");
+    const char* target = g_self_nro_path[0] ? g_self_nro_path : SELF_NRO_PATH;
+    /* Create the app folder when the running NRO lives in one. */
+    char parent[MAX_NRO_PATH];
+    snprintf(parent, sizeof(parent), "%s", target);
+    char* slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        path_mkdirs(parent);
+    }
     /* Write to temp then rename for safety. */
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", target);
@@ -2812,34 +4612,30 @@ static void perform_self_update(void) {
         draw_shop(g_ui);
         return;
     }
-    remove(target);
-    if (rename(tmp, target) != 0) {
-        /* Fallback: direct copy */
-        if (path_copy_file(cache, target) != 0) {
-            remove(tmp);
-            log_event("FAIL self-update finalize: %s", target);
-            set_status("Could not finalize update on SD.");
-            draw_shop(g_ui);
-            return;
-        }
+    char rollback[650];
+    int rollback_len = snprintf(rollback, sizeof(rollback), "%s.rollback-%llu", target, (unsigned long long)time(NULL));
+    int swap_rc = rollback_len > 0 && (size_t)rollback_len < sizeof(rollback)
+        ? update_swap(target, tmp, rollback, hash, verify_update_file) : -1;
+    if (swap_rc != 0) {
         remove(tmp);
-    }
-    char written_hash[65] = "";
-    if (!file_sha256(target, written_hash) || strcasecmp(written_hash, hash) != 0) {
-        log_event("FAIL self-update verify: target %s got %s expected %s",
-                  target, written_hash[0] ? written_hash : "unreadable", hash);
-        set_status("Update written but verification failed. Check the log.");
+        log_event("FAIL self-update transaction %d; recovery path %s", swap_rc, rollback);
+        set_status("Update failed (%d). See recovery path in log.", swap_rc);
         draw_shop(g_ui);
         return;
     }
-    log_event("OK self-update installed %s sha=%s", g_self_update_version, written_hash);
+    log_event("OK self-update installed %s sha=%s backup=%s", g_self_update_version, hash, rollback);
     g_self_update_available = false;
-    set_status("SW2 Store updated to %s. Restart the app.", g_self_update_version);
-    draw_shop(g_ui);
+    if (g_su_total > 0)
+        g_su_received = g_su_total;
+    draw_self_update_progress("Download successful");
+    set_status("Download successful. All NRO Store updated to %s.", g_self_update_version);
+    g_confirm_action = CONFIRM_RESTART_SELF_UPDATE;
+    g_confirm_yes = true;
+    draw_confirm(g_ui);
 }
 
 static void add_suggested_repos(void) {
-    const char* url = "https://raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/discovery/suggestions.json";
+    const char* url = "https://raw.githubusercontent.com/theeteempire/allnrostore-catalog/refs/heads/main/discovery/suggestions.json";
     char path[512];
     char err[256] = {0};
     char hash[65] = {0};
@@ -2991,6 +4787,18 @@ static void perform_confirm(void) {
         update_all_apps(g_pad);
         return;
     }
+    if (g_confirm_action == CONFIRM_RESTART_SELF_UPDATE) {
+        g_confirm_action = CONFIRM_NONE;
+        {
+            const char* self = g_self_nro_path[0] ? g_self_nro_path : SELF_NRO_PATH;
+            char self_args[MAX_NRO_PATH + 8];
+            snprintf(self_args, sizeof(self_args), "\"%s\"", self);
+            if (access(self, F_OK) == 0)
+                envSetNextLoad(self, self_args);
+        }
+        g_quit = true;
+        return;
+    }
     if (g_confirm_action == CONFIRM_DELETE_LOG) {
         if (remove(CACHE_DIR "/catalog.log") == 0)
             set_status("Catalog log deleted.");
@@ -3017,19 +4825,7 @@ static void perform_confirm(void) {
 }
 
 static void format_age(unsigned long long published, char* out, size_t out_size) {
-    if (!published) {
-        snprintf(out, out_size, "released unknown");
-        return;
-    }
-    const unsigned long long now = (unsigned long long)time(NULL);
-    const unsigned long long age = now > published ? now - published : 0;
-    if (age < 3600) {
-        snprintf(out, out_size, "released %llu min ago", age / 60);
-    } else if (age < 86400) {
-        snprintf(out, out_size, "released %llu h ago", age / 3600);
-    } else {
-        snprintf(out, out_size, "released %llu days ago", age / 86400);
-    }
+    format_age_at(published, (unsigned long long)time(NULL), out, out_size);
 }
 
 static int first_stable_version(void) {
@@ -3095,8 +4891,8 @@ static void draw_settings(Ui* ui) {
         return;
     touch_targets_clear();
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_SETTING_BACK, 0);
-    if (g_setting_row > 6)
-        g_setting_row = 6;
+    if (g_setting_row > 7)
+        g_setting_row = 7;
 
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -3149,7 +4945,7 @@ static void draw_settings(Ui* ui) {
     if (g_setting_row == 6)
         ui_rect(ui, 24, 496, UI_WIDTH - 48, 62, COLOR_CARD_HOVER);
     touch_add(24, 496, UI_WIDTH - 48, 62, TCH_SETTING, 6);
-    ui_text(ui, 40, 506, "SW2 Store version / check update", 17, COLOR_TEXT);
+    ui_text(ui, 40, 506, "All NRO Store version / check update", 17, COLOR_TEXT);
     {
         char version_line[160];
         if (g_self_update_available)
@@ -3159,6 +4955,27 @@ static void draw_settings(Ui* ui) {
             snprintf(version_line, sizeof(version_line), "Installed %s  (press A to check for updates)", APP_VERSION);
         ui_text_truncated(ui, 40, 532, version_line, 13,
                           g_self_update_available ? COLOR_ACCENT : COLOR_MUTED, UI_WIDTH - 80);
+    }
+
+    if (g_setting_row == 7)
+        ui_rect(ui, 24, 564, UI_WIDTH - 48, 72, COLOR_CARD_HOVER);
+    touch_add(24, 564, UI_WIDTH - 48, 72, TCH_SETTING, 7);
+    ui_text(ui, 40, 574, "LAN Transfer / Web (SW2Transfer-style)", 17, COLOR_TEXT);
+    {
+        char line[256];
+        if (g_transfer_server) {
+            TransferServerStatus st; transfer_server_get_status(g_transfer_server, &st);
+            uint32_t ip = 0; char ipbuf[32] = "0.0.0.0";
+            if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip) {
+                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+            }
+            double mbps = (double)st.speed_bps / (1024.0 * 1024.0);
+            snprintf(line, sizeof(line), "ON  http://%s:%u  |  %.2f MB/s  |  active:%d  |  Code: %s", ipbuf, (unsigned)st.port, mbps, st.active_transfers, st.pair_code);
+            ui_text_truncated(ui, 40, 600, line, 13, COLOR_ACCENT, UI_WIDTH - 80);
+        } else {
+            snprintf(line, sizeof(line), "OFF  (press A to start on port 7777, LAN only)");
+            ui_text_truncated(ui, 40, 600, line, 13, COLOR_MUTED, UI_WIDTH - 80);
+        }
     }
 
     ui_rect(ui, 0, 660, UI_WIDTH, 60, COLOR_PANEL);
@@ -3182,17 +4999,21 @@ static void cycle_button_theme(int delta) {
     const int next = (previous + (delta < 0 ? BUTTON_THEME_COUNT - 1 : 1)) %
                      BUTTON_THEME_COUNT;
     g_settings.button_theme = next;
+    apply_ui_theme(next % UI_THEME_COUNT);
+    kCategoryColors[0] = COLOR_ACCENT;
     char error[128] = {0};
     if (settings_save(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0) {
         g_settings.button_theme = previous;
+        apply_ui_theme(previous % UI_THEME_COUNT);
         set_status("Could not save settings: %s", error);
     } else {
-        set_status("Button theme: %s.", button_theme_name(next));
+        set_status("Theme: %s", button_theme_name(next));
     }
     draw_settings(g_ui);
 }
 
 static void clear_catalog_cache(void) {
+    if (catalog_sync_active() || g_transfer_server || mtp_server_running()) {set_status("Wait for sync and stop transfers before clearing caches.");draw_settings(g_ui);return;}
     path_remove_tree(REPO_CACHE_DIR);
     path_mkdirs(REPO_CACHE_DIR);
     refresh_catalogs(false);
@@ -3229,7 +5050,7 @@ static void toggle_ignore_sha(void) {
 
 static void edit_default_path(void) {
     char path[256];
-    if (!prompt_text("Default install path", "Folder under sdmc:/switch or sdmc:/brewstore",
+    if (!prompt_text("Default install path", "Folder under sdmc:/switch or sdmc:/allnrostore",
                      g_settings.default_install_path, path, sizeof(path))) {
         set_status("Path edit cancelled.");
         draw_settings(g_ui);
@@ -3239,7 +5060,7 @@ static void edit_default_path(void) {
     while (path_length > 12 && path[path_length - 1] == '/')
         path[--path_length] = '\0';
     if (!settings_valid_path(path)) {
-        set_status("Path must be under sdmc:/switch or sdmc:/brewstore.");
+        set_status("Path must be under sdmc:/switch or sdmc:/allnrostore.");
         draw_settings(g_ui);
         return;
     }
@@ -3410,43 +5231,60 @@ static void draw_download_progress(Ui* ui, const char* title,
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_text(ui, 28, 96, "Downloading", 26, COLOR_TEXT);
-    if (g_batch_active) {
-        char batch[32];
-        snprintf(batch, sizeof(batch), "%d / %d", g_batch_index, g_batch_total);
-        const int width = ui_text_width(ui, batch, 15);
-        ui_text(ui, UI_WIDTH - 28 - width, 104, batch, 15, COLOR_ACCENT);
-    }
-    ui_text_truncated(ui, 28, 136, title, 17, COLOR_MUTED, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(28, 34, 72, 255), COLOR_BACKGROUND);
 
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_ACCENT, COLOR_ACCENT_ALT);
+    ui_text(ui, 47, 44, "A", 24, RGBA8(12, 14, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Downloading package", 12, COLOR_MUTED);
+
+    if (g_batch_active) {
+        char batch[64];
+        snprintf(batch, sizeof(batch), "Batch %d / %d", g_batch_index, g_batch_total);
+        draw_pill_outline(ui, UI_WIDTH - 188, 40, 160, 34, batch, 12, COLOR_OUTLINE, COLOR_ACCENT);
+    }
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 360;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(30, 36, 62, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, COLOR_OUTLINE);
+
+    ui_text(ui, card_x + 36, card_y + 34, "TRANSFER", 11, RGBA8(104, 116, 146, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
+    ui_text(ui, card_x + 36, card_y + 108, "Keep the console on. You can cancel with B.", 14, COLOR_MUTED);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 190;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
     if (total) {
         unsigned long long percent = received * 100 / total;
-        if (percent > 100)
-            percent = 100;
+        if (percent > 100) percent = 100;
         const int filled = (int)((unsigned long long)bar_width * percent / 100);
-        draw_theme_bar(ui, bar_x, bar_y, filled, bar_height);
+        if (filled > 0)
+            ui_fill_gradient(ui, bar_x, bar_y, filled, bar_height, 10, COLOR_ACCENT, COLOR_ACCENT_ALT);
         char line[128];
-        snprintf(line, sizeof(line), "%llu%%   %.1f / %.1f MB", percent,
-                 (double)received / (1024.0 * 1024.0),
-                 (double)total / (1024.0 * 1024.0));
-        ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%llu%%", percent);
+        ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
+        snprintf(line, sizeof(line), "%.1f / %.1f MB", (double)received / (1024.0 * 1024.0), (double)total / (1024.0 * 1024.0));
+        ui_text(ui, bar_x + 86, bar_y - 28, line, 14, COLOR_MUTED);
     } else {
         const int filled = bar_width / 4;
         const int travel = bar_width - filled;
         const int offset = (int)((received / 32768) % (unsigned long long)(travel + 1));
-        draw_theme_bar(ui, bar_x + offset, bar_y, filled, bar_height);
+        ui_fill_gradient(ui, bar_x + offset, bar_y, filled, bar_height, 10, COLOR_ACCENT, COLOR_ACCENT_ALT);
         char line[96];
-        snprintf(line, sizeof(line), "%.1f MB", (double)received / (1024.0 * 1024.0));
-        ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+        snprintf(line, sizeof(line), "%.1f MB downloaded", (double)received / (1024.0 * 1024.0));
+        ui_text(ui, bar_x, bar_y - 30, line, 16, COLOR_TEXT);
     }
-    ui_text(ui, 28, 680, "B cancel", 13, COLOR_MUTED);
-    draw_progress_gif(ui);
+
+    draw_pill_outline(ui, card_x + 36, card_y + 272, 150, 38, "B  Cancel", 13, COLOR_OUTLINE, COLOR_TEXT);
+    ui_text(ui, card_x + 210, card_y + 282, "Download continues in foreground for safety.", 12, COLOR_MUTED);
     ui_end(ui);
 }
 
@@ -3487,7 +5325,6 @@ static void download_worker(void* user) {
 }
 
 static int run_download(DownloadJob* job, PadState* pad) {
-    progress_gif_begin();
     job->result = -1;
     job->running = true;
     job->cancel = false;
@@ -3550,37 +5387,45 @@ static void draw_install_progress(Ui* ui, const char* title, const char* step,
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Installing", 24, COLOR_TEXT);
-    if (g_batch_active) {
-        char batch[32];
-        snprintf(batch, sizeof(batch), "%d / %d", g_batch_index, g_batch_total);
-        const int width = ui_text_width(ui, batch, 15);
-        ui_text(ui, UI_WIDTH - 28 - width, 22, batch, 15, COLOR_ACCENT);
-    }
-    ui_text_truncated(ui, 28, 96, title, 20, COLOR_TEXT, UI_WIDTH - 56);
-    ui_text_truncated(ui, 28, 132, step, 16, COLOR_MUTED, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(22, 46, 40, 255), COLOR_BACKGROUND);
 
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
-    if (percent < 0)
-        percent = 0;
-    if (percent > 100)
-        percent = 100;
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_GREEN, COLOR_REINSTALL);
+    ui_text(ui, 48, 44, "+", 28, RGBA8(10, 24, 24, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Installing / updating", 12, COLOR_MUTED);
+    if (g_batch_active) {
+        char batch[64];
+        snprintf(batch, sizeof(batch), "Batch %d / %d", g_batch_index, g_batch_total);
+        draw_pill_outline(ui, UI_WIDTH - 188, 40, 160, 34, batch, 12, COLOR_OUTLINE, COLOR_GREEN);
+    }
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 340;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(24, 40, 46, 255), RGBA8(16, 24, 30, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, RGBA8(60, 120, 110, 120));
+
+    ui_text(ui, card_x + 36, card_y + 34, "INSTALL", 11, RGBA8(104, 146, 136, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
+    ui_text_truncated(ui, card_x + 36, card_y + 110, step ? step : "Working...", 15, COLOR_MUTED, card_w - 72);
+
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
     if (g_batch_active && g_batch_total > 0)
         percent = (g_batch_completed * 100 + percent) / g_batch_total;
-    if (percent > 100)
-        percent = 100;
-    const int filled = bar_width * percent / 100;
-    draw_theme_bar(ui, bar_x, bar_y, filled, bar_height);
+    if (percent > 100) percent = 100;
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 200;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
+    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_GREEN, COLOR_REINSTALL);
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
-    ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
-    draw_progress_gif(ui);
+    ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
     ui_end(ui);
 }
 
@@ -3589,10 +5434,24 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
     if (!ui)
         return;
     ui_begin(ui);
-    ui_clear(ui, COLOR_BACKGROUND);
-    ui_rect(ui, 0, 0, UI_WIDTH, 56, COLOR_PANEL);
-    ui_text(ui, 24, 14, "Uninstalling", 24, COLOR_TEXT);
-    ui_text_truncated(ui, 28, 96, title, 20, COLOR_TEXT, UI_WIDTH - 56);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, 140, 0, RGBA8(62, 28, 36, 255), COLOR_BACKGROUND);
+
+    ui_fill_gradient(ui, 28, 28, 56, 56, 16, COLOR_RED, RGBA8(255, 120, 140, 255));
+    ui_text(ui, 48, 42, "X", 24, RGBA8(30, 10, 14, 255));
+    ui_text(ui, 98, 34, APP_BRAND, 18, COLOR_TEXT);
+    ui_text(ui, 98, 58, "Removing files", 12, COLOR_MUTED);
+
+    const int card_x = 72;
+    const int card_y = 150;
+    const int card_w = UI_WIDTH - 144;
+    const int card_h = 320;
+    ui_rect_rounded(ui, card_x + 4, card_y + 8, card_w, card_h, 28, RGBA8(0, 0, 0, 70));
+    ui_fill_gradient(ui, card_x, card_y, card_w, card_h, 28, RGBA8(46, 28, 36, 255), RGBA8(26, 20, 28, 255));
+    ui_rect_rounded_outline(ui, card_x, card_y, card_w, card_h, 28, 1, RGBA8(120, 70, 80, 120));
+
+    ui_text(ui, card_x + 36, card_y + 34, "DELETE", 11, RGBA8(180, 120, 130, 255));
+    ui_text_truncated(ui, card_x + 36, card_y + 64, title ? title : "Package", 28, COLOR_TEXT, card_w - 72);
     char step[320];
     const char* base = path ? strrchr(path, '/') : NULL;
     base = base ? base + 1 : path;
@@ -3600,19 +5459,20 @@ static void draw_uninstall_progress(Ui* ui, const char* title, int current, int 
         snprintf(step, sizeof(step), "%d / %d  %s", current, total, base);
     else
         snprintf(step, sizeof(step), "%d / %d", current, total);
-    ui_text_truncated(ui, 28, 132, step, 16, COLOR_MUTED, UI_WIDTH - 56);
-    const int bar_x = 28;
-    const int bar_y = 260;
-    const int bar_width = UI_WIDTH - 56;
-    const int bar_height = 18;
-    ui_rect(ui, bar_x, bar_y, bar_width, bar_height, COLOR_CARD);
+    ui_text_truncated(ui, card_x + 36, card_y + 110, step, 14, COLOR_MUTED, card_w - 72);
+
+    const int bar_x = card_x + 36;
+    const int bar_y = card_y + 200;
+    const int bar_width = card_w - 72;
+    const int bar_height = 20;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_width, bar_height, 10, RGBA8(255, 255, 255, 14));
     int percent = total > 0 ? current * 100 / total : 0;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    draw_theme_bar(ui, bar_x, bar_y, bar_width * percent / 100, bar_height);
+    ui_fill_gradient(ui, bar_x, bar_y, bar_width * percent / 100, bar_height, 10, COLOR_RED, RGBA8(255, 150, 120, 255));
     char line[64];
     snprintf(line, sizeof(line), "%d%%", percent);
-    ui_text(ui, bar_x, bar_y + 32, line, 15, COLOR_MUTED);
+    ui_text(ui, bar_x, bar_y - 34, line, 24, COLOR_TEXT);
     ui_end(ui);
 }
 
@@ -3949,8 +5809,79 @@ static void install_redraw(void) {
         draw_shop(g_ui);
 }
 
+static bool plugin_install_from_cache(const HbPackage* package, const char* cache) {
+    const char* target = catalog_plugin_path(package);
+    if (!target || !verify_update_file(cache,package->archive_sha256)) {
+        set_status("Plugin archive digest mismatch."); return false;
+    }
+    const char* slash = strrchr(target,'/');
+    char parent[256], stage[384], staged[512], rollback[512], flag_dir[384], flag[512], flat[256];
+    snprintf(parent,sizeof parent,"%.*s",(int)(slash-target),target);
+    snprintf(flat,sizeof flat,"sdmc:/kaihen/plugins/%s",slash+1);
+    if (access(flat,F_OK)==0) { set_status("Legacy flat plugin exists. Let kaiHEN migrate it first."); return false; }
+    if (path_mkdirs(parent)!=0) {set_status("Cannot create plugin folder.");return false;}
+    unsigned long long tick=(unsigned long long)svcGetSystemTick();
+    snprintf(stage,sizeof stage,"%s/.allnro-stage-%llu",parent,tick);
+    snprintf(staged,sizeof staged,"%s/%s",stage,slash+1);
+    snprintf(rollback,sizeof rollback,"%s.rollback-%llu",target,tick);
+    if(mkdir(stage,0777)!=0) {set_status("Cannot create exclusive plugin staging folder.");return false;}
+    char err[192]=""; bool ok=false;
+    if(archive_extract(cache,package->asset,stage,"",package->member,slash+1,err,sizeof err,NULL,NULL)!=0) {
+        set_status("Plugin extraction failed: %s",err);goto done;
+    }
+    if(!verify_update_file(staged,package->sha256)) {set_status("Plugin member digest mismatch.");goto done;}
+    FILE* fp=fopen(staged,"rb");char magic[4];
+    bool good=fp&&fread(magic,1,4,fp)==4&&!memcmp(magic,"NSO0",4);
+    if(fp) fclose(fp);
+    if(!good) {set_status("Invalid NSO header.");goto done;}
+    if(access(target,F_OK)==0) {
+        if(update_swap(target,staged,rollback,package->sha256,verify_update_file)!=0) {
+            set_status("Plugin update failed; check rollback in plugin folder.");goto done;
+        }
+    } else {
+        /* New network plugins are installed in manual mode; existing flag/settings are preserved. */
+        snprintf(flag_dir,sizeof flag_dir,"%s/flags",parent);
+        snprintf(flag,sizeof flag,"%s/manual.flag",flag_dir);
+        if(path_mkdirs(flag_dir)!=0) {set_status("Cannot set safe manual start.");goto done;}
+        if(access(flag,F_OK)!=0) {
+            FILE* f=fopen(flag,"wb");
+            if(!f) {set_status("Cannot create manual flag.");goto done;}
+            if(fclose(f)!=0) {set_status("Cannot close manual flag.");goto done;}
+        }
+        if(rename(staged,target)!=0) {set_status("Cannot finalize plugin.");goto done;}
+        if(!verify_update_file(target,package->sha256)) {remove(target);set_status("Plugin verify failed.");goto done;}
+    }
+    capture_single(package,target);
+    unsigned long long installed=0,now=(unsigned long long)time(NULL);
+    char ver[64],hash[65];
+    read_state(package,ver,sizeof ver,hash,sizeof hash,NULL,0,&installed,NULL);
+    write_state(package,package->sha256,target,installed?installed:now,now);
+    shortcuts_remove(SHORTCUTS_PATH,package->name);
+    invalidate_visible();
+    set_status("Plugin installed. Boot preference preserved; new installs disabled by default.");
+    log_event("OK plugin %s -> %s",package->name,target);
+    ok=true;
+done:
+    remove(staged);rmdir(stage);
+    return ok;
+}
+
+static void install_curated_plugin(const HbPackage* package, PadState* pad) {
+    if(g_transfer_server||mtp_server_running()||catalog_sync_active()) {set_status("Wait for catalog sync; stop Wi-Fi and USB before installing plugins.");install_redraw();return;}
+    char cache[512];snprintf(cache,sizeof cache,CACHE_DIR "/plugin-%s.zip",package->name);
+    DownloadJob job;memset(&job,0,sizeof job);
+    snprintf(job.url,sizeof job.url,"%s",package->download_url);
+    snprintf(job.cache,sizeof job.cache,"%s",cache);
+    job.expected_total=package->size_known?package->size:0;job.size_limit=job.expected_total;job.title=package->title;
+    int rc=run_download(&job,pad);
+    if(rc==0&&!job.cancel) plugin_install_from_cache(package,cache);
+    else { if(job.cancel) g_ignore_b=true;set_status("Plugin download did not complete."); }
+    remove(cache);install_redraw();
+}
+
 static void install_package(const HbPackage* package, PadState* pad,
                             const ReleaseChoice* choice) {
+    if (g_transfer_server || mtp_server_running() || catalog_sync_active()) {set_status("Wait for catalog sync; stop USB/Wi-Fi transfers before installing.");install_redraw();return;}
     if (package->local_only || package->protected_entry) {
         set_status("%s is shown from the SD card and cannot be installed here.",
                    package->title);
@@ -3963,6 +5894,10 @@ static void install_package(const HbPackage* package, PadState* pad,
         return;
     }
 
+    if (catalog_plugin_path(package)) {
+        if (choice) {set_status("Plugin versions require curated member digests.");install_redraw();return;}
+        install_curated_plugin(package,pad);return;
+    }
     char url[1024];
     char asset_name[128] = "";
     char error[256] = {0};
@@ -4297,7 +6232,7 @@ static void prune_empty_parents(char* path) {
     while (slash) {
         *slash = '\0';
         if (strcmp(path, "sdmc:") == 0 || strcmp(path, "sdmc:/") == 0 ||
-            strcmp(path, "sdmc:/switch") == 0 || strcmp(path, "sdmc:/brewstore") == 0)
+            strcmp(path, "sdmc:/switch") == 0 || strcmp(path, "sdmc:/allnrostore") == 0 || strcmp(path, "sdmc:/sw2store") == 0)
             break;
         if (rmdir(path) != 0)
             break;
@@ -4389,6 +6324,7 @@ static int remove_file_list(const HbPackage* package) {
 }
 
 static void remove_package(const HbPackage* package) {
+    if(g_transfer_server||mtp_server_running()||catalog_sync_active()) {set_status("Wait for catalog sync; stop USB/Wi-Fi before removing applications.");draw_shop(g_ui);return;}
     if (package->local_only || package->protected_entry) {
         set_status("%s is protected and was kept.", package->title);
         draw_shop(g_ui);
@@ -4401,6 +6337,13 @@ static void remove_package(const HbPackage* package) {
                                       installed_hash, sizeof(installed_hash),
                                       installed_file, sizeof(installed_file),
                                       NULL, NULL);
+    const char* plugin = catalog_plugin_path(package);
+    if (plugin) {
+        if (g_transfer_server || mtp_server_running() || catalog_sync_active()) {set_status("Wait for catalog sync; stop transfer services before removing plugins.");draw_shop(g_ui);return;}
+        if (remove(plugin)!=0 && errno!=ENOENT) {set_status("Could not remove plugin.");draw_shop(g_ui);return;}
+        char state[512];if(state_path(package,state,sizeof state)==0) remove(state);
+        invalidate_visible();set_status("Plugin NSO removed; settings retained. Restart kaiHEN to unload.");draw_shop(g_ui);return;
+    }
     const int list_result = remove_file_list(package);
     if (list_result < 0) {
         set_status("Could not remove %s; close it and retry.", package->title);
@@ -4596,7 +6539,7 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
     snprintf(prepared->hash, sizeof(prepared->hash), "%s", job.hash);
     const char* expected_sha = package->archive_sha256[0] ? package->archive_sha256
                                                           : package->sha256;
-    if (!g_settings.ignore_sha && expected_sha[0] &&
+    if ((!g_settings.ignore_sha || catalog_plugin_path(package)) && expected_sha[0] &&
         strcasecmp(prepared->hash, expected_sha) != 0) {
         snprintf(prepared->error, sizeof(prepared->error), "SHA-256 mismatch");
         remove(prepared->cache);
@@ -4608,6 +6551,7 @@ static bool batch_prepare(PreparedPackage* prepared, HbPackage* package, int ind
 
 static bool batch_install(const PreparedPackage* prepared) {
     HbPackage* package = prepared->package;
+    if (catalog_plugin_path(package)) return plugin_install_from_cache(package,prepared->cache);
     if (strcmp(prepared->target, "sdmc:/") == 0 && !prepared->asset_name[0]) {
         set_status("The SD card root target needs a release asset.");
         return false;
@@ -4757,15 +6701,17 @@ static bool batch_install(const PreparedPackage* prepared) {
 
 
 static int mark_all_updates(void) {
-    clear_marks();
-    for (int i = 0; i < g_manifest.count; i++) {
-        HbPackage* package = &g_manifest.items[i];
-        if (package->local_only || package->protected_entry)
-            continue;
-        if (package_has_update(package))
-            toggle_mark(package);
+    if(g_marked_count||!g_queue_ready)return -1;
+    Favorites* list=calloc(1,sizeof *list);
+    if(!list)return -1;
+    for(int i=0;i<g_manifest.count;i++) {
+        HbPackage* package=&g_manifest.items[i];
+        if(package->local_only||package->protected_entry||!package_has_update(package))continue;
+        if(list->count==FAVORITES_MAX) {free(list);return -1;}
+        snprintf(list->names[list->count++],FAVORITES_NAME,"%s",package->name);
     }
-    return g_marked_count;
+    if(ensure_marked_capacity(FAVORITES_MAX+1)!=0||!favorites_save(list,QUEUE_PATH)){free(list);return -1;}
+    g_queue_saved=*list;free(list);queue_mirror();return g_marked_count;
 }
 
 static int available_update_count(void) {
@@ -4779,69 +6725,54 @@ static int available_update_count(void) {
     }
     return count;
 }
+static HbPackage* queue_package(const char* name) {
+    for(int i=0;i<g_manifest.count;i++) if(!strcmp(g_manifest.items[i].name,name)) return &g_manifest.items[i];
+    return NULL;
+}
 static void install_selected_or_current(HbPackage* current, PadState* pad) {
     (void)pad;
+    if(g_transfer_server||mtp_server_running()||catalog_sync_active()) {set_status("Wait for catalog sync; stop USB/Wi-Fi transfers before installing.");draw_shop(g_ui);return;}
     if (!g_marked_count) {
-        install_package(current, g_pad, NULL);
+        if(current) install_package(current,g_pad,NULL);
         return;
     }
-    int total = 0;
-    for (int i = 0; i < g_manifest.count; i++) {
-        if (is_marked(&g_manifest.items[i]))
-            total++;
-    }
-    if (!total)
-        return;
-    PreparedPackage* prepared = calloc((size_t)total, sizeof(*prepared));
-    if (!prepared) {
-        set_status("Out of memory preparing batch install.");
-        return;
-    }
-
-    g_batch_active = true;
-    g_batch_stop = false;
-    g_batch_total = total;
-    g_batch_completed = 0;
-    int number = 0;
-    for (int i = 0; i < g_manifest.count && !g_batch_stop; i++) {
-        if (!is_marked(&g_manifest.items[i]))
-            continue;
-        g_batch_index = ++number;
-        if (!batch_prepare(&prepared[number - 1], &g_manifest.items[i], number)) {
-            prepared[number - 1].ok = false;
-            log_event("FAIL batch-prepare %s: %s", g_manifest.items[i].name,
-                      prepared[number - 1].error[0] ? prepared[number - 1].error : "unknown");
+    const int total=g_marked_count;
+    PreparedPackage* prepared=calloc((size_t)total,sizeof *prepared);
+    if(!prepared){set_status("Out of memory preparing queue.");return;}
+    g_batch_active=true;g_batch_stop=false;g_batch_total=total;g_batch_completed=0;
+    for(int i=0;i<total&&!g_batch_stop;i++) {
+        HbPackage* p=queue_package(g_marked[i]);
+        g_batch_index=i+1;
+        if(!p) continue;
+        if(!batch_prepare(&prepared[i],p,i+1)) {
+            prepared[i].ok=false;
+            log_event("FAIL queue-prepare %s: %s",p->name,prepared[i].error);
         }
     }
-
-    number = 0;
-    for (int i = 0; i < total && !g_batch_stop; i++) {
-        g_batch_index = ++number;
-        g_batch_completed = number - 1;
-        if (prepared[i].ok && !batch_install(&prepared[i]))
-            log_event("FAIL batch-install %s", prepared[i].package->name);
-        remove(prepared[i].cache); /* Batch downloads are temporary. */
-        g_batch_completed = number;
+    int success=0,failed=0;
+    for(int i=0;i<total&&!g_batch_stop;i++) {
+        g_batch_index=i+1;g_batch_completed=i;
+        if(prepared[i].ok&&batch_install(&prepared[i])) {
+            success++;
+            if(is_marked(prepared[i].package)) toggle_mark(prepared[i].package);
+        } else {
+            failed++;
+            if(prepared[i].package)log_event("FAIL queue-install %s",prepared[i].package->name);
+        }
+        g_batch_completed=i+1;
     }
-    if (!g_batch_stop && total) {
-        g_batch_completed = total;
-        draw_install_progress(g_ui, "All packages", "Finishing", 100);
-    }
-
-    g_batch_active = false;
-    g_batch_stop = false;
-    g_batch_index = 0;
-    g_batch_total = 0;
-    g_batch_completed = 0;
-    clear_marks();
-    free(prepared);
-    clamp_selection();
+    for(int i=0;i<total;i++)if(prepared[i].cache[0])remove(prepared[i].cache);
+    bool stopped=g_batch_stop;
+    g_batch_active=false;g_batch_stop=false;g_batch_index=0;g_batch_total=0;g_batch_completed=0;
+    free(prepared);invalidate_visible();clamp_selection();
+    set_status("Queue: %d installed, %d failed, %d retained%s.",success,failed,g_marked_count,stopped?" (cancelled)":"");
     draw_shop(g_ui);
 }
 
 static void update_all_apps(PadState* pad) {
     const int count = mark_all_updates();
-    if (count <= 0) {
+    if (count < 0) {set_status("Existing queue or unavailable storage; run or clear the queue first.");draw_shop(g_ui);return;}
+    if (count == 0) {
         set_status("No updates available.");
         draw_shop(g_ui);
         return;
@@ -4853,9 +6784,65 @@ static void update_all_apps(PadState* pad) {
     install_selected_or_current(current ? current : &g_manifest.items[0], pad);
 }
 
+static void plugin_toggle_boot(const HbPackage* package) {
+    const char* target=catalog_plugin_path(package);
+    if(!target||access(target,F_OK)!=0) {set_status("Install a curated plugin first.");return;}
+    if(g_transfer_server||mtp_server_running()||catalog_sync_active()) {set_status("Wait for catalog sync; stop transfer services first.");return;}
+    char dir[384],flag[512];const char* slash=strrchr(target,'/');
+    snprintf(dir,sizeof dir,"%.*s/flags",(int)(slash-target),target);
+    snprintf(flag,sizeof flag,"%s/manual.flag",dir);
+    if(access(flag,F_OK)==0) {
+        char answer[32]="";
+        if(!prompt_text("Enable network plugin at boot?","Type ENABLE. Use only a trusted LAN.","",answer,sizeof answer)||strcmp(answer,"ENABLE")) {set_status("Boot setting unchanged.");return;}
+        if(remove(flag)!=0) {set_status("Cannot remove manual flag.");return;}
+        set_status("Plugin enabled for next kaiHEN start. No service started here.");
+    } else {
+        if(path_mkdirs(dir)!=0) {set_status("Cannot create flags folder.");return;}
+        FILE* f=fopen(flag,"wb");if(!f) {set_status("Cannot create manual flag.");return;}
+        if(fclose(f)!=0) {set_status("Cannot close manual flag.");return;}
+        set_status("Plugin disabled for next kaiHEN start; restart to unload.");
+    }
+}
+
 static void draw_context(Ui* ui) {
     if (!ui)
         return;
+    if (g_sort_picker) {
+        ui_begin(ui);
+        ui_clear(ui, COLOR_BACKGROUND);
+        draw_shop_content(ui);
+        ui_rect(ui, 0, 0, UI_WIDTH, UI_HEIGHT, RGBA8(0, 0, 0, 170));
+        touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONTEXT_CLOSE, 0);
+        const int panel_w = 480;
+        const int panel_h = 540;
+        const int panel_x = (UI_WIDTH - panel_w) / 2;
+        const int panel_y = (UI_HEIGHT - panel_h) / 2;
+        ui_rect(ui, panel_x, panel_y, panel_w, panel_h, COLOR_PANEL);
+        ui_rect(ui, panel_x, panel_y, panel_w, 3, COLOR_ACCENT);
+        const int title_width = ui_text_width(ui, "Sort order", 22);
+        ui_text(ui, panel_x + (panel_w - title_width) / 2, panel_y + 22,
+                "Sort order", 22, COLOR_TEXT);
+        const int applied = sort_option_index();
+        for (int i = 0; i < 10; i++) {
+            const int y = panel_y + 72 + i * 40;
+            if (i == g_sort_picker_selected)
+                ui_rect(ui, panel_x + 12, y - 6, panel_w - 24, 34, COLOR_CARD_HOVER);
+            const char* label = sort_option_label(i);
+            const int option_width = ui_text_width(ui, label, 17);
+            const int color = i == g_sort_picker_selected ? COLOR_TEXT
+                            : i == applied ? COLOR_ACCENT : COLOR_MUTED;
+            ui_text(ui, panel_x + (panel_w - option_width) / 2, y + 2, label, 17, color);
+            touch_add(panel_x + 12, y - 6, panel_w - 24, 34, TCH_CONTEXT, i);
+        }
+        const char* footer = "A select   B back";
+        const int footer_width = ui_text_width(ui, footer, 12);
+        ui_text(ui, panel_x + (panel_w - footer_width) / 2, panel_y + panel_h - 24,
+                footer, 12, COLOR_MUTED);
+        touch_add(panel_x + 12, panel_y + panel_h - 32, panel_w - 24, 28,
+                  TCH_CONTEXT_CLOSE, 0);
+        ui_end(ui);
+        return;
+    }
     char sort_option[64];
     char category_option[64];
     snprintf(sort_option, sizeof(sort_option), "Sort order: %s", sort_name());
@@ -4863,7 +6850,9 @@ static void draw_context(Ui* ui) {
              kCategoryNames[g_category]);
     const char* options[] = {
         "Install / Update", "Remove", "Sync GitHub catalog", sort_option,
-        category_option
+        category_option,
+        visible_package(g_selected) && favorites_has(&g_favorites, visible_package(g_selected)->name) ? "Remove from favorites" : "Add to favorites",
+        "Plugin boot setting"
     };
     ui_begin(ui);
     ui_clear(ui, COLOR_BACKGROUND);
@@ -4872,7 +6861,7 @@ static void draw_context(Ui* ui) {
     touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONTEXT_CLOSE, 0);
 
     const int panel_w = 480;
-    const int panel_h = 360;
+    const int panel_h = 468;
     const int panel_x = (UI_WIDTH - panel_w) / 2;
     const int panel_y = (UI_HEIGHT - panel_h) / 2;
     ui_rect(ui, panel_x, panel_y, panel_w, panel_h, COLOR_PANEL);
@@ -4880,7 +6869,7 @@ static void draw_context(Ui* ui) {
     const int title_width = ui_text_width(ui, "Actions", 22);
     ui_text(ui, panel_x + (panel_w - title_width) / 2, panel_y + 22,
             "Actions", 22, COLOR_TEXT);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < (catalog_plugin_path(visible_package(g_selected)) ? 7 : 6); i++) {
         const int y = panel_y + 72 + i * 48;
         if (i == g_context_selected)
             ui_rect(ui, panel_x + 12, y - 8, panel_w - 24, 40, COLOR_CARD_HOVER);
@@ -4918,16 +6907,8 @@ static void context_action(void) {
             draw_shop(g_ui);
             return;
         case 3:
-            if (g_sort_reverse) {
-                g_sort_reverse = false;
-                g_sort = (g_sort + 1) % 4;
-            } else {
-                g_sort_reverse = true;
-            }
-            invalidate_visible();
-            g_selected = 0;
-            g_scroll_page = 0;
-            clamp_selection();
+            g_sort_picker = true;
+            g_sort_picker_selected = sort_option_index();
             draw_context(g_ui);
             return;
         case 4:
@@ -4936,9 +6917,39 @@ static void context_action(void) {
             set_status("Category: %s", kCategoryNames[g_category]);
             draw_shop(g_ui);
             return;
+        case 5:
+            g_context_menu = false;
+            if (g_favorites_ready && favorites_toggle(&g_favorites, FAVORITES_PATH, package->name)) {
+                set_status(favorites_has(&g_favorites, package->name) ? "Added to favorites." : "Removed from favorites.");
+                invalidate_visible();
+                clamp_selection();
+            } else set_status("Favorites not saved. Check SD storage.");
+            draw_shop(g_ui);
+            return;
+        case 6:
+            g_context_menu=false;plugin_toggle_boot(package);draw_shop(g_ui);return;
         default:
             return;
     }
+}
+
+static void sort_picker_apply(void) {
+    int index = g_sort_picker_selected;
+    if (index < 0)
+        index = 0;
+    if (index > 9)
+        index = 9;
+    g_sort = index / 2;
+    g_sort_reverse = (index % 2) != 0;
+    g_sort_picker = false;
+    g_context_menu = false;
+    invalidate_visible();
+    g_selected = 0;
+    g_scroll_page = 0;
+    clamp_selection();
+    save_nav_state_now();
+    set_status("Sort order: %s", sort_name());
+    draw_shop(g_ui);
 }
 
 static bool append_package(HbPackage package) {
@@ -5015,6 +7026,11 @@ static int validate_cache_file(const char* path, char* err, size_t err_size) {
 static int fill_cache(const char* url, const char* cache, bool fetch,
                       char* err, size_t err_size, bool* corrupt) {
     char validation_error[256] = "";
+    char rollback[720];
+    snprintf(rollback, sizeof rollback, "%s.previous", cache);
+    if (access(cache, F_OK) != 0 && access(rollback, F_OK) == 0 &&
+        validate_cache_file(rollback, validation_error, sizeof(validation_error)) == 0)
+        (void)rename(rollback, cache);
     const bool cache_exists = access(cache, F_OK) == 0;
     const bool have_old = cache_exists &&
                           validate_cache_file(cache, validation_error,
@@ -5032,20 +7048,34 @@ static int fill_cache(const char* url, const char* cache, bool fetch,
         return have_old ? 0 : -1;
 
     char temporary[700];
-    snprintf(temporary, sizeof(temporary), "%s.new", cache);
+    if (snprintf(temporary, sizeof(temporary), "%s.new", cache) >= 640) {
+        snprintf(err, err_size, "catalog cache path too long");
+        return have_old ? 0 : -1;
+    }
     char hash[65];
-    if (http_download(url, temporary, hash, err, err_size) != 0) {
+    int downloaded = -1;
+    for (int attempt = 0; attempt < (fetch ? 3 : 1); ++attempt) {
+        downloaded = http_download(url, temporary, hash, err, err_size);
+        if (downloaded == 0) break;
+        remove(temporary);
+        int status = 0;
+        if (sscanf(err, "HTTP status %d", &status) == 1 &&
+            status != 429 && (status < 500 || status > 599)) break;
+        if (fetch && attempt < 2) svcSleepThread(1000000000LL << attempt);
+    }
+    if (downloaded != 0 || validate_cache_file(temporary, err, err_size) != 0) {
         remove(temporary);
         return have_old ? 0 : -1;
     }
-    if (validate_cache_file(temporary, err, err_size) != 0) {
-        remove(temporary);
-        return have_old ? 0 : -1;
-    }
-    remove(cache);
+    /* A direct rename is atomic on filesystems supporting replacement.
+     * Otherwise preserve the old cache instead of deleting it before rename. */
     if (rename(temporary, cache) != 0) {
-        remove(temporary);
-        return have_old ? 0 : -1;
+        if (!have_old || update_swap(cache, temporary, rollback, hash, verify_update_file) != 0) {
+            remove(temporary);
+            if (have_old && access(cache, F_OK) == 0) return 0;
+            return -1;
+        }
+        remove(rollback);
     }
     return 0;
 }
@@ -5145,6 +7175,7 @@ static bool load_catalog_file(const char* path, const char* base, bool fetch,
 }
 
 static void refresh_catalogs(bool fetch) {
+    if (catalog_sync_active()) return; /* worker owns repository cache files */
     /* g_manifest.items may be reallocated only during this refresh. No UI/state
      * pointer may survive across it; g_visible and package_state use indices
      * or are rebuilt after loading. */
@@ -5276,9 +7307,9 @@ static void save_nav_state_now(void) {
 static void restore_nav_state(void) {
     if (g_settings.last_category >= CAT_ALL && g_settings.last_category < CAT_COUNT)
         g_category = g_settings.last_category;
-    if (g_settings.last_filter >= FILTER_ALL && g_settings.last_filter <= FILTER_NOT_INSTALLED)
+    if (g_settings.last_filter >= FILTER_ALL && g_settings.last_filter < FILTER_COUNT)
         g_filter = g_settings.last_filter;
-    if (g_settings.last_sort >= SORT_NAME && g_settings.last_sort <= SORT_CATEGORY)
+    if (g_settings.last_sort >= SORT_NAME && g_settings.last_sort <= SORT_DOWNLOADS)
         g_sort = g_settings.last_sort;
     g_sort_reverse = g_settings.last_sort_reverse;
     invalidate_visible();
@@ -5346,9 +7377,9 @@ static void refresh_catalogs_preserving_nav(void) {
  * the UI thread. The main loop applies the result with refresh_catalogs(false). */
 typedef struct {
     Thread thread;
-    volatile bool running;
-    volatile bool done;
-    volatile int result;
+    bool running; /* UI thread only; stays true until worker is joined. */
+    _Atomic bool done;
+    int result;
     int count;
     char urls[HBPKG_MAX_REPOS][512];
     char caches[HBPKG_MAX_REPOS][640];
@@ -5357,6 +7388,8 @@ typedef struct {
 } CatalogSync;
 
 static CatalogSync g_catalog_sync;
+
+static bool catalog_sync_active(void) { return g_catalog_sync.running; }
 
 static void catalog_sync_worker(void* user) {
     CatalogSync* sync = user;
@@ -5372,14 +7405,14 @@ static void catalog_sync_worker(void* user) {
         }
     }
     sync->result = result;
-    sync->done = true;
-    sync->running = false;
+    atomic_store(&sync->done, true);
 }
 
 static bool catalog_sync_start(void) {
-    if (g_catalog_sync.running)
+    if (g_catalog_sync.running || g_transfer_server || mtp_server_running())
         return false;
     memset(&g_catalog_sync, 0, sizeof(g_catalog_sync));
+    atomic_init(&g_catalog_sync.done, false);
     int count = 0;
     for (int i = 0; i < g_repos.count && count < HBPKG_MAX_REPOS; i++) {
         if (!g_repos.enabled[i])
@@ -5417,11 +7450,11 @@ static bool catalog_sync_start(void) {
 }
 
 static void catalog_sync_request(void) {
-    catalog_sync_start();
+    if (!catalog_sync_start()) set_status("Catalog sync deferred: busy or offline.");
 }
 
 static bool catalog_sync_finish(int* result, char* error, size_t error_size) {
-    if (!g_catalog_sync.running || !g_catalog_sync.done)
+    if (!g_catalog_sync.running || !atomic_load(&g_catalog_sync.done))
         return false;
     threadWaitForExit(&g_catalog_sync.thread);
     threadClose(&g_catalog_sync.thread);
@@ -5455,8 +7488,12 @@ static bool prompt_text(const char* header, const char* guide, const char* initi
     char text[512] = {0};
     const Result rc = swkbdShow(&config, text, sizeof(text));
     swkbdClose(&config);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        log_event("SWKBD failed rc=0x%08x", rc);
         return false;
+    }
+    text[sizeof(text) - 1] = '\0';
+    log_event("SWKBD ok len=%u", (unsigned)strlen(text));
 
     HidKeyboardState keyboard;
     memset(&keyboard, 0, sizeof(keyboard));
@@ -5479,21 +7516,49 @@ static bool prompt_text(const char* header, const char* guide, const char* initi
 
 static void edit_search(void) {
     char query[sizeof(g_search)];
-    if (!prompt_text("Search apps", "App name or title; empty clears",
+    if (!prompt_text("Search apps", "App name in English (Latin letters); empty clears",
                      g_search, query, sizeof(query))) {
         set_status("Search cancelled.");
+        log_event("SEARCH cancelled (keyboard returned no text)");
         draw_shop(g_ui);
         return;
     }
     snprintf(g_search, sizeof(g_search), "%s", query);
-    invalidate_visible();
+    /* A fresh query always looks in every category: a stale category pill used
+     * to hide perfectly valid matches, which looked like "search is broken". */
+    g_category = CAT_ALL;
     g_selected = 0;
     g_scroll_page = 0;
+    invalidate_visible();
+    bool relaxed_filter = false;
+    if (g_search[0] && visible_count() == 0 && g_filter != FILTER_ALL) {
+        g_filter = FILTER_ALL;
+        relaxed_filter = true;
+        invalidate_visible();
+    }
     clamp_selection();
-    if (g_search[0])
-        set_status("Search: %s", g_search);
-    else
+    const int matches = g_search[0] ? visible_count() : 0;
+    bool non_ascii = false;
+    for (const unsigned char* p = (const unsigned char*)g_search; *p; p++) {
+        if (*p >= 0x80) {
+            non_ascii = true;
+            break;
+        }
+    }
+    log_event("SEARCH query=\"%s\" matches=%d filter=%d relaxed=%d", g_search,
+              matches, (int)g_filter, relaxed_filter ? 1 : 0);
+    if (!g_search[0])
         set_status("Search cleared.");
+    else if (matches == 0 && non_ascii)
+        set_status("No match. App names are English; search with Latin letters.");
+    else if (matches == 0)
+        set_status("No app matches \"%s\".", g_search);
+    else if (relaxed_filter)
+        set_status("Search: %s - %d app%s (status filter reset to All)", g_search,
+                   matches, matches == 1 ? "" : "s");
+    else
+        set_status("Search: %s - %d app%s", g_search, matches,
+                   matches == 1 ? "" : "s");
     draw_shop(g_ui);
 }
 
@@ -5505,32 +7570,6 @@ static bool prompt_repository(char* out, size_t out_size) {
 static bool prompt_git_repo(char* out, size_t out_size) {
     return prompt_text("Test a git repository", "GitHub repo or direct archive URL",
                        "https://github.com/", out, out_size);
-}
-
-static bool url_asset_name(const char* url, char* out, size_t out_size) {
-    const char* slash = strrchr(url, '/');
-    if (!slash || !slash[1])
-        return false;
-    const char* end = strchr(slash + 1, '?');
-    const size_t length = end ? (size_t)(end - slash - 1) : strlen(slash + 1);
-    if (!length || length >= out_size)
-        return false;
-    for (size_t i = 0; i < length; i++) {
-        const char c = slash[1 + i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
-            return false;
-    }
-    memcpy(out, slash + 1, length);
-    out[length] = '\0';
-    return true;
-}
-
-static bool ends_with_ci(const char* text, const char* suffix) {
-    const size_t text_length = strlen(text);
-    const size_t suffix_length = strlen(suffix);
-    return suffix_length <= text_length &&
-           strcasecmp(text + text_length - suffix_length, suffix) == 0;
 }
 
 static bool write_test_package(const char* url, char* err, size_t err_size) {
@@ -5852,12 +7891,40 @@ static void migrate_one_root(const char* legacy_root) {
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++)
         move_legacy_entry_from(legacy_root, entries[i]);
+
+    /* If cache dir existed already, merge important subfolders. */
+    const char* cache_entries[] = { "icons", "repos", "readme", "assets" };
+    for (size_t i = 0; i < sizeof(cache_entries) / sizeof(cache_entries[0]); i++) {
+        char legacy[768];
+        char dest[768];
+        snprintf(legacy, sizeof(legacy), "%s/cache/%s", legacy_root, cache_entries[i]);
+        snprintf(dest, sizeof(dest), "%s/cache/%s", BREWSTORE_ROOT, cache_entries[i]);
+        if (access(legacy, F_OK) == 0 && access(dest, F_OK) != 0) {
+            path_mkdirs(CACHE_DIR);
+            rename(legacy, dest);
+        }
+    }
+    /* Also migrate legacy log filename. */
+    char old_log[768];
+    char new_log[768];
+    snprintf(old_log, sizeof(old_log), "%s/sw2store.log", legacy_root);
+    snprintf(new_log, sizeof(new_log), "%s/allnrostore.log", BREWSTORE_ROOT);
+    if (access(old_log, F_OK) == 0 && access(new_log, F_OK) != 0)
+        rename(old_log, new_log);
 }
 
 static void migrate_brewstore_root(void) {
-    /* Prefer current sw2store data; migrate old brewstore-named data if needed. */
+    /* Migrate old data roots into the new allnrostore root. */
+    migrate_one_root(LEGACY_SW2STORE_ROOT);
     migrate_one_root(LEGACY_BREWSTORE_ROOT);
     migrate_one_root(LEGACY_BREWSTORE_ROOT_2);
+
+    /* Migrate the old sw2store NRO into the current canonical folder. */
+    const char* old_nro = LEGACY_SELF_NRO_PATH_2;
+    if (access(SELF_NRO_PATH, F_OK) != 0 && access(old_nro, F_OK) == 0) {
+        path_mkdirs("sdmc:/switch/allnrostore");
+        rename(old_nro, SELF_NRO_PATH);
+    }
 }
 
 static bool is_legacy_default_repository(const char* url) {
@@ -5950,16 +8017,234 @@ static void install_version_choice(void) {
     install_package(&chosen, g_pad, &choice);
 }
 
+static void sidebar_set_focus(int index) {
+    if (index < 0)
+        index = 0;
+    if (index >= SIDEBAR_NAV_COUNT)
+        index = SIDEBAR_NAV_COUNT - 1;
+    g_sidebar_focus = true;
+    g_sidebar_selected = index;
+}
+
+static void workspace_open(int view) {
+    g_workspace_view=view;g_workspace_selected=0;g_show_transfer_panel=false;
+    if(view==2) {
+        if(!g_transfer_server&&!mtp_server_running()) path_mkdirs(BREWSTORE_ROOT "/files");
+        if(fb_scan(&g_files,"sdmc:/")!=0)set_status("Unable to read SD directory.");
+    }
+    draw_shop(g_ui);
+}
+static void workspace_button(Ui* ui,int x,int y,int w,const char* label,int action) {
+    draw_pill_outline(ui,x,y,w,42,label,14,COLOR_OUTLINE,COLOR_TEXT);
+    touch_add(x,y,w,42,TCH_WORKSPACE_ACTION,action);
+}
+static void draw_workspace(Ui* ui) {
+    if(!ui)return;
+    ui_begin(ui);touch_targets_clear();
+    ui_fill_gradient(ui,0,0,UI_WIDTH,UI_HEIGHT,0,COLOR_BACKGROUND,COLOR_BACKGROUND_ALT);
+    ui_text(ui,32,24,"AllNROStore Workspace",30,COLOR_TEXT);
+    const char* tabs[]={"Install queue","SD file manager","Diagnostics"};
+    for(int i=0;i<3;i++) {
+        int x=32+i*270;
+        if(g_workspace_view==i+1)draw_pill(ui,x,76,250,42,COLOR_ACCENT,COLOR_ACCENT_ALT,tabs[i],15,COLOR_TEXT);
+        else draw_pill_outline(ui,x,76,250,42,tabs[i],15,COLOR_OUTLINE,COLOR_MUTED);
+        touch_add(x,76,250,42,TCH_WORKSPACE_TAB,i+1);
+    }
+    workspace_button(ui,1062,76,186,"B  Store",0);
+    char line[512];int count=g_workspace_view==1?g_marked_count:g_workspace_view==2?(int)g_files.count:0;
+    if(g_workspace_selected>=count)g_workspace_selected=count?count-1:0;
+    if(g_workspace_selected<0)g_workspace_selected=0;
+    if(g_workspace_view==1||g_workspace_view==2) {
+        if(g_workspace_view==1)snprintf(line,sizeof line,"%d queued packages - install in selection order",count);
+        else snprintf(line,sizeof line,"SD:/%s  |  %d entries%s",g_files.relative,count,g_files.truncated?" (first 1024)":"");
+        ui_text_truncated(ui,36,140,line,16,COLOR_TEXT,1200);
+        int start=(g_workspace_selected/8)*8;
+        for(int i=start;i<count&&i<start+8;i++) {
+            int y=176+(i-start)*48;
+            ui_rect_rounded(ui,32,y,1216,43,9,i==g_workspace_selected?COLOR_CARD_HOVER:COLOR_PANEL);
+            if(g_workspace_view==1) {
+                HbPackage* p=queue_package(g_marked[i]);
+                snprintf(line,sizeof line,"%02d   %s",i+1,p?p->title:g_marked[i]);
+                ui_text_truncated(ui,48,y+13,line,16,COLOR_TEXT,890);
+                ui_text(ui,1010,y+14,p?"Queued":"Unavailable",13,p?COLOR_MUTED:COLOR_RED);
+            } else {
+                FbEntry* e=&g_files.entries[i];
+                snprintf(line,sizeof line,"%s   %s",e->dir?"DIR":"FILE",e->name);
+                ui_text_truncated(ui,48,y+13,line,16,e->dir?COLOR_ACCENT:COLOR_TEXT,890);
+                if(!e->dir) {format_byte_size(e->size,line,sizeof line);ui_text(ui,1010,y+14,line,13,COLOR_MUTED);}
+            }
+            touch_add(32,y,1216,43,TCH_WORKSPACE_ROW,i);
+        }
+        if(!count)ui_text(ui,42,235,g_workspace_view==1?"Mark apps with Y in the store to add them.":"This folder is empty.",18,COLOR_MUTED);
+        if(g_workspace_view==1) {
+            workspace_button(ui,32,580,230,"A  Run queue",1);
+            workspace_button(ui,278,580,240,"X  Remove item",2);
+            workspace_button(ui,534,580,230,"Y  Clear queue",3);
+            ui_text(ui,32,638,"Failed or cancelled items stay queued. Queue is saved on SD.",14,COLOR_MUTED);
+        } else {
+            workspace_button(ui,32,580,184,"A  Open",1);
+            workspace_button(ui,226,580,184,"ZL  Parent",4);
+            workspace_button(ui,420,580,184,"X  Rename",2);
+            workspace_button(ui,614,580,184,"Y  Folder",3);
+            workspace_button(ui,808,580,184,"ZR  Copy",5);
+            workspace_button(ui,1002,580,246,"-  Trash (rename)",6);
+            ui_text(ui,32,638,"Browse all SD. Writes: switch (except protected folders), allnrostore/files. Copy max 64 MiB.",13,COLOR_MUTED);
+        }
+    } else {
+        MtpServerStatus m;memset(&m,0,sizeof m);mtp_server_get_status(&m);
+        TransferServerStatus net;memset(&net,0,sizeof net);if(g_transfer_server)transfer_server_get_status(g_transfer_server,&net);
+        struct statvfs sd;char free_text[64]="unavailable";
+        if(statvfs("sdmc:/",&sd)==0)format_byte_size((unsigned long long)sd.f_bavail*sd.f_frsize,free_text,sizeof free_text);
+        const char* names[]={"USB link","USB session","USB counters","Wi-Fi 7777","Wi-Fi traffic","SD free","Catalog / build"};
+        char vals[7][256];
+        snprintf(vals[0],sizeof vals[0],"%s (packet %lu bytes; not a measured link rate)",mtp_server_link_label(m.link_mps),(unsigned long)m.link_mps);
+        snprintf(vals[1],sizeof vals[1],"%s / %s%s%s",m.running?"Running":"Stopped",m.configured?"Configured":"Not configured",m.error[0]?" / ":"",m.error);
+        snprintf(vals[2],sizeof vals[2],"PC %llu bytes / SD %llu bytes  |  %llu B/s",m.bytes_to_pc,m.bytes_to_switch,m.speed_bps);
+        snprintf(vals[3],sizeof vals[3],"%s / %d active connections",g_transfer_server?"Paired LAN service":"Stopped",net.active_transfers);
+        snprintf(vals[4],sizeof vals[4],"Sent %llu / received %llu bytes",(unsigned long long)net.bytes_sent,(unsigned long long)net.bytes_recv);
+        snprintf(vals[5],sizeof vals[5],"%s",free_text);
+        snprintf(vals[6],sizeof vals[6],"%d entries / v%s / %s",g_manifest.count,APP_VERSION,catalog_sync_active()?"syncing":"idle");
+        for(int i=0;i<7;i++){int y=146+i*57;ui_rect_rounded(ui,32,y,1216,48,9,COLOR_PANEL);ui_text(ui,48,y+14,names[i],15,COLOR_MUTED);ui_text_truncated(ui,300,y+14,vals[i],15,COLOR_TEXT,930);}
+        workspace_button(ui,32,580,220,"A  Refresh",1);
+        workspace_button(ui,270,580,220,"X  App log",2);
+        ui_text(ui,32,638,"USB counters are observed; sustained throughput requires real hardware testing.",13,COLOR_MUTED);
+    }
+    ui_text_truncated(ui,32,680,g_status,13,COLOR_TEXT,1200);
+    ui_end(ui);
+}
+static void workspace_action(int action) {
+    if(!action) {g_workspace_view=0;g_ignore_b=true;draw_shop(g_ui);return;}
+    if(g_workspace_view==1) {
+        if(action==1&&g_marked_count)install_selected_or_current(NULL,g_pad);
+        else if(action==2&&g_workspace_selected<g_marked_count) {
+            char name[64];snprintf(name,sizeof name,"%s",g_marked[g_workspace_selected]);
+            if(queue_toggle_name(name))set_status("Removed from queue.");
+        } else if(action==3) {if(clear_marks())set_status("Queue cleared; installed files unchanged.");}
+    } else if(g_workspace_view==2) {
+        int selected=g_workspace_selected;
+        if(action==1) {
+            if(selected<(int)g_files.count&&g_files.entries[selected].dir) {
+                if(fb_enter(&g_files,"sdmc:/",(size_t)selected)==0)g_workspace_selected=0;
+                else set_status("Cannot open folder.");
+            } else set_status("Select a folder. To transfer files, use Connection Manager.");
+        } else if(action==4) {
+            if(fb_parent(&g_files,"sdmc:/")==0)g_workspace_selected=0;
+        } else if(g_transfer_server||mtp_server_running()||catalog_sync_active())set_status("Stop transfer services and catalog sync before writing SD.");
+        else {
+            char name[256]="";int rc=-1;bool attempted=false;
+            if(action==3) {
+                if(prompt_text("Create folder","Single folder name","",name,sizeof name)){attempted=true;rc=fb_mkdir(&g_files,"sdmc:/",name);}
+            } else if(selected<(int)g_files.count) {
+                FbEntry* e=&g_files.entries[selected];
+                if(action==2&&prompt_text("Rename","New name (no overwrite)",e->name,name,sizeof name)){attempted=true;rc=fb_rename(&g_files,"sdmc:/",(size_t)selected,name);}
+                else if(action==5&&prompt_text("Copy file","New name in same folder, max 64 MiB","",name,sizeof name)){attempted=true;rc=fb_copy(&g_files,"sdmc:/",(size_t)selected,name);}
+                else if(action==6) {
+                    char answer[16]="";
+                    if(prompt_text("Trash safely (rename)","Type TRASH. Rename back to restore.","",answer,sizeof answer)&&!strcmp(answer,"TRASH")) {
+                        int n=snprintf(name,sizeof name,"%s.trash-%llu",e->name,(unsigned long long)time(NULL));attempted=true;
+                        if(n>0&&n<(int)sizeof name)rc=fb_rename(&g_files,"sdmc:/",(size_t)selected,name);
+                    }
+                }
+            }
+            if(attempted) {set_status(rc==0?"File operation succeeded.":"Operation refused or failed (protected path, existing target, or SD error).");if(rc==0){fb_scan(&g_files,"sdmc:/");invalidate_visible();}}
+        }
+    } else if(action==2) {g_workspace_view=0;g_log_screen=true;g_log_scroll=100000;draw_log_screen(g_ui);return;}
+    draw_shop(g_ui);
+}
+static void workspace_input(const TouchRegion* region,u64 down,u64 nav,bool key_up,bool key_down,bool key_accept,bool key_exit) {
+    if(region) {
+        if(region->kind==TCH_WORKSPACE_TAB){workspace_open(region->index);return;}
+        if(region->kind==TCH_WORKSPACE_ACTION){workspace_action(region->index);return;}
+        if(region->kind==TCH_WORKSPACE_ROW){g_workspace_selected=region->index;draw_shop(g_ui);return;}
+    }
+    if((down&HidNpadButton_B)||key_exit){workspace_action(0);return;}
+    if(down&HidNpadButton_L){workspace_open(g_workspace_view==1?3:g_workspace_view-1);return;}
+    if(down&HidNpadButton_R){workspace_open(g_workspace_view==3?1:g_workspace_view+1);return;}
+    if((down&HidNpadButton_A)||key_accept){workspace_action(1);return;}
+    if(down&HidNpadButton_X){workspace_action(2);return;}
+    if(down&HidNpadButton_Y){workspace_action(3);return;}
+    if(down&HidNpadButton_ZL){workspace_action(4);return;}
+    if(down&HidNpadButton_ZR){workspace_action(5);return;}
+    if(down&HidNpadButton_Minus){workspace_action(6);return;}
+    if((nav&HidNpadButton_Up)||key_up){g_workspace_selected--;draw_shop(g_ui);}
+    else if((nav&HidNpadButton_Down)||key_down){g_workspace_selected++;draw_shop(g_ui);}
+}
+
+static void activate_sidebar_index(int index) {
+    if (index < 0 || index >= SIDEBAR_NAV_COUNT)
+        return;
+    g_sidebar_focus = true;
+    g_sidebar_selected = index;
+    if (index == SIDEBAR_NAV_ALL) {
+        g_filter = FILTER_ALL;
+        g_category = CAT_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index >= SIDEBAR_NAV_UPDATES && index <= SIDEBAR_NAV_DISCOVER) {
+        g_filter = index;
+        g_category = CAT_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index >= SIDEBAR_NAV_CATEGORY_FIRST && index <= SIDEBAR_NAV_CATEGORY_LAST) {
+        g_category = CAT_SYSTEM + (index - SIDEBAR_NAV_CATEGORY_FIRST);
+        g_filter = FILTER_ALL;
+        invalidate_visible();
+        g_selected = 0;
+        g_scroll_page = 0;
+        clamp_selection();
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_SYNC) {
+        open_transfer_panel(0);
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_SEARCH) {
+        edit_search();
+        return;
+    }
+    if (index == SIDEBAR_NAV_VIEW) {
+        g_list_view = !g_list_view;
+        g_settings.list_view = g_list_view ? 1 : 0;
+        g_scroll_page = visible_count() ? g_selected / view_page_size() : 0;
+        char view_error[128] = {0};
+        if (settings_save(SETTINGS_PATH, &g_settings, view_error, sizeof(view_error)) != 0)
+            set_status("Could not save view: %s", view_error);
+        draw_shop(g_ui);
+        return;
+    }
+    if (index == SIDEBAR_NAV_WORKSPACE) {workspace_open(1);return;}
+    if (index == SIDEBAR_NAV_SETTINGS) {
+        g_settings_screen = true;
+        g_setting_row = 0;
+        draw_settings(g_ui);
+        return;
+    }
+}
+
 static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
     if (!region)
         return false;
     const int page_size = view_page_size();
     const int visible = visible_count();
     switch (region->kind) {
+        case TCH_WORKSPACE: workspace_open(1);return true;
         case TCH_CATEGORY:
+            g_show_transfer_panel = false;
+            sidebar_set_focus(SIDEBAR_NAV_CATEGORY_FIRST + (region->index - CAT_SYSTEM));
             g_category = region->index;
-            /* Tabs must rebuild the visible list; otherwise the old unfiltered
-             * list stays on screen even though the tab looks active. */
+            g_filter = FILTER_ALL;
             invalidate_visible();
             g_selected = 0;
             g_scroll_page = 0;
@@ -5967,7 +8252,28 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             set_status("Category: %s", kCategoryNames[g_category]);
             draw_shop(g_ui);
             return true;
+        case TCH_FILTER:
+            if (region->index < FILTER_ALL || region->index >= FILTER_COUNT)
+                return true;
+            g_show_transfer_panel = false;
+            sidebar_set_focus(region->index); /* FILTER_* aligns with SIDEBAR_NAV_* */
+            g_filter = region->index;
+            g_category = CAT_ALL;
+            invalidate_visible();
+            g_selected = 0;
+            g_scroll_page = 0;
+            clamp_selection();
+            set_status("Filter: %s", filter_name());
+            draw_shop(g_ui);
+            return true;
+        case TCH_NAV_SETTINGS:
+            sidebar_set_focus(SIDEBAR_NAV_SETTINGS);
+            g_settings_screen = true;
+            g_setting_row = 0;
+            draw_settings(g_ui);
+            return true;
         case TCH_ITEM:
+            g_sidebar_focus = false;
             g_selected = region->index;
             if (g_selected < 0)
                 g_selected = 0;
@@ -5979,6 +8285,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
         case TCH_ITEM_ACTION: {
             HbPackage* package = visible ? visible_package(region->index) : NULL;
             if (package) {
+                g_sidebar_focus = false;
                 g_selected = region->index;
                 install_package(package, g_pad, NULL);
             }
@@ -6030,9 +8337,47 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
                 request_delete_package(package);
             return true;
         }
+        case TCH_TRANSFER_TOGGLE:
+            open_transfer_panel(0);
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_TAB_NET:
+            if (!g_show_transfer_panel)
+                open_transfer_panel(0);
+            g_transfer_tab = 0;
+            ensure_transfer_server();
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_TAB_USB:
+            if (!g_show_transfer_panel)
+                open_transfer_panel(1);
+            g_transfer_tab = 1;
+            draw_shop(g_ui);
+            return true;
+        case TCH_TRANSFER_CLOSE:
+            g_show_transfer_panel = false;
+            g_filter = FILTER_ALL;
+            g_category = CAT_ALL;
+            invalidate_visible();
+            clamp_selection();
+            draw_shop(g_ui);
+            return true;
+        case TCH_USB_TOGGLE:
+            toggle_usb_mode();
+            draw_shop(g_ui);
+            return true;
+        case TCH_WIFI_TOGGLE:
+            toggle_transfer_server();
+            draw_shop(g_ui);
+            return true;
+        case TCH_SCREEN_OFF:
+            /* Handled on the next UI frame so the tap itself does not wake
+             * the panel again. Transfers keep running with the LCD dark. */
+            g_screen_off_requested = true;
+            return true;
         case TCH_FOOTER_SYNC:
-            catalog_sync_request();
-            set_status("Background catalog sync started.");
+            /* Repurposed: Transfer port (keeps same button place). */
+            open_transfer_panel(0);
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_MENU:
@@ -6043,7 +8388,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             }
             return true;
         case TCH_FOOTER_STATUS:
-            g_filter = (g_filter + 1) % 4;
+            g_filter = (g_filter + 1) % FILTER_COUNT;
             invalidate_visible();
             g_selected = 0;
             g_scroll_page = 0;
@@ -6059,6 +8404,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             return true;
         }
         case TCH_FOOTER_VIEW:
+            sidebar_set_focus(SIDEBAR_NAV_VIEW);
             g_list_view = !g_list_view;
             g_settings.list_view = g_list_view ? 1 : 0;
             g_scroll_page = visible ? g_selected / view_page_size() : 0;
@@ -6071,6 +8417,7 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             draw_shop(g_ui);
             return true;
         case TCH_FOOTER_FIND:
+            sidebar_set_focus(SIDEBAR_NAV_SEARCH);
             edit_search();
             return true;
         case TCH_FOOTER_VERSIONS:
@@ -6113,7 +8460,7 @@ static bool handle_confirm_touch(const TouchRegion* region) {
         g_confirm_yes = false;
         const int action = g_confirm_action;
         g_confirm_action = CONFIRM_NONE;
-        if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+        if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
             draw_shop(g_ui);
         else
             draw_repo_manager(g_ui);
@@ -6127,6 +8474,17 @@ static bool handle_confirm_touch(const TouchRegion* region) {
 static bool handle_context_touch(const TouchRegion* region) {
     if (!region)
         return false;
+    if (g_sort_picker) {
+        if (region->kind == TCH_CONTEXT) {
+            g_sort_picker_selected = region->index;
+            sort_picker_apply();
+        } else {
+            g_ignore_b = true;
+            g_sort_picker = false;
+            draw_context(g_ui);
+        }
+        return true;
+    }
     if (region->kind == TCH_CONTEXT) {
         g_context_selected = region->index;
         context_action();
@@ -6180,6 +8538,10 @@ static bool handle_settings_touch(const TouchRegion* region) {
             case 4: toggle_animations(); break;
             case 5: clear_catalog_cache(); break;
             case 6: manual_self_update_check(); break;
+            case 7:
+                toggle_transfer_server();
+                draw_settings(g_ui);
+                break;
             default: break;
         }
     } else if (region->kind == TCH_SETTING_REPOS) {
@@ -6251,15 +8613,129 @@ static bool handle_repo_touch(const TouchRegion* region) {
     return true;
 }
 
-int main(void) {
+
+#if defined(ALLNRO_HAVE_EGL) && __has_include(<EGL/egl.h>)
+#define ALLNRO_EGL_PROBE 1
+#include <EGL/egl.h>
+/* NS2xUSBDirect initializes its EGL dashboard before USB bring-up. Mirror
+ * that order: initialize EGL (and keep the context) before tp_init. */
+static bool egl_try_open(NWindow *window, EGLDisplay *out_dpy,
+                         EGLSurface *out_surf, EGLContext *out_ctx) {
+    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY)
+        return false;
+    static const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                       EGL_BLUE_SIZE, 8, EGL_NONE};
+    static const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
+    EGLConfig cfg;
+    EGLint num = 0;
+    EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool ok = eglInitialize(dpy, NULL, NULL) &&
+              eglBindAPI(EGL_OPENGL_ES_API) &&
+              eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &num) && num > 0;
+    if (ok) {
+        surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
+        ok = surf != EGL_NO_SURFACE;
+    }
+    if (ok) {
+        ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
+        ok = ctx != EGL_NO_CONTEXT;
+    }
+    if (ok)
+        ok = eglMakeCurrent(dpy, surf, surf, ctx) == EGL_TRUE;
+    if (!ok) {
+        if (ctx != EGL_NO_CONTEXT)
+            eglDestroyContext(dpy, ctx);
+        if (surf != EGL_NO_SURFACE)
+            eglDestroySurface(dpy, surf);
+        eglTerminate(dpy);
+        return false;
+    }
+    *out_dpy = dpy;
+    *out_surf = surf;
+    *out_ctx = ctx;
+    return true;
+}
+
+static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
+static EGLSurface g_egl_surf = EGL_NO_SURFACE;
+static EGLContext g_egl_ctx = EGL_NO_CONTEXT;
+static NWindow *g_egl_window;
+static uint32_t g_egl_prev_w, g_egl_prev_h;
+static bool g_egl_changed;
+
+static bool egl_probe_init(void) {
+    /* NS2xUSBDirect dashboard_open(): try mode dimensions first, fall back
+     * to plain open on failure. EGL stays alive through tp_init;
+     * egl_probe_shutdown() runs right after mtp_server_start in main. */
+    NWindow *window = nwindowGetDefault();
+    if (!window)
+        return false;
+    g_egl_window = window;
+    g_egl_changed = false;
+    if (R_SUCCEEDED(nwindowGetDimensions(window, &g_egl_prev_w, &g_egl_prev_h)) &&
+        g_egl_prev_w && g_egl_prev_h &&
+        R_SUCCEEDED(nwindowSetModeDimensions(window, 0, 0, 0, 0)))
+        g_egl_changed = true;
+
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool ok = egl_try_open(window, &dpy, &surf, &ctx);
+    if (!ok && g_egl_changed) {
+        (void)nwindowSetDimensions(window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
+        ok = egl_try_open(window, &dpy, &surf, &ctx);
+    }
+    if (!ok)
+        return false;
+    g_egl_dpy = dpy;
+    g_egl_surf = surf;
+    g_egl_ctx = ctx;
+    log_event("EGL init OK before USB (NS2x dashboard sequence, kept alive through tp_init)");
+    return true;
+}
+
+static void egl_probe_shutdown(void) {
+    if (g_egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_ctx != EGL_NO_CONTEXT)
+            eglDestroyContext(g_egl_dpy, g_egl_ctx);
+        if (g_egl_surf != EGL_NO_SURFACE)
+            eglDestroySurface(g_egl_dpy, g_egl_surf);
+        eglTerminate(g_egl_dpy);
+        g_egl_dpy = EGL_NO_DISPLAY;
+        g_egl_surf = EGL_NO_SURFACE;
+        g_egl_ctx = EGL_NO_CONTEXT;
+    }
+    if (g_egl_changed && g_egl_window) {
+        (void)nwindowSetDimensions(g_egl_window, g_egl_prev_w, g_egl_prev_h);
+        g_egl_changed = false;
+    }
+    log_event("EGL terminated after tp_init, window restored");
+}
+#else
+static bool egl_probe_init(void) { return false; }
+static void egl_probe_shutdown(void) {}
+#endif
+
+int main(int argc, char** argv) {
     Ui ui;
     char error[256] = {0};
+
+    /* USB is started manually from the USB tab (Y / panel). No auto-start:
+     * keeps USB independent and avoids tearing down the window before the
+     * legacy framebuffer UI is initialized. */
+    g_keep_awake = R_SUCCEEDED(appletSetMediaPlaybackState(true));
+
     if (ui_init(&ui, error, sizeof(error)) != 0)
         return 1;
     g_ui = &ui;
     mutexInit(&g_icon_lock);
     mutexInit(&g_icon_snapshot_lock);
-    draw_loading(&ui, "Starting...");
+    draw_loading(&ui, "Starting...", 10);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -6267,8 +8743,11 @@ int main(void) {
     hidInitializeTouchScreen();
     g_pad = &pad;
 
+    self_nro_detect(argc, argv);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
+    g_favorites_ready = favorites_load(&g_favorites, FAVORITES_PATH);
+    g_queue_ready = favorites_load(&g_queue_saved, QUEUE_PATH) && queue_mirror();
     path_mkdirs(CACHE_DIR);
     path_mkdirs(ICON_DIR);
     path_mkdirs(INSTALLED_DIR);
@@ -6277,10 +8756,13 @@ int main(void) {
     path_mkdirs(REPO_CACHE_DIR);
     path_mkdirs(README_DIR);
     log_event("START SW2 Store %s", APP_VERSION);
+    ensure_app_icon_loaded();
 
     if (settings_load(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0)
         snprintf(g_status, sizeof(g_status), "settings.json: %s", error);
     g_list_view = g_settings.list_view != 0;
+    apply_ui_theme(g_settings.button_theme % UI_THEME_COUNT);
+    kCategoryColors[0] = COLOR_ACCENT;
     path_mkdirs(g_settings.default_install_path);
 
     if (repos_load(REPOS_PATH, &g_repos, error, sizeof(error)) != 0) {
@@ -6297,47 +8779,75 @@ int main(void) {
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
+    nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
+    /* USB and Wi-Fi are opt-in and mutually exclusive. */
+
     hidInitializeKeyboard();
-    draw_loading(&ui, "Loading local catalog...");
+    draw_loading(&ui, "Starting...", 40);
     refresh_catalogs(false);
     restore_nav_state();
-    /* Show cached catalog immediately; do slow work in background. */
-    draw_shop(&ui);
-    if (g_network_ready && g_manifest.count > 0) {
-        icon_prefetch_start(true);
-    }
+    g_sidebar_focus = false;
+    g_sidebar_selected = SIDEBAR_NAV_ALL;
+    /* Show store immediately; do heavy work in background. */
+    draw_loading(&ui, "Ready", 100);
+    if (g_network_ready && g_manifest.count > 0)
+        icon_prefetch_start(false);
+    /* Safe startup: transfer services are started explicitly from the panel. */
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
-        set_status("Local catalog ready.");
+        set_status("Ready.");
     else
-        set_status("Local catalog ready. No network.");
+        set_status("Ready. No network.");
     draw_shop(&ui);
+    /* Package-state cache belongs to the UI thread. */
 
-    /* Check for app update after UI is visible (non-blocking perception). */
-    if (g_network_ready) {
-        set_status("Checking for SW2 Store update...");
-        draw_shop(&ui);
-        check_self_update();
-        if (g_self_update_available) {
-            g_confirm_action = CONFIRM_SELF_UPDATE;
-            g_confirm_yes = true;
-            draw_confirm(&ui);
-        } else {
-            if (catalog_sync_start())
-                set_status("Syncing catalog in background...");
-            else
-                set_status("Local catalog ready.");
-            draw_shop(&ui);
-        }
-    }
+    /* Defer self-update check: run after the UI is already interactive. */
+    bool self_update_checked = false;
+    u64 self_update_check_at = armGetSystemTick() + armNsToTicks(1500000000ULL);
 
     while (!g_quit && appletMainLoop()) {
+        /* Remote View is on-demand only (saves CPU/transfer speed). */
+        static u64 last_frame_pub;
+        if (g_transfer_server) {
+            u64 nowp = armGetSystemTick();
+            if (transfer_server_remote_wanted(g_transfer_server) &&
+                (!last_frame_pub || (nowp - last_frame_pub) > armNsToTicks(1000000000ULL))) {
+                transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+                last_frame_pub = nowp;
+            }
+            /* remote button input (from web page) */
+            uint64_t rbtn = 0; int rtx=0,rty=0; bool rtap=false;
+            while (transfer_server_poll_input(g_transfer_server, &rbtn, &rtx, &rty, &rtap)) {
+                if (rbtn) {
+                    g_remote_buttons_down |= rbtn;
+                }
+                if (rtap) {
+                    g_remote_touch_pending = true;
+                    g_remote_touch_x = rtx;
+                    g_remote_touch_y = rty;
+                }
+            }
+        }
         padUpdate(&pad);
-        const u64 down = padGetButtonsDown(&pad);
+        u64 down = padGetButtonsDown(&pad);
+        if (g_remote_buttons_down) { down |= g_remote_buttons_down; g_remote_buttons_down = 0; }
         const u64 now_tick = armGetSystemTick();
+        /* Capture USB state transitions into usb.log every 500 ms while USB
+         * runs, even with the transfer panel closed, so enumeration
+         * problems remain traceable from the PC. */
+        static u64 last_mtp_poll_tick;
+        if (mtp_server_running() &&
+            (now_tick - last_mtp_poll_tick) > armNsToTicks(500000000ULL)) {
+            last_mtp_poll_tick = now_tick;
+            mtp_server_get_status(&g_mtp_status);
+            if (!mtp_server_running() && g_wifi_paused_for_usb) {
+                g_wifi_paused_for_usb = false;
+                ensure_transfer_server();
+            }
+        }
         static u64 nav_held;
         static u64 nav_next_tick;
         static u64 last_frame_tick;
@@ -6391,6 +8901,34 @@ int main(void) {
         if (touch_tap)
             touch_mark_handled();
 
+        /* Screen lock. The LCD backlight goes off, but the applet, the HTTP
+         * server and the MTP worker keep running, so a transfer continues
+         * while the console looks asleep. Any button, tap or key wakes it.
+         * The wake input is swallowed so it cannot also close a panel. */
+        if (g_screen_off) {
+            const bool any_key = (keyboard.keys[0] | keyboard.keys[1] |
+                                  keyboard.keys[2] | keyboard.keys[3]) != 0;
+            if (down == 0 && !touch_tap && !any_key) {
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                svcSleepThread(16000000ULL);
+                continue;
+            }
+            appletSetLcdBacklightOffEnabled(false);
+            g_screen_off = false;
+            draw_shop(&ui);
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
+        }
+        if (g_screen_off_requested) {
+            g_screen_off_requested = false;
+            if (R_SUCCEEDED(appletSetLcdBacklightOffEnabled(true))) {
+                g_screen_off = true;
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            set_status("This applet cannot switch the screen off.");
+        }
+
         if (g_icon_load_all_screen) {
             if ((down & HidNpadButton_B) || key_exit ||
                 (touch_region && touch_region->kind == TCH_FOOTER_EXIT)) {
@@ -6415,19 +8953,23 @@ int main(void) {
         {
             int sync_result = 0;
             char sync_error[256] = "";
-            if (catalog_sync_finish(&sync_result, sync_error, sizeof(sync_error))) {
-                refresh_catalogs_preserving_nav();
+            if (!g_confirm_action && !g_context_menu && !g_versions_screen && !g_batch_active &&
+                !g_settings_screen && !g_repo_manager && !g_log_screen && !g_workspace_view &&
+                catalog_sync_finish(&sync_result, sync_error, sizeof(sync_error))) {
                 if (sync_result == 0) {
+                    refresh_catalogs_preserving_nav();
                     set_status("Catalog refresh finished.");
+                    self_update_checked = !g_show_transfer_panel;
                     /* After the catalog is fresh, offer the app update and any
                      * package updates that appeared since the last launch. */
-                    check_self_update();
-                    if (g_self_update_available) {
+                    if (self_update_checked) check_self_update();
+                    if (!g_show_transfer_panel && g_self_update_available && !self_update_prompt_seen_for(g_self_update_version)) {
                         g_confirm_action = CONFIRM_SELF_UPDATE;
                         g_confirm_yes = true;
                         g_update_prompt_shown = true;
+                        mark_self_update_prompt_seen(g_self_update_version);
                         draw_confirm(&ui);
-                    } else if (!g_update_prompt_shown) {
+                    } else if (!g_show_transfer_panel && !g_update_prompt_shown) {
                         g_update_prompt_shown = true;
                         g_pending_update_count = available_update_count();
                         if (g_pending_update_count > 0) {
@@ -6440,7 +8982,23 @@ int main(void) {
                     log_status_failure("catalog sync", sync_error);
                     set_status("Background sync failed: %s", sync_error);
                 }
-                draw_shop(&ui);
+                if (g_confirm_action) draw_confirm(&ui); else draw_shop(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+        }
+
+        if (!self_update_checked && g_network_ready && now_tick >= self_update_check_at &&
+            !g_catalog_sync.running && !g_transfer_server && !mtp_server_running() && !g_workspace_view && !g_show_transfer_panel &&
+            !g_settings_screen && !g_repo_manager && !g_log_screen && !g_versions_screen &&
+            !g_context_menu && !g_confirm_action && !g_batch_active && !g_icon_load_all_screen) {
+            self_update_checked = true;
+            check_self_update();
+            if (g_self_update_available && !self_update_prompt_seen_for(g_self_update_version)) {
+                g_confirm_action = CONFIRM_SELF_UPDATE;
+                g_confirm_yes = true;
+                mark_self_update_prompt_seen(g_self_update_version);
+                draw_confirm(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
             }
@@ -6473,6 +9031,14 @@ int main(void) {
             draw_shop(&ui);
         (void)frame_changed;
 
+        /* capture frame for remote view only when /remote is active */
+        static u64 last_remote_cap = 0;
+        if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server) &&
+            (now_tick - last_remote_cap > armNsToTicks(1000000000ULL))) {
+            last_remote_cap = now_tick;
+            transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+        }
+
         if (g_confirm_action != CONFIRM_NONE) {
             if (touch_region && handle_confirm_touch(touch_region)) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
@@ -6491,7 +9057,7 @@ int main(void) {
                 } else {
                     const int action = g_confirm_action;
                     g_confirm_action = CONFIRM_NONE;
-                    if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+                    if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
                         draw_shop(&ui);
                     else
                         draw_repo_manager(&ui);
@@ -6502,7 +9068,7 @@ int main(void) {
                 g_ignore_b = true;
                 const int action = g_confirm_action;
                 g_confirm_action = CONFIRM_NONE;
-                if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG))
+                if ((action == CONFIRM_SELF_UPDATE || action == CONFIRM_UPDATE_ALL || action == CONFIRM_DELETE_APP || action == CONFIRM_DELETE_LOG || action == CONFIRM_RESTART_SELF_UPDATE))
                     draw_shop(&ui);
                 else
                     draw_repo_manager(&ui);
@@ -6518,6 +9084,32 @@ int main(void) {
         }
 
         if (g_context_menu) {
+            if (g_sort_picker) {
+                if (touch_region && handle_context_touch(touch_region)) {
+                    memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                    continue;
+                }
+                bool picker_changed = false;
+                if ((down & HidNpadButton_Up) || key_up) {
+                    if (g_sort_picker_selected > 0)
+                        g_sort_picker_selected--;
+                    picker_changed = true;
+                } else if ((down & HidNpadButton_Down) || key_down) {
+                    if (g_sort_picker_selected < 9)
+                        g_sort_picker_selected++;
+                    picker_changed = true;
+                } else if ((down & HidNpadButton_A) || key_accept) {
+                    sort_picker_apply();
+                } else if ((down & HidNpadButton_B) || key_exit) {
+                    g_ignore_b = true;
+                    g_sort_picker = false;
+                    draw_context(&ui);
+                }
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                if (picker_changed)
+                    draw_context(&ui);
+                continue;
+            }
             if (touch_region && handle_context_touch(touch_region)) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
@@ -6528,7 +9120,7 @@ int main(void) {
                     g_context_selected--;
                 changed = true;
             } else if ((down & HidNpadButton_Down) || key_down) {
-                if (g_context_selected < 4)
+                if (g_context_selected < (catalog_plugin_path(visible_package(g_selected)) ? 6 : 5))
                     g_context_selected++;
                 changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
@@ -6610,7 +9202,7 @@ int main(void) {
                 g_setting_row--;
                 changed = true;
             } else if (((down & HidNpadButton_Down) || key_down) &&
-                       g_setting_row < 6) {
+                       g_setting_row < 7) {
                 g_setting_row++;
                 changed = true;
             } else if (g_setting_row == 2 &&
@@ -6631,6 +9223,10 @@ int main(void) {
             } else if (g_setting_row == 6 &&
                        ((down & HidNpadButton_A) || key_accept)) {
                 manual_self_update_check();
+            } else if (g_setting_row == 7 &&
+                       ((down & HidNpadButton_A) || key_accept)) {
+                toggle_transfer_server();
+                changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
                 if (g_setting_row == 0)
                     edit_default_path();
@@ -6724,11 +9320,11 @@ int main(void) {
                 draw_log_screen(&ui);
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;
-            } else if ((down & HidNpadButton_L) || key_test) {
+            } else if (key_test) {
                 g_return_to_repos = true;
                 add_test_repo();
                 g_return_to_repos = false;
-            } else if ((down & HidNpadButton_R) || key_add) {
+            } else if ((down & HidNpadButton_Plus) || key_add) {
                 g_return_to_repos = true;
                 add_repository();
                 g_return_to_repos = false;
@@ -6743,10 +9339,16 @@ int main(void) {
             continue;
         }
 
+        if (g_workspace_view) {
+            workspace_input(touch_region,down,nav,key_up,key_down,key_accept,key_exit);
+            memcpy(g_previous_keys,keyboard.keys,sizeof(g_previous_keys));
+            svcSleepThread(16000000ULL);continue;
+        }
         {
             const int drag_dy = touch_take_drag_dy();
             const TouchKind drag_kind = touch_gesture_kind();
-            if (drag_dy && (drag_kind == TCH_ITEM || drag_kind == TCH_ITEM_ACTION ||
+            if (!g_show_transfer_panel && drag_dy && (touch_started_in_list() ||
+                            drag_kind == TCH_ITEM || drag_kind == TCH_ITEM_ACTION ||
                             drag_kind == TCH_SCROLLBAR || drag_kind == TCH_DETAIL_INFO)) {
                 scroll_by_touch(drag_dy);
                 draw_shop(&ui);
@@ -6773,6 +9375,122 @@ int main(void) {
                 g_ignore_b = false;
             }
         }
+        if (g_show_transfer_panel) {
+            bool tchanged = false;
+            if (down & HidNpadButton_Plus) {
+                break; /* close program */
+            }
+            if (down & HidNpadButton_Y) {
+                toggle_usb_mode();
+                tchanged = true;
+            }
+            if (down & (HidNpadButton_ZL | HidNpadButton_ZR)) {
+                g_transfer_tab = g_transfer_tab ? 0 : 1;
+                g_transfer_scroll = 0x3fffffff;
+                tchanged = true;
+            }
+            if (down & (HidNpadButton_Left | HidNpadButton_Right)) {
+                g_transfer_tab = g_transfer_tab ? 0 : 1;
+                g_transfer_scroll = 0x3fffffff;
+                tchanged = true;
+            }
+            if ((b_down && !swallow_b) || key_exit || (down & HidNpadButton_L)) {
+                g_show_transfer_panel = false;
+                g_ignore_b = (b_down && !swallow_b);
+                /* return to All */
+                g_filter = FILTER_ALL;
+                g_category = CAT_ALL;
+                invalidate_visible();
+                clamp_selection();
+                draw_shop(&ui);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            /* A starts/stops USB on the USB tab, refreshes elsewhere. X always
+             * just redraws. B is the only "back" key. */
+            if ((down & HidNpadButton_A) || key_accept) {
+                if (g_transfer_tab == 1)
+                    toggle_usb_mode();
+                tchanged = true;
+            }
+            if ((down & HidNpadButton_X) || key_refresh) {
+                if (g_transfer_tab == 1)
+                    toggle_transfer_server();
+                tchanged = true;
+            }
+            /* Minus turns the picture off (transfers keep running); any button
+             * or tap brings it back. */
+            if (down & HidNpadButton_Minus) {
+                g_screen_off_requested = true;
+                memset(g_previous_keys, 0, sizeof(g_previous_keys));
+                continue;
+            }
+            /* Left stick also scrolls the transfer list (edge + hold repeat). */
+            static u64 tls_next_tick = 0;
+            static int tls_prev_dy = 0;
+            int tls_dy = 0;
+            {
+                const HidAnalogStickState ls = padGetStickPos(&pad, 0);
+                if (ls.y > 26000) tls_dy = -1;
+                else if (ls.y < -26000) tls_dy = 1;
+            }
+            bool tls_fire = false;
+            if (tls_dy != tls_prev_dy) {
+                tls_prev_dy = tls_dy;
+                if (tls_dy) { tls_fire = true; tls_next_tick = now_tick + armNsToTicks(300000000ULL); }
+            } else if (tls_dy != 0 && now_tick >= tls_next_tick) {
+                tls_fire = true;
+                tls_next_tick = now_tick + armNsToTicks(110000000ULL);
+            }
+            if ((nav & HidNpadButton_Up) || key_up || (tls_fire && tls_dy < 0)) { if (g_transfer_scroll > 0) { g_transfer_scroll--; tchanged = true; } }
+            if ((nav & HidNpadButton_Down) || key_down || (tls_fire && tls_dy > 0)) { g_transfer_scroll++; tchanged = true; }
+            /* Touch drag scrolls the list as well: the list follows the finger,
+             * one 40 px row at a time. */
+            {
+                static int touch_accum = 0;
+                if (g_touch_down) {
+                    touch_accum += touch_take_drag_dy();
+                    while (touch_accum >= 40) {
+                        if (g_transfer_scroll > 0) g_transfer_scroll--;
+                        touch_accum -= 40;
+                        tchanged = true;
+                    }
+                    while (touch_accum <= -40) {
+                        g_transfer_scroll++;
+                        touch_accum += 40;
+                        tchanged = true;
+                    }
+                } else {
+                    touch_accum = 0;
+                }
+            }
+            if (tchanged) {
+                draw_shop(&ui);
+                if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server))
+                    transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                consoleUpdate(NULL);
+                svcSleepThread(16000000ULL);
+                continue;
+            }
+            /* periodic refresh so speed/progress updates without user input */
+            static u64 last_panel_redraw = 0;
+            static u64 last_cap = 0;
+            if (now_tick - last_panel_redraw > armNsToTicks(500000000ULL)) {
+                last_panel_redraw = now_tick;
+                draw_shop(&ui);
+            }
+            if (g_transfer_server && transfer_server_remote_wanted(g_transfer_server) &&
+                (now_tick - last_cap > armNsToTicks(1000000000ULL))) {
+                last_cap = now_tick;
+                transfer_server_capture_frame(g_transfer_server, ui.pixels, ui.stride / 4);
+            }
+            consoleUpdate(NULL);
+            svcSleepThread(16000000ULL);
+            memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+            continue;
+        }
+
         if ((b_down && !swallow_b) || key_exit)
             break;
 
@@ -6785,6 +9503,10 @@ int main(void) {
             draw_shop(&ui);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
+        }
+
+        if (down & HidNpadButton_Plus) {
+            break; /* close program */
         }
 
         if ((down & HidNpadButton_ZL) || key_settings) {
@@ -6802,6 +9524,78 @@ int main(void) {
 
         bool changed = false;
         const int selection_step = g_list_view ? 1 : VISIBLE_COLUMNS;
+
+        /* Right analog navigates the left rail (library/categories/actions).
+         * This keeps D-pad/left stick for the content grid while making every
+         * sidebar item reachable without touch. */
+        {
+            static u64 rs_next_tick;
+            static int rs_prev_dx;
+            static int rs_prev_dy;
+            const HidAnalogStickState rs = padGetStickPos(&pad, 1);
+            int rs_dx = 0;
+            int rs_dy = 0;
+            /* Ignore right-stick while touching (avoids accidental focus jumps),
+             * and use a firm deadzone so drift cannot move the sidebar. */
+            if (!g_touch_down) {
+                if (rs.x > 26000) rs_dx = 1;
+                else if (rs.x < -26000) rs_dx = -1;
+                if (rs.y > 26000) rs_dy = -1; /* up */
+                else if (rs.y < -26000) rs_dy = 1; /* down */
+            }
+            const int rs_dir_x = rs_dx;
+            const int rs_dir_y = rs_dy;
+            bool rs_fire_x = false;
+            bool rs_fire_y = false;
+            if (rs_dir_x != rs_prev_dx) {
+                rs_prev_dx = rs_dir_x;
+                rs_fire_x = rs_dir_x != 0;
+                rs_next_tick = now_tick + armNsToTicks(300000000ULL);
+            } else if (rs_dir_x != 0 && now_tick >= rs_next_tick) {
+                rs_fire_x = true;
+                rs_next_tick = now_tick + armNsToTicks(180000000ULL);
+            }
+            if (rs_dir_y != rs_prev_dy) {
+                rs_prev_dy = rs_dir_y;
+                rs_fire_y = rs_dir_y != 0;
+                if (!rs_fire_x)
+                    rs_next_tick = now_tick + armNsToTicks(300000000ULL);
+            } else if (rs_dir_y != 0 && !rs_fire_x && now_tick >= rs_next_tick) {
+                rs_fire_y = true;
+                rs_next_tick = now_tick + armNsToTicks(180000000ULL);
+            }
+            if (rs_fire_x || rs_fire_y) {
+                if (!g_sidebar_focus) {
+                    g_sidebar_focus = true;
+                    /* Start from the currently active filter/category. */
+                    if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
+                    else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
+                    else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_filter == FILTER_FAVORITES) g_sidebar_selected = SIDEBAR_NAV_FAVORITES;
+                    else if (g_filter == FILTER_DISCOVER) g_sidebar_selected = SIDEBAR_NAV_DISCOVER;
+                    else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
+                    else g_sidebar_selected = SIDEBAR_NAV_ALL;
+                    changed = true;
+                } else {
+                    if (rs_fire_y) {
+                        g_sidebar_selected += rs_dir_y;
+                        if (g_sidebar_selected < 0) g_sidebar_selected = 0;
+                        if (g_sidebar_selected >= SIDEBAR_NAV_COUNT) g_sidebar_selected = SIDEBAR_NAV_COUNT - 1;
+                        changed = true;
+                    }
+                    if (rs_fire_x) {
+                        if (rs_dir_x > 0) {
+                            g_sidebar_focus = false; /* move to content */
+                            changed = true;
+                        } else {
+                            /* already in sidebar; keep focus */
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if (down & HidNpadButton_StickR) {
             HbPackage* package = visible_package(g_selected);
             if (package) {
@@ -6824,17 +9618,53 @@ int main(void) {
                 continue;
             }
         } else if ((nav & HidNpadButton_Left) || key_left) {
-            move_selection(-1);
-            changed = true;
+            if (g_sidebar_focus) {
+                /* already at sidebar; keep focus */
+                changed = true;
+            } else {
+                /* Move focus to sidebar when at left edge of grid, else move in grid. */
+                const int col = g_list_view ? 0 : (g_selected % VISIBLE_COLUMNS);
+                if (!g_list_view && col == 0) {
+                    g_sidebar_focus = true;
+                    if (g_filter == FILTER_UPDATES) g_sidebar_selected = SIDEBAR_NAV_UPDATES;
+                    else if (g_filter == FILTER_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_INSTALLED;
+                    else if (g_filter == FILTER_NOT_INSTALLED) g_sidebar_selected = SIDEBAR_NAV_AVAILABLE;
+                    else if (g_filter == FILTER_FAVORITES) g_sidebar_selected = SIDEBAR_NAV_FAVORITES;
+                    else if (g_filter == FILTER_DISCOVER) g_sidebar_selected = SIDEBAR_NAV_DISCOVER;
+                    else if (g_category >= CAT_SYSTEM) g_sidebar_selected = SIDEBAR_NAV_CATEGORY_FIRST + (g_category - CAT_SYSTEM);
+                    else g_sidebar_selected = SIDEBAR_NAV_ALL;
+                    changed = true;
+                } else {
+                    move_selection(-1);
+                    changed = true;
+                }
+            }
         } else if ((nav & HidNpadButton_Right) || key_right) {
-            move_selection(1);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_focus = false;
+                changed = true;
+            } else {
+                move_selection(1);
+                changed = true;
+            }
         } else if ((nav & HidNpadButton_Up) || key_up) {
-            move_selection(-selection_step);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_selected--;
+                if (g_sidebar_selected < 0) g_sidebar_selected = 0;
+                changed = true;
+            } else {
+                move_selection(-selection_step);
+                changed = true;
+            }
         } else if ((nav & HidNpadButton_Down) || key_down) {
-            move_selection(selection_step);
-            changed = true;
+            if (g_sidebar_focus) {
+                g_sidebar_selected++;
+                if (g_sidebar_selected >= SIDEBAR_NAV_COUNT) g_sidebar_selected = SIDEBAR_NAV_COUNT - 1;
+                changed = true;
+            } else {
+                move_selection(selection_step);
+                changed = true;
+            }
         } else if ((down & HidNpadButton_X) || key_context) {
             if (visible_count()) {
                 g_context_menu = true;
@@ -6858,28 +9688,40 @@ int main(void) {
             if (settings_save(SETTINGS_PATH, &g_settings, view_error, sizeof(view_error)) != 0)
                 set_status("Could not save view: %s", view_error);
             changed = true;
-        } else if ((down & HidNpadButton_L) || key_test) {
+        } else if (down & HidNpadButton_Y) {
             HbPackage* package = visible_package(g_selected);
             if (package) {
                 toggle_mark(package);
                 changed = true;
             }
-        } else if (down & HidNpadButton_Y) {
-            g_filter = (g_filter + 1) % 4;
-            invalidate_visible();
-            g_selected = 0;
-            g_scroll_page = 0;
-            clamp_selection();
+        } else if ((down & HidNpadButton_L) || key_test) {
+            /* L toggles the transfer panel; press again returns to All */
+            if (g_show_transfer_panel) {
+                g_show_transfer_panel = false;
+                g_filter = FILTER_ALL;
+                g_category = CAT_ALL;
+                invalidate_visible();
+                clamp_selection();
+            } else {
+                open_transfer_panel(g_transfer_tab);
+            }
             changed = true;
-        } else if (down & HidNpadButton_Plus) {
+        } else if (down & HidNpadButton_R) {
             update_all_apps(&pad);
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
-        } else if (visible_count() && ((down & HidNpadButton_A) || key_accept)) {
-            HbPackage* package = visible_package(g_selected);
-            if (package) {
-                install_selected_or_current(package, &pad);
-                changed = true;
+        } else if ((down & HidNpadButton_A) || key_accept) {
+            if (g_sidebar_focus) {
+                activate_sidebar_index(g_sidebar_selected);
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                continue;
+            }
+            if (visible_count()) {
+                HbPackage* package = visible_package(g_selected);
+                if (package) {
+                    install_selected_or_current(package, &pad);
+                    changed = true;
+                }
             }
         }
 
@@ -6892,11 +9734,20 @@ int main(void) {
     catalog_sync_shutdown();
     icon_prefetch_shutdown();
     free_icons();
+    if (g_screen_off)
+        appletSetLcdBacklightOffEnabled(false);
+    if (g_keep_awake)
+        appletSetMediaPlaybackState(false);
+    if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; }
+    mtp_server_stop();
+    if (g_network_ready)
+        nifmExit();
     http_global_exit();
     log_event("STOP SW2 Store %s", APP_VERSION);
     log_close();
     ui_exit(&ui);
     return 0;
 }
+
 
 

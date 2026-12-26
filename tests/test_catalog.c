@@ -63,6 +63,24 @@ int main(void) {
     hb_list_free(&catalog_list);
 
     memset(err, 0, sizeof(err));
+    check(catalog_load(FIXTURE_DIR "/plugins-catalog.json", &catalog_list,
+                       &catalog_stats, err, sizeof(err)) == 0 &&
+          catalog_list.count == 2, "curated NSO plugins accepted", err);
+    if(catalog_list.count==2) {
+        const char* plugin=catalog_plugin_path(&catalog_list.items[0]);
+        check(plugin && strcmp(plugin,"sdmc:/kaihen/plugins/ftpd/ftpd.nso")==0,
+              "modern plugin directory", NULL);
+        HbPackage bad=catalog_list.items[0];
+        strcpy(bad.target,"sdmc:/kaihen/bin");
+        check(catalog_plugin_path(&bad)==NULL,"plugin arbitrary destination refused",NULL);
+        bad=catalog_list.items[0];strcpy(bad.download_url,"https://evil.invalid/ftpd.zip");
+        check(catalog_plugin_path(&bad)==NULL,"plugin unrelated origin refused",NULL);
+        bad=catalog_list.items[0];bad.archive_sha256[0]=0;
+        check(catalog_plugin_path(&bad)==NULL,"plugin missing archive digest refused",NULL);
+    }
+    hb_list_free(&catalog_list);
+
+    memset(err, 0, sizeof(err));
     check(catalog_load(FIXTURE_DIR "/wrong-schema.json", &catalog_list,
                        &catalog_stats, err, sizeof(err)) == -1,
           "wrong schema rejected", NULL);

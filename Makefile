@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -9,35 +9,41 @@ endif
 include $(DEVKITPRO)/libounce/switch2_rules
 
 #---------------------------------------------------------------------------------
-TARGET		:=	sw2store
+TARGET		:=	allnrostore
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source source/usbmtp
 DATA		:=	assets
 INCLUDES	:=	include
-APP_TITLE	:=	SW2 Store
+APP_TITLE	:=	All NRO Store 5.1.0
 APP_AUTHOR	:=	theeteempire
-APP_VERSION	:=	2.15
+APP_VERSION	:=	5.1.0
 
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
-LD	:=	$(PREFIX)g++
+LD	:=	$(PREFIX)gcc
 
-CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+CFLAGS	:=	-Wall -Wextra -O2 -std=gnu11 \
 			$(ARCH) $(DEFINES) -D_GNU_SOURCE
-CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DAPP_VERSION=\"$(APP_VERSION)\"
+CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -DNS2USB_BUFFER_MIB=1 -DAPP_VERSION=\"$(APP_VERSION)\"
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS	:=	-lminizip -lz -llzma -lnx -lm
+LIBS	:=	-lminizip -lz -llzma -lounce_core -lm
+# Link EGL when available (harmless for this build).
+ifneq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
+LIBS := -lEGL $(LIBS)
+CFLAGS += -DALLNRO_HAVE_EGL=1
+endif
+CFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:=	$(PORTLIBS) $(LIBNX)
+LIBDIRS	:=	$(LIBNX) $(PORTLIBS)
 
 #---------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
@@ -98,7 +104,15 @@ all	:	$(OUTPUT).nro
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
 	@elf2nro $< $@ --nacp=$(OUTPUT).nacp --icon=$(TOPDIR)/icon.jpg
 
-$(OUTPUT).elf	:	$(OFILES)
+EGL_LIBS :=
+EGL_CFLAGS :=
+ifneq ($(wildcard $(DEVKITPRO)/portlibs/switch2/lib/libEGL.a),)
+EGL_LIBS := -lEGL
+EGL_CFLAGS := -DALLNRO_HAVE_EGL=1
+endif
+
+$(OUTPUT).elf	:	$(wildcard $(TOPDIR)/source/*.c) $(wildcard $(TOPDIR)/source/usbmtp/*.c) $(OFILES_BIN)
+	$(PREFIX)gcc $(ARCH) -std=gnu11 -O2 -Wall -Wextra -DNS2USB_BUFFER_MIB=1 -D__SWITCH__ -D__SWITCH2__ -D_GNU_SOURCE -DAPP_VERSION=\"$(APP_VERSION)\" $(EGL_CFLAGS) -I$(DEVKITPRO)/libounce/include -I$(DEVKITPRO)/portlibs/switch2/include -I$(PORTLIBS)/include -I$(TOPDIR)/include -I$(TOPDIR)/source -I$(CURDIR) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections $(TOPDIR)/source/*.c $(TOPDIR)/source/usbmtp/*.c $(OFILES_BIN) -L$(DEVKITPRO)/libounce/lib -L$(DEVKITPRO)/portlibs/switch2/lib -L$(PORTLIBS)/lib $(EGL_LIBS) -lminizip -lz -llzma -lounce_core -lm -o $@
 
 #---------------------------------------------------------------------------------
 %.o: %.png
