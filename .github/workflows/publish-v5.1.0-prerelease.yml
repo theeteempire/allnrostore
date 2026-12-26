@@ -1,0 +1,64 @@
+name: Publish v5.1.0 prerelease
+
+on:
+  push:
+    branches:
+      - release/v5.1.0-prerelease
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-v5.1.0-prerelease
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'theeteempire/allnrostore'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: theeteempire/allnrostore
+      BUILD_SHA: b71fe9db30d9f54319ffd30caf74b3e24425209a
+      BUILD_RUN: '51917367512'
+    steps:
+      - name: Verify tested commit and download exact CI artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" > run.json
+          jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .conclusion == "success" and .status == "completed"' run.json >/dev/null
+          if gh release view v5.1.0 --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing overwrite"
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/actions/artifacts/17899659221/zip" > app.zip
+          gh api "repos/$GH_REPO/actions/artifacts/17900695081/zip" > test.zip
+          printf '%s\n' '46ff92a40d15da8407df5f66ce41ee8566ed759cc7faf7662fd4ec26c99b3b1d  app.zip' 'd48c2c064eabfd7304681da5fa9175d2ee0c81606d80c8f30d59a62553b47f84  test.zip' | sha256sum -c -
+          unzip -p app.zip allnrostore.nro > allnrostore.nro
+          unzip -p test.zip usbmtp-test.nro > usbmtp-test.nro
+          test "$(dd if=allnrostore.nro bs=1 skip=16 count=4 status=none)" = NRO0
+          test "$(dd if=usbmtp-test.nro bs=1 skip=16 count=4 status=none)" = NRO0
+          sha256sum allnrostore.nro usbmtp-test.nro > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish explicitly labeled prerelease without changing latest stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          ## AllNROStore v5.1.0 — testing prerelease
+          **Hardware validation is pending. This is not a stable release.** Keep your previous NRO and back up your SD card before testing.
+
+          - TurboLink Native MTP: 64-bit streaming, bounded memory, large-file staging and integrity checks.
+          - Wi-Fi port 7777: pairing and service isolation; trusted LAN only.
+          - Workspace: persistent install queue, file manager with protected write scope, diagnostics, favorites and discovery.
+          - Curated kaiHEN plugins and verified transactional self-update.
+          - Catalog retry, backoff and cache recovery improvements.
+
+          Verified: 2,309 host MTP checks, three 4 GiB boundary round trips, one 10 GiB host-emulated round trip with SHA-256, 188/188 catalog entries, successful host tests and NRO build. Windows Explorer recognition, physical USB throughput, 50/100 GiB hardware transfers, and exhaustive historical feature compatibility have not been verified. No claim of 10 Gbps sustained transfer.
+
+          Files: allnrostore.nro (application), usbmtp-test.nro (diagnostic), SHA256SUMS.txt (file integrity).
+          Built from b71fe9db30d9f54319ffd30caf74b3e24425209a; [successful Actions run](https://github.com/theeteempire/allnrostore/actions/runs/51917367512). Previous stable release remains the default.
+          NOTES
+          gh release create v5.1.0 allnrostore.nro usbmtp-test.nro SHA256SUMS.txt --repo "$GH_REPO" --target "$BUILD_SHA" --title "AllNROStore v5.1.0 — Testing Prerelease" --notes-file notes.md --prerelease --latest=false
