@@ -3053,8 +3053,8 @@ static void draw_footer_chips(Ui* ui) {
         {"A Install", TCH_FOOTER_INSTALL},
         {"ZR Delete", TCH_FOOTER_DELETE},
         {"X Menu", TCH_FOOTER_MENU},
-        {"Y Mark", TCH_FOOTER_STATUS},
-        {"L Mark", TCH_FOOTER_SELECT},
+        {"Filter", TCH_FOOTER_STATUS},
+        {"Y Mark", TCH_FOOTER_SELECT},
         {"- View", TCH_FOOTER_VIEW},
         {"L3 Find", TCH_FOOTER_FIND},
         {"RS Ver", TCH_FOOTER_VERSIONS},
@@ -8959,10 +8959,10 @@ int main(int argc, char** argv) {
                 if (sync_result == 0) {
                     refresh_catalogs_preserving_nav();
                     set_status("Catalog refresh finished.");
-                    self_update_checked = true;
+                    self_update_checked = !g_show_transfer_panel;
                     /* After the catalog is fresh, offer the app update and any
                      * package updates that appeared since the last launch. */
-                    check_self_update();
+                    if (self_update_checked) check_self_update();
                     if (!g_show_transfer_panel && g_self_update_available && !self_update_prompt_seen_for(g_self_update_version)) {
                         g_confirm_action = CONFIRM_SELF_UPDATE;
                         g_confirm_yes = true;
