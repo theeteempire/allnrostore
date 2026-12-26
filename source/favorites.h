@@ -6,5 +6,6 @@
 typedef struct { unsigned count; char names[FAVORITES_MAX][FAVORITES_NAME]; } Favorites;
 bool favorites_has(const Favorites*, const char*);
 bool favorites_load(Favorites*, const char*);
+bool favorites_save(const Favorites*, const char*);
 bool favorites_toggle(Favorites*, const char*, const char*);
 #endif

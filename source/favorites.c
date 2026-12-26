@@ -40,15 +40,25 @@ bool favorites_toggle(Favorites* f,const char* path,const char* name) {
     if(i<next->count) {if(i+1<next->count) memmove(next->names[i],next->names[i+1],(next->count-i-1)*FAVORITES_NAME);next->count--;}
     else if(next->count<FAVORITES_MAX) strcpy(next->names[next->count++],name);
     else {free(next);return false;}
+    bool ok=favorites_save(next,path);
+    if(ok)*f=*next;
+    free(next);return ok;
+}
+bool favorites_save(const Favorites* f,const char* path) {
+    if(!f||f->count>FAVORITES_MAX)return false;
+    for(unsigned i=0;i<f->count;i++) {
+        if(!valid(f->names[i]))return false;
+        for(unsigned j=0;j<i;j++)if(!strcmp(f->names[i],f->names[j]))return false;
+    }
     char tmp[1024];
     int n=snprintf(tmp,sizeof tmp,"%s.tmp",path);
-    if(n<0||(size_t)n>=sizeof tmp) {free(next);return false;}
+    if(n<0||(size_t)n>=sizeof tmp)return false;
     FILE* fp=fopen(tmp,"wb");
-    if(!fp) {free(next);return false;}
+    if(!fp)return false;
     bool ok=true;
-    for(i=0;i<next->count;i++) if(fprintf(fp,"%s\n",next->names[i])<0) ok=false;
-    if(fflush(fp)!=0) ok=false;
-    if(fclose(fp)!=0) ok=false;
-    if(ok && rename(tmp,path)==0) *f=*next; else {remove(tmp);ok=false;}
-    free(next);return ok;
+    for(unsigned i=0;i<f->count;i++)if(fprintf(fp,"%s\n",f->names[i])<0)ok=false;
+    if(fflush(fp)!=0)ok=false;
+    if(fclose(fp)!=0)ok=false;
+    if(ok&&rename(tmp,path)==0)return true;
+    remove(tmp);return false;
 }

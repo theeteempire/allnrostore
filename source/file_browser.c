@@ -42,7 +42,7 @@ bool fb_writable(const char* rel) {
     if(!rel||!relative_ok(rel))return false;
     if(within(rel,"allnrostore/files"))return strcasecmp(rel,"allnrostore/files")!=0;
     if(!within(rel,"switch")||!strcasecmp(rel,"switch"))return false;
-    static const char* blocked[]={"switch/allnrostore","switch/brewstore","switch/sw2store","switch/ounceshell","switch/sw2transfer","switch/shortcuts.txt"};
+    static const char* blocked[]={"switch/allnrostore","switch/brewstore","switch/sw2store","switch/ounceshell","switch/sw2transfer","switch/shortcuts.txt","switch/allnrostore.nro","switch/sw2store.nro","switch/brewstore.nro","switch/ounceshell.nro","switch/sw2transfer.nro"};
     for(size_t i=0;i<sizeof blocked/sizeof blocked[0];i++)if(within(rel,blocked[i])) return false;
     return true;
 }

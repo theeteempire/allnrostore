@@ -44,6 +44,11 @@ int main(void) {
     assert(!web_cookie_matches("allnro_session=bad; allnro_session=123456","123456"));
     assert(!web_cookie_matches("fake_allnro_session=123456","123456"));
     assert(!web_secret_equal("ABC","abc"));
+    assert(favorites_save(f,"queue"));memset(f,0,sizeof *f);
+    assert(favorites_load(f,"queue")&&f->count==1&&favorites_has(f,"second"));
+    assert(favorites_save(f,"missing/queue")==false);assert(favorites_has(f,"second"));
+    memset(f,0,sizeof *f);assert(favorites_save(f,"queue"));assert(favorites_load(f,"queue")&&f->count==0);
+    unlink("queue");
     free(f);unlink("favorites");unlink("broken");unlink("target");unlink("backup");unlink("tmp");assert(!chdir("/"));assert(!rmdir(dir));
     puts("v5.1 favorites, update transaction, web origin tests passed");
 }
